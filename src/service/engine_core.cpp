@@ -11,6 +11,13 @@
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
 
+#ifdef UNLEAF_RACE_DEBUG
+#define LOG_RACE(fmt, ...) \
+    do { wchar_t _rb[256]; swprintf_s(_rb, L"[RACE] " fmt, __VA_ARGS__); LOG_DEBUG(_rb); } while(0)
+#else
+#define LOG_RACE(fmt, ...) ((void)0)
+#endif
+
 namespace unleaf {
 
 // Context structure for wait callback
@@ -865,6 +872,7 @@ void EngineCore::ProcessEnforcementQueue() {
 
 // Dispatch a single enforcement request
 void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
+    LOG_RACE(L"DISP-start pid=%lu tid=%lu type=%d", req.pid, GetCurrentThreadId(), (int)req.type);
     // ETW_PROCESS_START: new process detected — not yet in trackedProcesses_.
     // ApplyOptimization acquires trackedCs_ internally; call outside any lock.
     if (req.type == EnforcementRequestType::ETW_PROCESS_START) {
@@ -1437,6 +1445,8 @@ void EngineCore::ProcessPendingRemovals() {
 // Previous implementation overwrote deferredTimer/deferredTimerContext without cancellation,
 // leaking the old handle and context when the same PID was re-scheduled.
 void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
+    LOG_RACE(L"SDV-enter pid=%lu tid=%lu step=%u lock=%d",
+             pid, GetCurrentThreadId(), (unsigned)step, (int)trackedCs_.IsHeldByCurrentThread());
     if (!timerQueue_) return;
 
     DWORD delayMs = static_cast<DWORD>(engine_logic::DeferredVerifyDelayMs(step, policy_));
@@ -1450,6 +1460,10 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
         auto it = trackedProcesses_.find(pid);
         if (it == trackedProcesses_.end()) return;
 
+        LOG_RACE(L"SDV-inner pid=%lu tid=%lu lock=%d sz=%zu tp=%p timer=%p",
+                 pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread(),
+                 trackedProcesses_.size(), (void*)it->second.get(),
+                 (void*)it->second->deferredTimer);
         // Exchange: atomically swap out old timer/context, insert new ones
         // Old handles are deleted outside the lock (DeleteTimerQueueTimer may block)
         oldTimer = std::exchange(it->second->deferredTimer, nullptr);
@@ -1468,7 +1482,17 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
 
     // Cancel old timer outside lock — INVALID_HANDLE_VALUE waits for in-flight callbacks
     // DeferredVerifyTimerCallback only calls EnqueueRequest (lock-free), so μs completion
-    if (oldTimer) DeleteTimerQueueTimer(timerQueue_, oldTimer, INVALID_HANDLE_VALUE);
+    if (oldTimer) {
+        if (!DeleteTimerQueueTimer(timerQueue_, oldTimer, INVALID_HANDLE_VALUE)) {
+            DWORD _dterr = GetLastError();
+            if (_dterr == ERROR_INVALID_HANDLE) {
+                wchar_t _sb[128];
+                swprintf_s(_sb, L"[TIMER] stale-handle pid=%lu timer=%p err=%lu",
+                           pid, (void*)oldTimer, _dterr);
+                LOG_ALERT(_sb);
+            }
+        }
+    }
     if (oldCtx)   delete oldCtx;
 }
 
@@ -1543,6 +1567,10 @@ void EngineCore::StartPersistentTimer(DWORD pid) {
 void CALLBACK EngineCore::DeferredVerifyTimerCallback(PVOID lpParameter, BOOLEAN timerOrWaitFired) {
     (void)timerOrWaitFired;
     auto* context = static_cast<DeferredVerifyContext*>(lpParameter);
+    if (context && context->engine) {
+        LOG_RACE(L"DVC-enter pid=%lu tid=%lu step=%u",
+                 context->pid, GetCurrentThreadId(), (unsigned)context->step);
+    }
     if (context && context->engine && !context->engine->stopRequested_.load()) {
         context->engine->EnqueueRequest(
             EnforcementRequest(context->pid, EnforcementRequestType::DEFERRED_VERIFICATION, context->step));
@@ -2406,6 +2434,9 @@ void EngineCore::HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error) {
     }
 }
 
+// Dead code as of v1.1.5 — no callers exist.
+// Preserved in case handle-reopen logic is needed in future.
+// Do NOT call without reviewing the UnregisterWaitEx / waitProcessHandle ordering.
 bool EngineCore::ReopenProcessHandle(DWORD pid) {
     totalHandleReopen_.fetch_add(1, std::memory_order_relaxed);
 
@@ -2417,6 +2448,7 @@ bool EngineCore::ReopenProcessHandle(DWORD pid) {
 
     HANDLE oldWaitHandle = nullptr;
     WaitCallbackContext* oldContext = nullptr;
+    ScopedHandle oldWaitProcessHandle;  // moved out; closed after UnregisterWaitEx (MSDN compliance)
 
     {
         CSLockGuard lock(trackedCs_);
@@ -2433,7 +2465,10 @@ bool EngineCore::ReopenProcessHandle(DWORD pid) {
             oldWaitHandle = tp->waitHandle;
             tp->waitHandle = nullptr;
         }
-        tp->waitProcessHandle.reset();
+        // Move SYNCHRONIZE handle out instead of closing here.
+        // MSDN: closing hObject while wait is still pending is undefined behaviour.
+        // oldWaitProcessHandle is closed after UnregisterWaitEx returns below.
+        oldWaitProcessHandle = std::move(tp->waitProcessHandle);
 
         // Free old context
         auto oldCtxIt = waitContexts_.find(pid);
@@ -2480,6 +2515,8 @@ bool EngineCore::ReopenProcessHandle(DWORD pid) {
             waitUnregisterCount_.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    // Close old SYNCHRONIZE handle after wait is cancelled/completed (MSDN compliance).
+    oldWaitProcessHandle.reset();
     delete oldContext;
 
     wchar_t logBuf[64];
@@ -2937,6 +2974,8 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
 
     if (!isChild) {
         // Root process - try to create and assign to Job Object
+        LOG_RACE(L"CAJ-enter pid=%lu tid=%lu lock=%d",
+                 pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread());
         if (CreateAndAssignJobObject(pid, scopedHandle.get())) {
             inJob = true;
         } else {
@@ -3018,6 +3057,9 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
             evictList = SelectEvictionCandidates(trackedProcesses_, toEvict);
         }
 
+        LOG_RACE(L"MAP-insert pid=%lu tid=%lu lock=%d sz=%zu",
+                 pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread(),
+                 trackedProcesses_.size());
         trackedProcesses_[pid] = std::move(tracked);
         if (context) {
             waitContexts_[pid] = context;
@@ -3191,6 +3233,9 @@ void EngineCore::RemoveTrackedProcess(DWORD pid) {
 
             waitHandleToUnregister = it->second->waitHandle;
             it->second->waitHandle = nullptr;
+            LOG_RACE(L"MAP-erase pid=%lu tid=%lu lock=%d sz=%zu",
+                     pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread(),
+                     trackedProcesses_.size());
             trackedProcesses_.erase(it);
         }
 
@@ -3216,7 +3261,8 @@ void EngineCore::RemoveTrackedProcess(DWORD pid) {
         }
     }
 
-    // Unregister outside lock with INVALID_HANDLE_VALUE to wait for callback completion
+    // Unregister outside lock with INVALID_HANDLE_VALUE to wait for callback completion.
+    // Blocks until OnProcessExit returns, ensuring WaitCallbackContext is not freed mid-callback.
     if (waitHandleToUnregister) {
         if (!UnregisterWaitEx(waitHandleToUnregister, INVALID_HANDLE_VALUE)) {
             shutdownWarnings_.fetch_add(1);

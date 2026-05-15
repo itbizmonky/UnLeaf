@@ -1,7 +1,7 @@
 # UnLeaf v1.1.0 Project Context
 
-> **最終更新**: 2026-05-04
-> **ステータス**: **v1.1.5 リリース済み** — §9.20: ETW 安定性改善 (Windows 11 Build 26200)。`MatchAnyKeyword=0x30` → `0` 根本修正 (プロバイダが keyword=0 でイベント発行するため非ゼロ MatchAnyKeyword が全コールバックを無音ブロックしていた)。ETW バッファ拡張 (128KB/8min/64max)。ConsumerThread 診断ログ強化。ログレベル正規化 (OpenTraceW/ProcessTrace ALERT→INFO、Lost event ALERT→DEBUG)。Lost event DEBUG ログ 60s レート制限 (`lastLostLogTime_`)。`[DIAG]` に `etwLost=N` フィールド追加。ビルド警告ゼロ・151/151 PASS 確認済み。
+> **最終更新**: 2026-05-15
+> **ステータス**: **v1.1.5 稼働中・純 Release 運用中**
 
 ---
 
@@ -32,6 +32,7 @@
 | ETW 観測性強化 (LOG_ALERT + firstCallbackLogged_ + DIAG etwAge/mode) | ✅ 実装完了・v1.1.4 に含む (2026-05-01) |
 | ETW 調査: MatchAnyKeyword=0x30 root cause 特定・修正 | ✅ 確認済み (2026-05-04) — MatchAnyKeyword=0 に変更し ETW デリバリ回復 |
 | §9.20 ETW 安定性改善 (MatchAnyKeyword・バッファ拡張・ログ最適化) | ✅ 実装完了・v1.1.5 リリース済み (2026-05-04) |
+| Incident #2/#3: v1.1.5 クラッシュ (2026-05-07/15) | ✅ Fix 3 適用済み。純 Release 運用で継続 (2026-05-15) |
 | v1.1.0 リリース (§9.00〜§9.09 メモリ安定化) | ✅ 完了 (2026-03-26) |
 | RegistryPolicyManager v5 (IFEO/PT split) | ✅ 実装完了 (2026-03-29) |
 | CPU 暴走対策 (SetEvent 責務分離 + スピン検知) | ✅ 実装完了 (2026-03-29) |
@@ -264,6 +265,17 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 
 **修正:** §9.16 (v1.1.2) で `RemoveTrackedProcess()` に `jobObjects_.erase(pid)` を追加。
 再発なし。
+
+### Incident #2 / #3: v1.1.5 クラッシュ（調査終了・純Release運用へ復帰）
+
+| インシデント | 日時 | 例外コード | ntdll offset | dump |
+|------------|------|-----------|-------------|------|
+| #2 | 2026-05-07 13:49:14 | `0xc0000005` | `0x1cd74` | 0 バイト |
+| #3 | 2026-05-15 20:50:09 | `0xc0000005` | `0x11d17` | 0 バイト |
+
+**状況:** 根本原因未確定。  
+**対応:** Fix 3（`ReopenProcessHandle` MSDN 準拠修正）のみ適用。純 Release 運用で継続。  
+**備考:** 再発時に改めて調査する。
 
 ---
 

@@ -153,6 +153,13 @@ set_target_properties(UnLeaf_Service PROPERTIES
     OUTPUT_NAME "UnLeaf_Service"
 )
 
+# レースコンディション診断ログ (デバッグ調査用、デフォルト OFF)
+option(UNLEAF_RACE_DEBUG "Enable race detection logging for crash diagnosis" OFF)
+if(UNLEAF_RACE_DEBUG)
+    target_compile_definitions(UnLeaf_Service PRIVATE UNLEAF_RACE_DEBUG)
+    message(STATUS "UNLEAF_RACE_DEBUG: ON — race detection logging enabled")
+endif()
+
 # =============================================================================
 # UnLeaf_Manager (UI) - 条件付きビルド
 #

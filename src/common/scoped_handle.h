@@ -12,6 +12,7 @@
 
 #include <windows.h>
 #include <winsvc.h>
+#include <atomic>
 #include <memory>
 #include <type_traits>
 
@@ -129,20 +130,43 @@ public:
     CriticalSection(const CriticalSection&) = delete;
     CriticalSection& operator=(const CriticalSection&) = delete;
 
+#ifdef UNLEAF_RACE_DEBUG
     void lock() noexcept {
         ::EnterCriticalSection(&cs_);
+        ownerDepth_.fetch_add(1, std::memory_order_relaxed);
+        ownerThread_.store(GetCurrentThreadId(), std::memory_order_relaxed);
     }
-
     void unlock() noexcept {
+        if (ownerDepth_.fetch_sub(1, std::memory_order_relaxed) == 1) {
+            ownerThread_.store(0, std::memory_order_relaxed);
+        }
         ::LeaveCriticalSection(&cs_);
     }
-
     bool try_lock() noexcept {
-        return ::TryEnterCriticalSection(&cs_) != 0;
+        if (::TryEnterCriticalSection(&cs_) != 0) {
+            ownerDepth_.fetch_add(1, std::memory_order_relaxed);
+            ownerThread_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            return true;
+        }
+        return false;
     }
+    bool IsHeldByCurrentThread() const noexcept {
+        return ownerDepth_.load(std::memory_order_relaxed) > 0 &&
+               ownerThread_.load(std::memory_order_relaxed) == GetCurrentThreadId();
+    }
+#else
+    void lock() noexcept { ::EnterCriticalSection(&cs_); }
+    void unlock() noexcept { ::LeaveCriticalSection(&cs_); }
+    bool try_lock() noexcept { return ::TryEnterCriticalSection(&cs_) != 0; }
+    bool IsHeldByCurrentThread() const noexcept { return false; }
+#endif
 
 private:
     CRITICAL_SECTION cs_;
+#ifdef UNLEAF_RACE_DEBUG
+    std::atomic<DWORD> ownerThread_{0};
+    std::atomic<int>   ownerDepth_{0};
+#endif
 };
 
 // RAII lock guard for CriticalSection
