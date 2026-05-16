@@ -277,6 +277,18 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 **対応:** Fix 3（`ReopenProcessHandle` MSDN 準拠修正）のみ適用。純 Release 運用で継続。  
 **備考:** 再発時に改めて調査する。
 
+#### 調査経緯（2026-05-15）
+
+| フェーズ | 内容 |
+|---------|------|
+| Incident #3 発生 | 2026-05-15 20:50:09、0xc0000005 in ntdll.dll (offset 0x11d17)。dump 0 バイト、UnLeaf ログにエラーなし |
+| 初期検討 | Page Heap 有効化・Fix 1/2/3 投入・UNLEAF_RACE_DEBUG ビルドを検討 |
+| 方針転換 | 診断フェーズ継続より純 Release 運用復帰を優先。診断コード追加を全面禁止 |
+| 採用した修正 | **Fix 3 のみ**: `ReopenProcessHandle` でデッドコード内の MSDN 違反（ロック内 SYNCHRONIZE ハンドルクローズ）を修正 |
+| 見送った修正 | Fix 1（`WT_EXECUTEONLYONCE` → `WT_EXECUTEDEFAULT`）: 根本原因未確定のため保留。Fix 2（`[WAIT] stale-handle` LOG_ALERT）: 純 Release 方針により見送り |
+| UNLEAF_RACE_DEBUG | インフラ（CMakeLists option・scoped_handle.h・LOG_RACE マクロ）はコードに保持。デフォルト OFF、Release への影響ゼロ |
+| コミット | `924f207` fix: finalize Fix 3 and return to pure release operation |
+
 ---
 
 ## 9. リリース確認事項
