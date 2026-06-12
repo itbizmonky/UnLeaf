@@ -333,6 +333,13 @@ UnLeaf/
 
 ## Changelog
 
+### v1.1.6 (2026-06-12)
+
+**SCM Service Self-Recovery**
+- SCM Recovery Actions configured: service auto-restarts on abnormal exit (1st crash: 10 s / 2nd: 30 s / 3rd+: 60 s)
+- Normal stops (Manager Stop button, OS shutdown) do not trigger recovery (`fFailureActionsOnNonCrashFailures=FALSE`)
+- Recovery operates without Manager running
+
 ### v1.1.5 (2026-05-04)
 
 **ETW Stability Improvements (Windows 11 Build 26200)**

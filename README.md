@@ -333,6 +333,13 @@ UnLeaf/
 
 ## 更新履歴 (Changelog)
 
+### v1.1.6 (2026-06-12)
+
+**SCM サービス自己復旧**
+- SCM Recovery Actions を設定: 異常終了時に SCM がサービスを自動再起動 (1回目10s / 2回目30s / 3回目以降60s)
+- 手動停止・正常停止では Recovery Actions は発動しない (`fFailureActionsOnNonCrashFailures=FALSE`)
+- Manager 未起動状態でも SCM による自動復旧が機能
+
 ### v1.1.5 (2026-05-04)
 
 **ETW 安定性改善 (Windows 11 Build 26200)**

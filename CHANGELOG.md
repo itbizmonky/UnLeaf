@@ -4,6 +4,13 @@ All notable changes to UnLeaf will be documented in this file.
 
 ---
 
+## [1.1.6] - 2026-06-12
+
+### Added
+- **SCM Recovery Actions**: `ServiceController::InstallService()` now configures Windows SCM failure-recovery actions via `ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)`. On the first crash the service restarts after 10 s, second crash after 30 s, third and all subsequent crashes after 60 s (`dwResetPeriod = 86400 s` resets the failure counter once per day). `SERVICE_FAILURE_ACTIONS_FLAG` with `fFailureActionsOnNonCrashFailures = FALSE` ensures that normal stops (Manager Stop button, OS shutdown) do not trigger recovery. Actions are applied on both fresh install and update of an existing service. Log output: `[SERVICE] Recovery actions configured` (new install) or `[SERVICE] Existing service detected; recovery actions refreshed` (existing service). On failure: `[SERVICE] Failed to configure recovery actions (error=XXXXX)`
+
+---
+
 ## [1.1.5] - 2026-05-04
 
 ### Fixed
