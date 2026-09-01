@@ -4,6 +4,23 @@ All notable changes to UnLeaf will be documented in this file.
 
 ---
 
+## [1.1.7] - 2026-08-31
+
+### Added
+- **Manager UI localization (Japanese/English)**: New `Strings` class (`src/manager/strings.h/.cpp`) loads UI text from JSON source files (`resources/strings/strings_ja.json` / `strings_en.json`, 43 keys) that are embedded into a generated C++ header at build time via `scripts/gen_strings.ps1` — no runtime file I/O. Initial language is detected from the OS locale (Japanese if the locale starts with `ja`, otherwise English) and the user's choice is persisted to `manager_language.txt` (independent of `UnLeafConfig`/INI)
+- **Basic menu bar**: `src/manager/menu_bar.h/.cpp` adds `File > Exit` and `Settings > Language` (Japanese/English, current language checked). Help/About and other menu items are deferred to a future change
+- **Button-only styled font for English**: A dedicated auto-fit font (`fonts_.btnFit`) is shared by the 5 owner-drawn buttons. When displaying English, the font family falls back through `Bahnschrift` → `Segoe UI Variable Display` → `Segoe UI` (all Windows-standard, existence-checked via `EnumFontFamiliesExW`); Japanese continues to use Yu Gothic UI. The size is capped at the same size as the general body text (`fonts_.normal`, 12pt) rather than growing to fill the button box, and only shrinks if the translated text would otherwise be clipped
+
+### Changed
+- Layout is now fully invariant across languages and startup locales: `ComputeLayoutMetrics()` and `MeasureButtons()` measure text using a fixed reference font (Yu Gothic UI, created and destroyed on the spot) instead of the language-following fonts, so layout math never depends on which language is displayed. The target-process `LISTBOX` gained `LBS_NOINTEGRALHEIGHT` to stop the OS from auto-snapping its height to a font-dependent multiple
+- `fonts_.logToggle` was split out from `fonts_.sm` so the "Log Output" toggle is fully decoupled from the language-following font group
+
+### Notes
+- Out of scope for localization/font changes by design: the live log section (label, column headers, `hwndLogToggle_`, right-click context menu, export file filter) and the window title/tray tooltip ("UnLeaf Manager", brand name) — all remain exactly as before, in Yu Gothic UI, regardless of language
+- No changes to `UnLeaf_Service.exe` (Engine). Manager-only release. See `docs/Manager_Specification.md` §4.4 and §G for implementation detail
+
+---
+
 ## [1.1.6] - 2026-06-12
 
 ### Added

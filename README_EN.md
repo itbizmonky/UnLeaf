@@ -333,6 +333,16 @@ UnLeaf/
 
 ## Changelog
 
+### v1.1.7 (2026-08-31)
+
+**Manager UI Localization + Basic Menu Bar**
+- Added Japanese/English language switching. UI strings are embedded into a generated header at build time from JSON source files — no runtime file I/O
+- Added a basic menu bar: File > Exit, Settings > Language
+- Layout (control positions/sizes) is now fully invariant across language switches and startup locales
+- English display now uses `Bahnschrift` (Windows-standard) for buttons, with a `Segoe UI Variable Display` → `Segoe UI` fallback chain; Japanese continues to use Yu Gothic UI
+- The live log area (label, column headers, toggle, context menu, font) is intentionally excluded from translation and font changes — unchanged
+- No changes to `UnLeaf_Service.exe` (Engine). Manager-only release
+
 ### v1.1.6 (2026-06-12)
 
 **SCM Service Self-Recovery**

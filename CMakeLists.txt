@@ -177,6 +177,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
         src/manager/service_controller.cpp
         src/manager/ipc_client.cpp
         src/manager/log_engine.cpp
+        src/manager/strings.cpp
+        src/manager/menu_bar.cpp
     )
 
     set(MANAGER_HEADERS
@@ -184,6 +186,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
         src/manager/service_controller.h
         src/manager/ipc_client.h
         src/manager/resource.h
+        src/manager/strings.h
+        src/manager/menu_bar.h
+        src/manager/generated/strings_data.h
     )
 
     # リソースファイル (管理者権限マニフェストを含む)

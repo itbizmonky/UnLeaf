@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
-> **対象バージョン**: v1.1.6 (C++ Native)
-> **最終更新**: 2026-06-12
+> **対象バージョン**: v1.1.7 (C++ Native)
+> **最終更新**: 2026-08-31
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -2581,6 +2581,14 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 ---
 
 ## F. 変更履歴 (Changelog)
+
+### v1.1.7 (2026-08-31)
+
+**UI多言語化 + 基本メニューバー (Manager 側のみ — エンジン変更なし)**
+
+エンジン (`UnLeaf_Service.exe`) に変更はない。Manager UI に日本語・英語の2言語切替と基本メニューバー (File > 終了、設定 > 言語) を追加 (Manager 側実装)。詳細は `docs/Manager_Specification.md` §4.4・§G (v1.1.7) を参照。
+
+---
 
 ### v1.1.6 (2026-06-12)
 

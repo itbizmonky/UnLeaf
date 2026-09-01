@@ -1,54 +1,47 @@
-# 🍃  UnLeaf v1.1.6 — SCM Service Self-Recovery
+# 🍃  UnLeaf v1.1.7 — Manager UI 多言語化 + 基本メニューバー
 
-Windows 11 / 10 向けゼロオーバーヘッド EcoQoS オプティマイザ **UnLeaf** のパッチリリース **v1.1.6** をリリースしました。
-Incident #2/#3（原因未確定クラッシュ）の根本解明ではなく **可用性向上** を優先し、Windows SCM の Recovery Actions によるサービス自動再起動機能を実装します。
+Windows 11 / 10 向けゼロオーバーヘッド EcoQoS オプティマイザ **UnLeaf** のマイナーリリース **v1.1.7** をリリースしました。
+本リリースは Manager UI のみの改修です。エンジン (`UnLeaf_Service.exe`) の EcoQoS 解除ロジックに変更はありません。
 
 - README: [English](README_EN.md) | [日本語](README.md)
 - 詳細な仕様はこちら: [Technical specifications](docs/Engine_Specification.md)
 
 ---
 
-## ⚡ v1.1.6 の変更点 (What's New)
+## ⚡ v1.1.7 の変更点 (What's New)
 
-### 🛡️ SCM サービス自己復旧
+### 🌐 Manager UI 多言語化(日本語・英語)
 
-`UnLeaf_Service.exe` が異常終了した際、Windows SCM (Service Control Manager) が自動的にサービスを再起動するように設定します。
+UI文字列を JSON 原本から抽出し、ビルド時に C++ ヘッダへ埋め込む方式で日本語・英語の2言語切替に対応しました。実行時に外部ファイルを読み込むことは一切ありません。
 
 | 項目 | 内容 |
 |------|------|
-| 1回目の障害 | 10 秒後に再起動 |
-| 2回目の障害 | 30 秒後に再起動 |
-| 3回目以降の障害 | 60 秒後に再起動 (SCM は最後のアクションを継続使用) |
-| 失敗カウンタリセット | 24 時間 (86,400 s) |
-| 正常停止時 | Recovery Actions を発動しない |
+| 対応言語 | 日本語 / 英語 |
+| 初期言語 | OS の UI 言語 (日本語ロケールなら日本語、それ以外は英語) |
+| 言語の記憶 | 一度切り替えると `manager_language.txt` に保存され、次回起動時に復元 |
+| 切替方法 | メニューバー「設定」→「言語」 |
 
-#### 動作保証
+### 📋 基本メニューバーの追加
 
-- **`taskkill /f /im UnLeaf_Service.exe`** → SCM が 10 秒後に自動再起動
-- **Manager の Stop ボタン（正常停止）** → 再起動しない (`fFailureActionsOnNonCrashFailures=FALSE`)
-- **Manager 未起動状態** → SCM が復旧（Manager 依存なし）
+これまでメニューバーが無く「終了」への導線がトレイアイコンの右クリックのみだった点を改善しました。
 
-#### 設定タイミング
+- **File** メニュー: 終了
+- **設定** メニュー: 言語 (日本語 / English)
 
-Recovery Actions は SCM 永続設定（レジストリ）です。Manager から「サービス登録」を実行した時点で設定されます。既存インストール済みの場合も再インストール操作で設定が更新されます。
+Help・About・詳細設定ダイアログは今回のスコープ外とし、今後の別リリースで追加予定です。
 
-#### ログ出力
+### 🎨 レイアウト完全固定 + ボタン専用フォント
 
-```
-I [SERVICE] Recovery actions configured           ← 新規インストール時
-I [SERVICE] Existing service detected; recovery actions refreshed  ← 既存サービス更新時
-E [SERVICE] Failed to configure recovery actions (error=XXXXX)     ← 設定失敗時
-```
+言語切替や初期表示言語の違いによって、ボタンやラベルの座標・サイズが一切変化しない設計にしました。
 
----
+- レイアウト計算 (`ComputeLayoutMetrics` / `MeasureButtons`) は、表示に使うフォントとは独立した固定リファレンスフォントで計測するよう分離
+- 対象プロセスリストの `LISTBOX` に `LBS_NOINTEGRALHEIGHT` を追加し、フォント変更による意図しない高さの自動調整を防止
+- サービス/対象操作ボタン (5個) のみ、英語表示時に Windows 標準搭載の `Bahnschrift` フォント (フォールバック: Segoe UI Variable Display → Segoe UI) を使用。日本語表示は引き続き Yu Gothic UI
+- ボタンフォントのサイズは本文サイズ (12pt) を上限とし、収まらない場合のみ自動縮小するセーフティネット方式
 
-## 📊 修正効果
+### 🔒 ライブログは完全に対象外
 
-| ケース | v1.1.5 | v1.1.6 |
-|--------|--------|--------|
-| サービス強制終了後の復旧 | 手動再起動が必要 | SCM が 10 s 後に自動再起動 |
-| Manager 未起動時の復旧 | 不可 | 可 (SCM 標準機能) |
-| 手動停止後の誤再起動 | — | 発生しない |
+ライブログ (ラベル・列見出し・トグルボタン・右クリックメニュー・フォント) は今回の多言語化・フォント変更の対象外とし、該当コードは一切変更していません。表示言語に関わらず常に現状のまま動作します。
 
 ---
 
@@ -57,12 +50,12 @@ E [SERVICE] Failed to configure recovery actions (error=XXXXX)     ← 設定失
 ソースコードをビルドする必要はありません。今すぐ使い始めることができます。
 
 1. [Releases](../../releases) ページにアクセスします。
-2. 最新の `UnLeaf_v1.1.6.zip` をダウンロードし、任意のフォルダに解凍します。
+2. 最新の `UnLeaf_v1.1.7.zip` をダウンロードし、任意のフォルダに解凍します。
 3. `UnLeaf_Manager.exe` を実行します (初回のみ、サービス登録のために管理者権限の確認ダイアログが出ます)。
 4. 最適化したいアプリ (例: `discord.exe`, `obs64.exe`) をリストに追加し、「Start Service」を押すだけです。
 5. あとは Manager を閉じても、静かなエンジンが常にあなたの PC を守り続けます。
 
-> **既存ユーザーの方へ**: 「サービス登録解除」→「サービス登録・実行」の順に操作することで Recovery Actions が設定されます。
+> **既存ユーザーの方へ**: 上書きインストールで問題ありません。サービスの再登録は不要です (Manager UI のみの変更のため)。
 
 ---
 
@@ -85,6 +78,12 @@ cmake --build . --config Release
 ctest --test-dir build -C Release --output-on-failure
 # Expected: 151/151 tests passed
 ```
+
+---
+
+## ⚠️ 既知の問題
+
+特になし。日英2回起動の実機比較で全コントロールの座標・サイズが完全一致することを確認済みです。
 
 ---
 
