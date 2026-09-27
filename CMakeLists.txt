@@ -183,6 +183,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
 
     set(MANAGER_HEADERS
         src/manager/main_window.h
+        src/manager/log_display_policy.h
         src/manager/service_controller.h
         src/manager/ipc_client.h
         src/manager/resource.h

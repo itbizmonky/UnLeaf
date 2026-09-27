@@ -1,7 +1,7 @@
 # UnLeaf v1.1.0 Project Context
 
-> **最終更新**: 2026-05-15
-> **ステータス**: **v1.1.5 稼働中・純 Release 運用中**
+> **最終更新**: 2026-09-26
+> **ステータス**: **v1.1.7 稼働中・純 Release 運用中 (エンジン修正 2 件 + Manager ログ表示変更 1 件が未リリース。1 件目のエンジン修正のみ実機配備済み・2 件目は未配備)**
 
 ---
 
@@ -25,15 +25,17 @@
 | 検証項目 | 結果 |
 |---------|------|
 | Manager UI多言語化(日英2言語) + 基本メニューバー(File>終了、設定>言語) | ✅ 実装完了・ビルド/実機確認済み・**未リリース** (2026-08-31)。レイアウトは言語に関わらず完全固定(実機比較で全コントロール座標・サイズ完全一致)。言語追従フォントは5ボタンのみ(Bahnschrift、上限は元サイズ据え置きでセーフティネット方式)、それ以外(対象ラベル・ステータス・ライブログ全般)は常にYu Gothic UI固定。詳細は `.claude/plans/UI_Localization_Menu_Plan.md` 参照 |
-| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-05-01) |
-| ユニットテスト | ✅ 151/151 PASS (2026-05-01) |
+| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (Service 2026-09-26 15:19 / Manager 2026-09-27 00:57、`build\Release` に反映済み。修正前の Service exe・PDB は `#BACKUP\20260926_BK\` に退避) |
+| ユニットテスト | ✅ 151/151 PASS (2026-09-26) |
 | §9.14 ServiceEngine メモリ増加対策 | ✅ 実装完了 (2026-04-03) |
 | §9.18 EcoQoS 検出補強 + ETW cold-dead 検知拡張 | ✅ 実装完了・v1.1.3 リリース済み (2026-04-28) |
 | §9.19 ETW Callback Non-Blocking Fix | ✅ 実装完了・v1.1.4 リリース済み (2026-05-01) |
 | ETW 観測性強化 (LOG_ALERT + firstCallbackLogged_ + DIAG etwAge/mode) | ✅ 実装完了・v1.1.4 に含む (2026-05-01) |
 | ETW 調査: MatchAnyKeyword=0x30 root cause 特定・修正 | ✅ 確認済み (2026-05-04) — MatchAnyKeyword=0 に変更し ETW デリバリ回復 |
 | §9.20 ETW 安定性改善 (MatchAnyKeyword・バッファ拡張・ログ最適化) | ✅ 実装完了・v1.1.5 リリース済み (2026-05-04) |
-| Incident #2/#3: v1.1.5 クラッシュ (2026-05-07/15) | ✅ Fix 3 適用済み。純 Release 運用で継続 (2026-05-15) |
+| Incident #2/#3 + 2026-08〜09 クラッシュ (WER ダンプ 9 件) | ✅ 根本原因確定 (2026-09-26): `InitialScan` の親 PID 循環 → 無限再帰 → スタックオーバーフロー。`collectDescendants` に visited 集合を追加済み・**未リリース (バージョン未確定)**・修正版 Service は実機 (`C:\tools\自作アプリ\UnLeaf`) に**配備済み** (2026-09-26 15:20、ユーザー実施。以降クラッシュ 0 件だが循環は未再発のため実機での実証は未了)。詳細は §8 |
+| ETW 停止 (`DEGRADED_ETW`) 警告 — 孤児 ETW セッションが原因 | ✅ **根本原因確定・恒久対策実装済み (2026-09-27)**。9/23 04:10 にクラッシュしたプロセス (PID 5028) の ETW セッション `UnLeafProcessMonitor_5028` が OS に残存 (`logman query -ets` で `実行中` を確認)。マシンが 9/16 以降再起動されていないため消えず、以後の再起動 (00:17・00:34・09:34、いずれもサービス完全再作成後含む) すべてで新セッション (例 `UnLeafProcessMonitor_32600`) がイベントを配信できず、4 分後に Cold-dead → 縮退を繰り返していた。**暫定対応 (実施済み)**: 管理者権限で `logman stop UnLeafProcessMonitor_5028 -ets` 実行 → `Restart-Service UnLeafService` → 制御ループ開始 0.7 秒後 (15:23:04.796) に `[ETW] First callback received` — 再発なしを確認。**恒久対策 (実装・ビルド確認済み・未リリース)**: `ProcessMonitor::Start()` に `CleanupOrphanedSessions()` を追加 (`process_monitor.h/cpp`)。自 PID 以外の `UnLeafProcessMonitor_*` セッションを `QueryAllTracesW` で検出し `ControlTraceW(STOP)`。管理者権限の隔離ラボ (`UnLeafProcessMonitor_LABTEST_*`) で自セッション温存・他セッション停止・無関係セッション不可侵を確認、非管理者コンソール実行 (`--debug`) で無権限時に no-op へ縮退し回帰が無いことを確認。Release 警告ゼロ・151/151 PASS。実機での自動解消 (次に孤児が発生した際) は未確認。今回のクラッシュ修正 (collectDescendants) とは別コード (ETW 側) |
+| Manager ライブログ表示ポリシー (技術的な情報ログの非表示 + 既知の ETW 警告の言い換え) | ✅ 実装完了・ビルド/検証済み・**未リリース** (2026-09-27)。表示のみの絞り込みで `UnLeaf.log` は全件保持。実ログ 1,355 行中 243 行 (18%) を表示。`log_display_policy.h` 新設、Manager_Specification §7.9。Manager 実機表示は未確認 (ユーザー確認待ち) |
 | v1.1.0 リリース (§9.00〜§9.09 メモリ安定化) | ✅ 完了 (2026-03-26) |
 | RegistryPolicyManager v5 (IFEO/PT split) | ✅ 実装完了 (2026-03-29) |
 | CPU 暴走対策 (SetEvent 責務分離 + スピン検知) | ✅ 実装完了 (2026-03-29) |
@@ -267,29 +269,45 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 **修正:** §9.16 (v1.1.2) で `RemoveTrackedProcess()` に `jobObjects_.erase(pid)` を追加。
 再発なし。
 
-### Incident #2 / #3: v1.1.5 クラッシュ（調査終了・純Release運用へ復帰）
+### Incident #2 / #3 および 2026-08〜09 のクラッシュ: 根本原因確定 (2026-09-26)
 
-| インシデント | 日時 | 例外コード | ntdll offset | dump |
-|------------|------|-----------|-------------|------|
-| #2 | 2026-05-07 13:49:14 | `0xc0000005` | `0x1cd74` | 0 バイト |
-| #3 | 2026-05-15 20:50:09 | `0xc0000005` | `0x11d17` | 0 バイト |
+**結論:** `EngineCore::InitialScan()` の `collectDescendants` が親 PID リンクの循環で無限再帰し、エンジンスレッドのスタック (1 MB) を使い切って異常終了していた。内蔵ダンプが 0 バイトだったのは、フィルタが同じ枯渇スタック上で `MiniDumpWriteDump` を実行し二重障害を起こすため。
 
-**状況:** 根本原因未確定。  
-**対応:** Fix 3（`ReopenProcessHandle` MSDN 準拠修正）のみ適用。純 Release 運用で継続。  
-**備考:** 再発時に改めて調査する。
+**証拠 (WER ダンプ 9 件、`D:\IDE\Claude\UnLeaf\#dump\` に保管):**
 
-#### 調査経緯（2026-05-15）
+| 日時 | 稼働時間 | 備考 |
+|------|---------|------|
+| 2026-08-14 09:25:15 / 09:25:49 | 4 秒 / 4 秒 | v1.1.6 (PDB なし) |
+| 2026-08-21 18:27:49 → 18:28:02 | 2 日 8 時間 → 3 秒 | v1.1.6 (PDB なし) |
+| 2026-08-24 15:39:47 → 15:40:01 | 6 時間 27 分 → 3 秒 | v1.1.6 (PDB なし) |
+| 2026-09-02 17:43:10 → 17:43:25 | 23 時間 15 分 → 5 秒 | v1.1.7 (PDB 一致) |
+| 2026-09-23 04:10:20 | 7 日 2 時間 | v1.1.7 (PDB 一致) |
 
-| フェーズ | 内容 |
-|---------|------|
-| Incident #3 発生 | 2026-05-15 20:50:09、0xc0000005 in ntdll.dll (offset 0x11d17)。dump 0 バイト、UnLeaf ログにエラーなし |
-| 初期検討 | Page Heap 有効化・Fix 1/2/3 投入・UNLEAF_RACE_DEBUG ビルドを検討 |
-| 方針転換 | 診断フェーズ継続より純 Release 運用復帰を優先。診断コード追加を全面禁止 |
-| 採用した修正 | **Fix 3 のみ**: `ReopenProcessHandle` でデッドコード内の MSDN 違反（ロック内 SYNCHRONIZE ハンドルクローズ）を修正 |
-| 見送った修正 | Fix 1（`WT_EXECUTEONLYONCE` → `WT_EXECUTEDEFAULT`）: 根本原因未確定のため保留。Fix 2（`[WAIT] stale-handle` LOG_ALERT）: 純 Release 方針により見送り |
-| UNLEAF_RACE_DEBUG | インフラ（CMakeLists option・scoped_handle.h・LOG_RACE マクロ）はコードに保持。デフォルト OFF、Release への影響ゼロ |
-| コミット | `924f207` fix: finalize Fix 3 and return to pure release operation |
+- 9 件全てで、クラッシュスレッドのスタックに `InitialScan` ラムダ + `ToLower` の同一リターンアドレスが各約 7,100 回並ぶ。障害位置はスタック限界 +0xFE8 付近で、8 月 (v1.1.6) と 9 月 (v1.1.7) で同じ
+- 09-23 のダンプで元の例外 `0xC00000FD` (スタックオーバーフロー) を直接確認。継続中のループは PID `12948` ↔ `2036` の 2 周期 (ヒープが mini ダンプに無いためプロセス名は不明)
+- 循環の発生: 対象プロセスの元の親 (ランチャー等) が終了し、その PID が対象自身の子に再利用される。Toolhelp は親 PID を検証しない。`InitialScan` は起動時・設定リロード時・NORMAL モード 20 秒周期 (§9.18) で走るため、稼働 6 時間〜7 日後に発症し、SCM 再起動後も同じプロセス表なので起動 3〜5 秒後に再クラッシュした (4 組)
+- 0 バイトの機序: `CrashFilter` は枯渇したスタック (フィルタ突入時で約 8 KB) 上で `MiniDumpWriteDump` を呼ぶ → `ntdll!LdrpResGetResourceDirectory` 内で二重障害 → KernelBase がフィルタ内の障害を握りつぶす → 空ファイル。WER には二重障害の `0xC0000005 in ntdll` が報告される (Incident #2/#3 の症状と一致)。戻り値は確認していなかった
+- 内蔵ダンプは 2026-05-07 以降 17 件全て 0 バイト。WER LocalDumps は同じクラッシュで全て有効ダンプ (約 1.7 MB)。開発機では他ソフトの LocalDumps キーの副作用で既定値により出力されていた (UnLeaf 専用エントリなし)
 
+**Incident #2/#3 との関係:** 同一症状 (`0xc0000005 in ntdll`、ダンプ 0 バイト)。当時のダンプが無いため同一原因は**推定**。
+
+**修正 (未リリース・バージョン未確定):** `engine_core.cpp` の `collectDescendants` にルートごとの visited 集合 (ルート含む) を追加。循環なし入力では結果・順序とも従来と同一 (Engine_Specification §12.10)。
+
+| 検証 | 結果 |
+|------|------|
+| ラボ再現 (実コードと同形の再帰 + PID 循環、1 MB スレッド) | 現行フィルタ: `0xC0000005`・ダンプ 0 バイト (本番と同じ)。修正版: クラッシュせず該当の子を 1 件返す |
+| ランダムなプロセス表 (循環なし 12,000 / 循環あり 12,000) | 循環なし: 旧実装と要素・順序が完全一致。循環あり: 全件終了し、結果集合が「到達可能な子孫」と完全一致 (重複・ルート混入なし) |
+| Release ビルド / ユニットテスト | 警告ゼロ / 151/151 PASS (`build\Release` に反映済み) |
+
+**PDB の所在 (重要):** 実機に配備中の修正前 v1.1.7 バイナリと対応する `UnLeaf_Service.exe` / `.pdb` (2026-08-31 23:57 ビルド) は `#BACKUP\20260926_BK\` に退避済み。`#dump\` の 9/2・9/23 のダンプの解析にはこの PDB が必須 (`build\Release` の PDB は修正版に置き換わった)。
+
+**未実施 (次のアクション):** バージョン付与・リリースはユーザー指示待ち (バージョン変更は明示指示がない限り禁止)。
+
+**ダンプ運用の決定:** 内蔵ダンプ (`crash_handler`、`CrashDump` 既定 0) はコード変更なしで維持。確実な取得は OS 標準の WER LocalDumps を推奨し、手順を Engine_Specification §11.6 / README / README_EN に記載済み。内蔵ダンプ機能の廃止は別タスク (未着手)。現在の実機 `UnLeaf.ini` は `CrashDump=1` のまま (変更はユーザー判断)。
+
+**運用上の注意:**
+- ダンプ解析にはそのバイナリに対応する PDB が必須。`build.ps1` は `build` ディレクトリを削除するため、配備したバイナリの PDB はリリースごとに別途保管すること (8 月分のダンプは v1.1.6 の PDB が無く関数名を解決できなかった)
+- Fix 3 (`ReopenProcessHandle` の MSDN 準拠修正、コミット `924f207`) は適用済みのまま。Fix 1 (`WT_EXECUTEONLYONCE` → `WT_EXECUTEDEFAULT`) は、Incident #2/#3 が本件と同一原因なら不要。UNLEAF_RACE_DEBUG インフラ (CMakeLists option・scoped_handle.h・LOG_RACE マクロ) はコードに保持 (既定 OFF、Release への影響なし)
 ---
 
 ## 9. リリース確認事項

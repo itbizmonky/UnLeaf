@@ -182,9 +182,23 @@ Once enabled, any unhandled exception inside `UnLeaf_Service.exe` will write a M
 ```
 
 - **Dump type**: `MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory` — includes per-thread registers / TEB pointers plus small slices of heap referenced from stack/register values (enough to diagnose cross-thread races without bloating the dump)
-- **Relationship with Windows Error Reporting (WER)**: UnLeaf's MiniDump writer is independent of WER and chains to it via `EXCEPTION_CONTINUE_SEARCH`, so both dumps are produced
-- **Debug symbols**: Release builds are compiled with `/Zi /DEBUG /OPT:REF /OPT:ICF` and always emit `UnLeaf_Service.pdb`. Load the PDB together with the dmp in WinDbg or Visual Studio for fully symbolicated analysis
+- **Relationship with Windows Error Reporting (WER)**: UnLeaf's MiniDump writer is independent of WER and chains to it via `EXCEPTION_CONTINUE_SEARCH`. However, the built-in writer runs inside the crashed process, so on a stack overflow or heap corruption it **can leave a 0-byte file**. If you need dumps to be reliable, use WER LocalDumps as described below
+- **Debug symbols**: Release builds are compiled with `/Zi /DEBUG /OPT:REF /OPT:ICF` and always emit `UnLeaf_Service.pdb`. Load the PDB together with the dmp in WinDbg or Visual Studio for fully symbolicated analysis. Keep the PDB of every binary you distribute
 - **Why disabled by default**: The `crash\` subfolder is never created unless you explicitly set `CrashDump=1`. This preserves UnLeaf's portable philosophy of never producing files or folders the user did not ask for
+
+**More reliable: the built-in Windows WER LocalDumps (elevated command prompt)**
+
+With WER LocalDumps the OS writes the dump from outside the crashed process, so it works in the situations above (it is disabled by default in Windows). Create `C:\CrashDumps` first, then run:
+
+```bat
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpFolder /t REG_EXPAND_SZ /d "C:\CrashDumps" /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpType  /t REG_DWORD /d 2 /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpCount /t REG_DWORD /d 5 /f
+```
+
+- `DumpType`: `1` = mini dump, `2` = full dump (includes the heap; size scales with memory use). `DumpCount` is how many files to keep
+- When using this method, leave UnLeaf's `CrashDump` at its default (`0`)
+- To disable: `reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /f`
 
 ---
 
@@ -332,6 +346,13 @@ UnLeaf/
 ---
 
 ## Changelog
+
+### v1.1.8 (2026-09-27)
+
+**Service crash fix + ETW monitoring stability + live log improvements**
+- **Service crash fix**: fixed a bug where the process scanner could recurse infinitely and overflow its stack, crashing the service, when an existing target process's exited parent's PID was reused by one of its own child processes. This required a rare condition and did not occur in normal use
+- **ETW monitoring stability**: the service now automatically detects and removes leftover ETW sessions from a previous instance that exited without a clean `Stop()` (e.g. a crash). With Windows Fast Startup enabled, such leftovers previously persisted until a full OS restart, causing monitoring to fall back to a degraded mode on every subsequent service restart
+- **Manager live log improvements**: internal technical log lines that are not meaningful to end users (periodic checks, etc.) are now hidden from the live log, and the warnings that remain are reworded in plain English. The log file itself still records everything
 
 ### v1.1.7 (2026-08-31)
 

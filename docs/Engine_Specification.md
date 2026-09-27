@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
-> **対象バージョン**: v1.1.7 (C++ Native)
-> **最終更新**: 2026-08-31
+> **対象バージョン**: v1.1.8 (C++ Native)
+> **最終更新**: 2026-09-27
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -127,7 +127,7 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **EngineCore** | `engine_core.h/cpp` | エンジン全体の制御。フェーズ管理、EcoQoS 解除、プロセス追跡 |
 | **engine_logic** | `src/engine/engine_logic.h/cpp` | 純粋 C++ 決定ロジック (Win32 依存なし)。IsTargetProcess / IsCacheValid / ShouldExitPersistent / NextPhaseOnViolation / DeferredVerifyDelayMs |
 | **EnginePolicy** | `src/engine/engine_policy.h` | エンジン動作パラメータ構造体。EngineCore が `policy_` メンバとして保持し、engine_logic 関数へ参照渡しする |
-| **ProcessMonitor** | `process_monitor.h/cpp` | ETW セッション管理。プロセス起動・スレッド生成イベントの受信 |
+| **ProcessMonitor** | `process_monitor.h/cpp` | ETW セッション管理。プロセス起動・スレッド生成イベントの受信。起動時に孤児セッションを自動掃除 (§12.11) |
 | **IPCServer** | `ipc_server.h/cpp` | Named Pipe サーバー。Manager との通信、認可処理 |
 | **UnLeafConfig** | `config.h/cpp` | INI 設定ファイルの読み書き、変更検知 |
 | **RegistryPolicyManager** | `registry_manager.h/cpp` | レジストリポリシーの適用・クリーンアップ・マニフェスト永続化 |
@@ -1273,7 +1273,7 @@ if (consoleHandle_ == INVALID_HANDLE_VALUE) consoleHandle_ = nullptr;
 | 出力先 | `<install dir>\crash\UnLeaf_Service_YYYYMMDD_HHMMSS.sss.dmp` |
 | ダンプ種別 | `MiniDumpWithThreadInfo \| MiniDumpWithIndirectlyReferencedMemory` |
 | ファイル名形式 | ミリ秒精度タイムスタンプ (PID なし、単一インスタンスサービス前提) |
-| WER との関係 | `EXCEPTION_CONTINUE_SEARCH` を返却し WER / デバッガにチェインするため、MiniDump と WER が両方得られる |
+| WER との関係 | `EXCEPTION_CONTINUE_SEARCH` を返却し WER / デバッガにチェインする。ただし内蔵ダンプは障害プロセス内で実行されるため、スタック枯渇・ヒープ破損時は 0 バイトになり得る (下記「既知の制約」)。確実な取得には WER LocalDumps を推奨 |
 | フィルタ再インストール | `InterlockedCompareExchange` によりプロセスあたり 1 回のみ |
 | 旧フィルタ検出 | `SetUnhandledExceptionFilter` の戻り値 (旧フィルタ) を install 時に取得し、非 null の場合のみ `LOG_DEBUG` で記録 (chain は行わない) |
 
@@ -1294,6 +1294,36 @@ if (UnLeafConfig::Instance().IsCrashDumpEnabled()) {
     LOG_DEBUG(L"[CRASH] MiniDump handler installed (CrashDump=1)");
 }
 ```
+
+#### 既知の制約 (内蔵ダンプが 0 バイトになる条件)
+
+内蔵ダンプ (`CrashFilter` 内の `MiniDumpWriteDump(GetCurrentProcess(), ...)`) は**障害を起こしたプロセスの、障害を起こしたスレッド自身のスタック上**で実行される。このため次の状況では書き出せない (戻り値は確認していない):
+
+| 状況 | 結果 |
+|------|------|
+| スタックオーバーフロー (`0xC00000FD`) | 残りスタック (フィルタ突入時で約 8 KB) で `MiniDumpWriteDump` が動けず二重障害 (`ntdll!LdrpResGetResourceDirectory` 内)。KernelBase がフィルタ内の障害を握りつぶすためファイルは 0 バイトのまま残り、WER には二重障害の `0xC0000005 in ntdll` が報告される |
+| ヒープ破損 / 他スレッドがヒープロックを保持 | `MiniDumpWriteDump` 内部のヒープ確保が失敗またはハングし得る |
+| fast-fail (`0xC0000374` 等) | 未処理例外フィルタを経由しない |
+
+実例: 2026-08〜09 に発生した実機クラッシュ (WER ダンプ 9 件。全件で `collectDescendants` の約 7,100 段の再帰スタックとスタック限界での障害を確認、`0xC00000FD` を直接確認したのは 2026-09-23 の 1 件。原因は §12.10 の循環) では、内蔵ダンプは全て 0 バイトだった (2026-05-07 以降の内蔵ダンプ 17 件がすべて 0 バイト)。一方、障害プロセスの外で書き出す WER LocalDumps は同じクラッシュで全て有効なダンプを取得できた。
+
+#### 推奨: WER LocalDumps によるダンプ取得
+
+WER LocalDumps は障害プロセスの外 (WerFault) がダンプを書くため、上記の状況でも有効なダンプが得られる。**Windows の既定では無効**で、`HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps` キーの存在または設定で有効化される。UnLeaf 専用に有効化する手順 (管理者権限のコマンドプロンプト。`C:\CrashDumps` は事前に作成し、SYSTEM が書き込めること):
+
+```bat
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpFolder /t REG_EXPAND_SZ /d "C:\CrashDumps" /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpType  /t REG_DWORD /d 2 /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpCount /t REG_DWORD /d 5 /f
+```
+
+- `DumpType`: `1` = ミニダンプ (スタック解析には十分だが**ヒープを含まない**)、`2` = フルダンプ (ヒープを含み、循環していたプロセス名のようなデータも復元できる。サイズはプロセスのメモリ使用量に比例)
+- `DumpCount`: 保持する最大ファイル数 (既定 10、超過分は古い順に削除される)
+- `DumpFolder` 省略時の既定出力先は、SYSTEM アカウントで動くサービスの場合 `C:\Windows\System32\config\systemprofile\AppData\Local\CrashDumps`
+- 開発機では、他ソフトのインストーラが `LocalDumps` キーを作成していたため、UnLeaf 用のエントリが無くても既定値 (ミニダンプ / 10 件) で `UnLeaf_Service.exe` のダンプが出力されていた。キーが無い環境では何も出力されない
+- 無効化: `reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /f`
+- WER LocalDumps を使う場合は `CrashDump=0` (既定) のままにする。内蔵フィルタを有効にすると、WER に記録される例外が二重障害の `0xC0000005` になり、元の例外コードが分かりにくくなる
+- シンボル: ダンプの解析にはそのバイナリに対応した `UnLeaf_Service.pdb` が必要。`build.ps1` は `build` ディレクトリを削除して再生成するため、配備したバイナリの PDB はリリースごとに別途保管すること
 
 ---
 
@@ -1334,6 +1364,7 @@ Start()
   ├── 2. カウンタ初期化 (totalViolations_, 各時刻, startTime_)
   ├── 3. ResetEvent(stopEvent_)
   ├── 4. processMonitor_.Start(processCallback, threadCallback)
+  │      内部で孤児 ETW セッションの掃除を実施 (§12.11)
   │      成功 → NORMAL モード
   │      失敗 → DEGRADED_ETW モード
   ├── 5. InitialScan() (既存プロセスのスキャン)
@@ -1706,9 +1737,11 @@ InitialScan()
   │
   ├── Phase 2: ターゲット検出 + 子孫プロセスの再帰収集
   │   │
-  │   ├── collectDescendants(parentPid, out):
-  │   │   processMap 内で parentPid を親に持つプロセスを再帰的に収集
+  │   ├── collectDescendants(rootPid, out):
+  │   │   processMap 内で親子リンクを辿り、rootPid の子孫を再帰的に収集
   │   │   クリティカルプロセスはスキップ
+  │   │   循環ガード: 呼び出し (ルート) ごとの visited 集合 (ルート自身を含む) に
+  │   │   登録済みの PID は収集・再帰しない
   │   │
   │   └── 各ターゲットプロセス:
   │       ├── ApplyOptimization(pid, name, isChild=false)
@@ -1719,6 +1752,40 @@ InitialScan()
 **InitialScanForDegradedMode との違い**:
 - `InitialScan`: 子孫プロセスの再帰的な収集を行う (ツリー構造を認識)
 - `InitialScanForDegradedMode`: 直接の親子関係のみチェック (フラットスキャン)
+
+**循環ガード (親 PID リンクの循環対策)**:
+
+`th32ParentProcessID` は Toolhelp によって検証されないため、親プロセスが終了してその PID が再利用されると親子リンクが循環し得る。典型例は「対象プロセス T の元の親 (ランチャー等) が終了し、その PID (例: 2036) が T 自身の子プロセス Q に再利用される」ケースで、T の親リンクが Q を指し Q の親リンクが T を指す。各プロセスの親は 1 つだけなので、循環に到達できるのは循環内のプロセスをルートとしたときに限られる (= 循環内に対象プロセスがいる場合)。
+
+- 旧実装 (v1.1.7 まで。v1.1.6 / v1.1.7 の実機ダンプ 9 件で確認) は `collectDescendants` が訪問済み判定を持たず、この状況で無限再帰して約 7,100 段 (スレッドスタック 1 MB) でスタックオーバーフロー (`0xC00000FD`) を起こしサービスが異常終了していた。`InitialScan` は起動時・設定リロード時に加え NORMAL モードで 20 秒周期 (§9.18) でも実行されるため、循環が発生すると長時間稼働後に発症し、SCM 再起動後も同じプロセス表のため起動 3〜5 秒後に再クラッシュした
+- 現行実装はルートごとの visited 集合 (ルート自身を含む) を持つ。循環のない入力では収集結果・順序とも従来と完全に同一で、循環のある入力では到達可能な子孫をちょうど 1 回ずつ収集して終了する (ルート自身は子孫に含まれない)
+- 集合をプロセス全体で共有しないのは、複数のルートがある場合の子孫の帰属 (`ApplyOptimization` の `rootPid`) を従来どおり保つため
+- ETW 経路 (`OnProcessStart` → `IsTrackedParent`) は本関数を使用しないため影響を受けない
+
+### 12.11 ProcessMonitor::CleanupOrphanedSessions() — 孤児 ETW セッションの掃除
+
+UnLeaf は単一インスタンスサービスで、ETW セッション名は `sessionName_ = "UnLeafProcessMonitor_" + GetCurrentProcessId()` (§プロセス監視、`process_monitor.h` の `kSessionNamePrefix`)。プロセスがクラッシュ・強制終了等で `Stop()` を経由せず終了すると、そのセッションは OS 上に残り続ける (高速スタートアップ有効時は「シャットダウン」でも消えず、完全な再起動でのみクリアされる)。残存セッションはリアルタイムコンシューマーが付かないまま内部バッファを使い切り、以後配信が止まる (`Kernel-EventTracing/Admin` イベント ID 1)。次に起動した新しいインスタンスのセッションはこれと無関係のはずだが、実機で「新セッション作成 → 数分後 `Cold-dead detected (count=0)` → 縮退 (`DEGRADED_ETW`, §9.18)」を確認し、孤児セッションを手動停止すると同一起動のまま数百ミリ秒後に配信が回復した (2026-09-27、詳細は SESSION_CONTEXT §8)。
+
+`Start()` は `StartTraceW` の前に `CleanupOrphanedSessions(sessionName_)` を呼び、次を行う:
+
+```
+CleanupOrphanedSessions(selfSessionName)
+  │
+  ├── QueryAllTracesW(最大256セッション) — システム上の全 ETW セッションを取得
+  │     失敗 (権限不足等) の場合は何もせず復帰 (Start() は継続、失敗扱いにしない)
+  │
+  └── 各セッションについて:
+        名前が selfSessionName と一致        → スキップ (自分自身)
+        名前が "UnLeafProcessMonitor_" で始まらない → スキップ (無関係な他ソフトのセッション)
+        それ以外 (= 自分以外の UnLeaf 由来セッション) → ControlTraceW(STOP)
+```
+
+| 項目 | 内容 |
+|------|------|
+| 権限要件 | `QueryAllTracesW` / `ControlTraceW` は管理者または LocalSystem 権限が必要。`UnLeaf_Service.exe` は常に LocalSystem で動作するため本番では機能する。権限が無い場合 (`RunAsConsole` を一般ユーザーで実行時等) は `QueryAllTracesW` が 0 件を返すだけで失敗にならず、処理全体が no-op に縮退する (`--debug` 起動での実機確認済み: 既存の `StartTraceW failed (status=5)` 以外に新たな失敗は発生しない) |
+| 安全性 | 停止対象は名前が `UnLeafProcessMonitor_` で始まり自分自身と異なるセッションのみ。プロセスやハンドルは操作しない。ラボ検証 (2026-09-27、管理者権限): `UnLeafProcessMonitor_LABTEST_A`/`_B` を作成 → `A` を自分自身として cleanup 実行 → `B` のみ停止・`A` と実機の `UnLeafProcessMonitor_<実PID>` は無変更を確認 |
+| ログ | 1 件以上停止した場合のみ `LOG_INFO(L"[ETW] Cleaned up N orphaned session(s) from a previous instance")`。0 件時は無出力 (毎起動時のログ増加を避けるため) |
+| 検証 | Release ビルド警告ゼロ・151/151 PASS。実機では 2026-09-27 に手動 (`logman stop` + `Restart-Service`) で同一事象の解消を確認済みだが、本関数による自動解消の実機確認はまだ (次回、孤児が発生する状況で確認予定) |
 
 ---
 
@@ -2581,6 +2648,18 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 ---
 
 ## F. 変更履歴 (Changelog)
+
+### v1.1.8 (2026-09-27)
+
+**InitialScan の親 PID 循環によるスタックオーバーフロー修正 (Engine)**
+
+| # | 内容 |
+|---|------|
+| FIX-1 | `EngineCore::InitialScan()` の `collectDescendants` にルートごとの visited 集合 (ルート自身を含む) を追加。PID 再利用で親 PID リンクが循環すると無限再帰してスタックオーバーフローでサービスが異常終了していた不具合を修正 (詳細は §12.10「循環ガード」)。循環のない入力では収集結果・順序とも従来と同一 |
+| FIX-2 | `ProcessMonitor::Start()` に起動時の孤児 ETW セッション自動掃除を追加 (§12.11)。FIX-1 のクラッシュ等で `Stop()` を経由せず終了すると ETW セッションが OS に残り、新セッションの配信が止まる (`Cold-dead detected` → `DEGRADED_ETW`) 事象を実機で確認・解消 |
+| DOC-1 | §11.6 に内蔵ダンプの既知の制約 (スタック枯渇・ヒープ破損時に 0 バイト) と WER LocalDumps の設定手順を追記。「MiniDump と WER が両方得られる」の記述を訂正 |
+
+---
 
 ### v1.1.7 (2026-08-31)
 

@@ -4,6 +4,20 @@ All notable changes to UnLeaf will be documented in this file.
 
 ---
 
+## [1.1.8] - 2026-09-27
+
+### Fixed
+- **Service crash loop caused by a circular parent-PID chain in `InitialScan`**: `collectDescendants` in `EngineCore::InitialScan()` recursed over `th32ParentProcessID` links with no visited check. Toolhelp does not validate parent PIDs, so when a target's exited parent's PID is reused by one of the target's own children, the links become circular and the recursion never ended — the engine thread overflowed its 1 MB stack (~7,100 frames, `0xC00000FD`) and the service terminated. `InitialScan` also runs every 20 s in NORMAL mode, so this appeared after hours to days of uptime, and because the process table is unchanged after the SCM restart, the service crashed again 3–5 s after starting. A per-root visited set (root included) now stops the walk; results and order are identical to before for acyclic input, and descendants reachable through a cycle are collected exactly once. The ETW detection path is unaffected
+- **Stale ETW session from a crashed instance silently blocked event delivery after restart**: UnLeaf is a single-instance service, so an `UnLeafProcessMonitor_<pid>` ETW session other than our own is always left over by a previous instance that exited without calling `Stop()` (e.g. the stack-overflow crash above). With Fast Startup enabled such a session survives a normal shutdown and only a full reboot clears it, so every subsequent restart hit the same conflict: the new session was created successfully but never received a callback, tripped `Cold-dead detected` ~4 minutes later, and fell back to `DEGRADED_ETW` (confirmed on a real machine: manually stopping the orphaned session and restarting the service made event delivery start within 1 second). `ProcessMonitor::Start()` now stops any `UnLeafProcessMonitor_*` session other than its own before starting a new one. Verified in an elevated lab session (decoy sessions created/stopped correctly, own and unrelated sessions untouched) and via a non-elevated console run (no regression: gracefully no-ops without privilege, as before)
+
+### Changed
+- **Manager live log shows far fewer lines (display only)**: Technical INFO messages that users cannot act on — the 30-minute `VerifyAndRepair` check (59% of a real log), service/ETW/IPC start-up plumbing, config reload internals, and DEBUG lines — are no longer shown in the Manager's live log. Errors/warnings are always shown; the known ETW alerts are reworded in plain English (e.g. `ETW: Cold-dead detected …` → `Process monitoring is not responding - restarting it`), and unknown alerts and unknown INFO lines stay visible. On a real 1,355-line log, 243 lines (18%) are displayed. `UnLeaf.log` is unchanged and still contains every line for diagnostics. Manager-only change (`log_display_policy.h`); no layout, font or engine change
+
+### Documentation
+- Documented why the built-in `CrashDump` MiniDump can be 0 bytes (it runs inside the crashed process, so stack exhaustion / heap corruption break it) and added the recommended Windows Error Reporting **LocalDumps** setup for `UnLeaf_Service.exe` (Engine spec §11.6, README FAQ). Corrected the previous statement that both dumps are always produced. No code change to the crash handler
+
+---
+
 ## [1.1.7] - 2026-08-31
 
 ### Added

@@ -2768,15 +2768,25 @@ void EngineCore::InitialScan() {
         } while (Process32NextW(scopedSnapshot.get(), &pe32));
     }
 
-    // Collect descendants recursively
+    // Collect descendants recursively.
+    // Cycle guard: th32ParentProcessID is not validated by Toolhelp, so PID reuse can make
+    // the parent links circular (a target whose exited parent's PID was reused by its own
+    // child). Without a visited set that recursed until the stack overflowed. The set is
+    // per root so each root keeps collecting its full subtree exactly as before.
     std::function<void(DWORD, std::vector<std::pair<DWORD, std::wstring>>&)> collectDescendants;
-    collectDescendants = [&](DWORD parentPid, std::vector<std::pair<DWORD, std::wstring>>& out) {
-        for (const auto& [pid, info] : processMap) {
-            if (info.parentPid == parentPid && !IsCriticalProcess(info.name)) {
-                out.emplace_back(pid, info.name);
-                collectDescendants(pid, out);
+    collectDescendants = [&](DWORD rootPid, std::vector<std::pair<DWORD, std::wstring>>& out) {
+        std::set<DWORD> visited{ rootPid };
+        std::function<void(DWORD)> walk;
+        walk = [&](DWORD parentPid) {
+            for (const auto& [pid, info] : processMap) {
+                if (info.parentPid == parentPid && !IsCriticalProcess(info.name) &&
+                    visited.insert(pid).second) {
+                    out.emplace_back(pid, info.name);
+                    walk(pid);
+                }
             }
-        }
+        };
+        walk(rootPid);
     };
 
     // Find and optimize target processes

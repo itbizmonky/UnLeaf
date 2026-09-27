@@ -69,6 +69,12 @@ private:
                                         std::wstring& imageName,
                                         std::wstring& imagePath);
 
+    // Stops any pre-existing "UnLeafProcessMonitor_*" ETW session other than
+    // `selfSessionName` (a stale session from a previous instance that exited
+    // without calling Stop(), e.g. a crash). See process_monitor.cpp for details.
+    // Never throws/blocks Start(): failures are logged at DEBUG and ignored.
+    static void CleanupOrphanedSessions(const std::wstring& selfSessionName);
+
     // ETW handles
     // Protected by stopMtx_ for writes. Reads on the Consumer thread are safe
     // because Start() publishes both handles before the thread is launched, and
@@ -123,6 +129,11 @@ private:
     // ETW session properties buffer
     static constexpr size_t PROPERTIES_BUFFER_SIZE =
         sizeof(EVENT_TRACE_PROPERTIES) + (256 * sizeof(wchar_t)) * 2;
+
+    // Session name prefix shared by every UnLeaf_Service instance (see sessionName_).
+    // Used by CleanupOrphanedSessions() to recognize this service's own sessions
+    // regardless of which PID created them.
+    static constexpr const wchar_t* kSessionNamePrefix = L"UnLeafProcessMonitor_";
 
     // ETW session buffer configuration
     // BufferSize must be a multiple of 4KB

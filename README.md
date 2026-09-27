@@ -182,9 +182,23 @@ UnLeaf はポータブル方針を堅持するため、クラッシュダンプ�
 ```
 
 - **ダンプ種別**: `MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory` — 全スレッドのレジスタ/TEB と、スタック/レジスタが指す小さなヒープ断片を含む (サイズは抑えつつクロススレッドレース診断に十分な情報量)
-- **Windows Error Reporting (WER) との関係**: UnLeaf の MiniDump 書き出しは WER と独立しており、WER にもそのままチェインします。両方のダンプを取得できます
-- **デバッグシンボル**: Release ビルドは `/Zi /DEBUG /OPT:REF /OPT:ICF` により PDB を常時出力しています。`UnLeaf_Service.pdb` と dmp を WinDbg / Visual Studio で読み込むことで関数名・行番号付きで解析できます
+- **Windows Error Reporting (WER) との関係**: UnLeaf の MiniDump 書き出しは WER と独立しており、WER にもそのままチェインします。ただし内蔵の書き出しは異常終了したプロセスの中で実行されるため、スタックオーバーフローやヒープ破損の場面では **0 バイトのファイルになることがあります**。確実にダンプを取得したい場合は、下記の WER LocalDumps を併用してください
+- **デバッグシンボル**: Release ビルドは `/Zi /DEBUG /OPT:REF /OPT:ICF` により PDB を常時出力しています。`UnLeaf_Service.pdb` と dmp を WinDbg / Visual Studio で読み込むことで関数名・行番号付きで解析できます。PDB は配布したバイナリごとに保管しておいてください
 - **既定無効の理由**: `CrashDump=1` を明示しない限り `crash\` サブフォルダは一切作成されません。ポータブル方針 (ユーザーが意識しないファイル/フォルダ生成の回避) を維持します
+
+**より確実な方法: Windows 標準の WER LocalDumps (管理者権限のコマンドプロンプト)**
+
+WER LocalDumps は異常終了したプロセスの外で OS がダンプを書くため、上記の場面でも有効なダンプが得られます (Windows の既定では無効です)。`C:\CrashDumps` を作成してから実行してください:
+
+```bat
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpFolder /t REG_EXPAND_SZ /d "C:\CrashDumps" /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpType  /t REG_DWORD /d 2 /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /v DumpCount /t REG_DWORD /d 5 /f
+```
+
+- `DumpType` は `1` = ミニダンプ、`2` = フルダンプ (ヒープを含む。サイズはメモリ使用量に比例)。`DumpCount` は保持するファイル数です
+- この方法を使う場合、UnLeaf の `CrashDump` は既定 (`0`) のままにしてください
+- 無効化: `reg delete "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLeaf_Service.exe" /f`
 
 ---
 
@@ -332,6 +346,13 @@ UnLeaf/
 ---
 
 ## 更新履歴 (Changelog)
+
+### v1.1.8 (2026-09-27)
+
+**サービスのクラッシュ修正 + ETW監視の安定化 + ログ表示改善**
+- **サービスクラッシュ修正**: 既存の対象プロセスの親プロセスが終了しその PID が子プロセスに再利用されると、プロセス探索が無限再帰してスタックオーバーフローでサービスが異常終了する不具合を修正。通常の環境では発生しない稀な条件下でのみ発症
+- **ETW監視の安定化**: サービスが `Stop()` を経由せず終了した場合に OS 上に残るクラッシュ後の残骸ETWセッションを、起動時に自動検出・除去。高速スタートアップ環境では OS 再起動まで残骸が残り、以後の再起動のたびに監視が縮退モードに陥る問題を解消
+- **Managerライブログの改善**: 一般ユーザーには意味の分かりにくい内部ログ(定期チェック等)を非表示にし、表示する警告は平易な英語に言い換え。ログファイル自体は全件保持
 
 ### v1.1.7 (2026-08-31)
 

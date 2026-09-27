@@ -44,7 +44,63 @@ ProcessMonitor::ProcessMonitor()
     , cachedTraceAlive_(true) {
 
     // Generate unique session name
-    sessionName_ = L"UnLeafProcessMonitor_" + std::to_wstring(GetCurrentProcessId());
+    sessionName_ = kSessionNamePrefix + std::to_wstring(GetCurrentProcessId());
+}
+
+// UnLeaf is a single-instance service, so any "UnLeafProcessMonitor_<pid>" ETW
+// session other than our own was left running by a previous instance that exited
+// without reaching Stop() — typically a crash (see Incident #2/#3, SESSION_CONTEXT
+// §8: a crashed instance's session can outlive it indefinitely across OS sessions
+// when Fast Startup is enabled, since only a full reboot clears it). Such a session
+// occupies the buffer real-time consumers attach to; while it sits unread, its
+// backing file fills up and further deliveries silently stop (Kernel-EventTracing
+// event 1 in the System log), which shows up here as ETW cold-dead / DEGRADED_ETW
+// (§9.18) even though the session we just created is healthy.
+//
+// This is read-only/idempotent apart from stopping OTHER sessions matching our own
+// name prefix, and never touches sessions with a different name. QueryAllTracesW /
+// ControlTraceW require administrator or LocalSystem privilege; UnLeaf_Service
+// always runs as LocalSystem, so this succeeds in production (verified in an
+// elevated lab session: orphaned sessions were detected and stopped while both our
+// own session and unrelated ones were left untouched). If the caller lacks
+// privilege (e.g. RunAsConsole under a normal account) QueryAllTracesW returns 0
+// sessions rather than failing, so this degrades to a no-op rather than blocking
+// startup.
+void ProcessMonitor::CleanupOrphanedSessions(const std::wstring& selfSessionName) {
+    constexpr ULONG kMaxSessions = 256;  // generous headroom over typical system session counts (~50)
+    const size_t each = sizeof(EVENT_TRACE_PROPERTIES) + (MAX_PATH + 1) * sizeof(wchar_t);
+    std::vector<BYTE> buf(each * kMaxSessions, 0);
+    std::vector<PEVENT_TRACE_PROPERTIES> props(kMaxSessions);
+    for (ULONG i = 0; i < kMaxSessions; i++) {
+        props[i] = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(buf.data() + each * i);
+        props[i]->Wnode.BufferSize = static_cast<ULONG>(each);
+        props[i]->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    }
+
+    ULONG count = 0;
+    ULONG status = QueryAllTracesW(props.data(), kMaxSessions, &count);
+    if (status != ERROR_SUCCESS) return;
+
+    int stopped = 0;
+    for (ULONG i = 0; i < count; i++) {
+        const wchar_t* name = reinterpret_cast<const wchar_t*>(
+            reinterpret_cast<const BYTE*>(props[i]) + props[i]->LoggerNameOffset);
+        std::wstring sessionName(name);
+        if (sessionName == selfSessionName) continue;
+        if (sessionName.compare(0, wcslen(kSessionNamePrefix), kSessionNamePrefix) != 0) continue;
+
+        std::vector<BYTE> stopBuf(PROPERTIES_BUFFER_SIZE, 0);
+        auto* stopProps = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(stopBuf.data());
+        stopProps->Wnode.BufferSize = static_cast<ULONG>(PROPERTIES_BUFFER_SIZE);
+        stopProps->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        if (ControlTraceW(0, sessionName.c_str(), stopProps, EVENT_TRACE_CONTROL_STOP) == ERROR_SUCCESS) {
+            stopped++;
+        }
+    }
+    if (stopped > 0) {
+        LOG_INFO(L"[ETW] Cleaned up " + std::to_wstring(stopped) +
+                  L" orphaned session(s) from a previous instance");
+    }
 }
 
 ProcessMonitor::~ProcessMonitor() {
@@ -89,6 +145,10 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
 
     // Stop any existing session with the same name
     ControlTraceW(0, sessionName_.c_str(), properties, EVENT_TRACE_CONTROL_STOP);
+
+    // Stop orphaned sessions left by a previous instance that never reached Stop()
+    // (see CleanupOrphanedSessions for why this matters).
+    CleanupOrphanedSessions(sessionName_);
 
     // Start new trace session
     ULONG status = StartTraceW(&sessionHandle_, sessionName_.c_str(), properties);
