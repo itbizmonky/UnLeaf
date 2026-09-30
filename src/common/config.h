@@ -48,6 +48,14 @@ public:
     LogColumnOrder GetLogColumnOrder() const;
     void SetLogColumnOrder(const LogColumnOrder& order);
 
+    // Manager UI language persistence ([Manager] Language=ja/en).
+    // Empty string = not set (Manager falls back to OS locale detection).
+    // Stored as an opaque code string rather than a Manager-side enum: config.h/.cpp are
+    // shared with the public Service build, which has no access to Manager's private
+    // (gitignored) Strings::Language type.
+    std::wstring GetManagerLanguage() const;
+    void SetManagerLanguage(const std::wstring& code);
+
     // Getters
     const std::vector<TargetProcess>& GetTargets() const { return targets_; }
     const std::wstring& GetConfigPath() const { return configPath_; }
@@ -100,6 +108,7 @@ private:
     bool crashDumpEnabled_;    // [Logging] CrashDump=0/1 — default disabled
     ManagerWindowState managerWindowState_;
     LogColumnOrder     logColumnOrder_;
+    std::wstring       managerLanguage_;  // [Manager] Language=ja/en ("" = not set)
 
     mutable CriticalSection cs_;
     uint64_t lastModTime_;

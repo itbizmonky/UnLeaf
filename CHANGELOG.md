@@ -4,6 +4,19 @@ All notable changes to UnLeaf will be documented in this file.
 
 ---
 
+## [1.1.9] - 2026-10-01
+
+### Fixed
+- **Manager's live log showed nothing in DEBUG mode**: the live-log display filter added in v1.1.8 (to hide routine INFO-level noise) unconditionally hid every DEBUG-level line, regardless of whether the user had opted into verbose logging via `UnLeaf.ini [Logging] LogLevel=DEBUG`. `UnLeaf.log` itself was never affected — DEBUG lines were written correctly (698 confirmed on a real machine) — only the Manager's live view suppressed them. DEBUG is off by default and only appears at all once a user explicitly enables it, so reaching the display filter already proves it was asked for; DEBUG lines are now always shown
+- **`UnLeaf_Service.exe` / `UnLeaf_Manager.exe` reported version `1.0.0.0`**: the `FILEVERSION`/`ProductVersion` resource fields were never updated past their original placeholder value, even though the `FileVersion` string on the Manager side had been kept in sync manually since v1.1.7. Both `.rc` files now share one header (`resources/version.h`), so a version bump updates both binaries' file properties from a single place going forward
+
+### Changed
+- **Live log label now follows the UI language**: "ライブログ (Live Log):" was a bilingual string hardcoded since before the v1.1.7 localization pass and never localized. It's now `Strings`-driven ("ライブログ:" / "Live Log:"), matching every other label. The live log's display area itself (column headers, toggle, context menu, exported/shown log content) is unaffected and stays English-fixed as before — only this one label changes with the language switch
+- **Config files consolidated back into one**: the Manager's language preference used to live in its own file, `manager_language.txt`, entirely separate from `UnLeaf.ini`. It's now stored as `UnLeaf.ini [Manager] Language=ja`/`en`, alongside the Manager's other persisted state (window position, log column order). Existing installs migrate automatically: on first run, if the old file is found and `UnLeaf.ini` has no `Language=` yet, its value is copied into `UnLeaf.ini` and the old file is deleted — nothing to do manually, and no language reset
+
+### Notes
+- No changes to `UnLeaf_Service.exe`'s EcoQoS-override or process-monitoring logic. Manager-only release
+
 ## [1.1.8] - 2026-09-27
 
 ### Fixed

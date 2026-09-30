@@ -347,6 +347,15 @@ UnLeaf/
 
 ## Changelog
 
+### v1.1.9 (2026-10-01)
+
+**Manager live log display fix + config file consolidation + version metadata fix**
+- **Fixed DEBUG-level logs not appearing**: enabling `LogLevel=DEBUG` in `UnLeaf.ini` no longer results in an empty-looking live log in the Manager. DEBUG lines were always being written to the log file correctly; only the Manager's live view was suppressing them
+- **Live log label now follows the UI language**: the bilingual "ライブログ (Live Log):" label is now "ライブログ:" / "Live Log:" depending on the selected language. The live log's display area itself (column headers, toggle, context menu, log content) remains English-fixed as before
+- **Config files consolidated back into one**: the separate `manager_language.txt` file is gone — the language preference now lives in `UnLeaf.ini`'s `[Manager]` section. Existing installs migrate automatically on first run; your current language choice carries over with nothing to do manually
+- **Fixed version metadata**: `UnLeaf_Service.exe` and `UnLeaf_Manager.exe` were reporting `1.0.0.0` in their file properties regardless of the actual release version
+- No changes to `UnLeaf_Service.exe`'s EcoQoS-override logic. Manager-only release
+
 ### v1.1.8 (2026-09-27)
 
 **Service crash fix + ETW monitoring stability + live log improvements**

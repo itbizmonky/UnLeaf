@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
-> **対象バージョン**: v1.1.8 (C++ Native)
-> **最終更新**: 2026-09-27
+> **対象バージョン**: v1.1.9 (C++ Native)
+> **最終更新**: 2026-10-01
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -2648,6 +2648,16 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 ---
 
 ## F. 変更履歴 (Changelog)
+
+### v1.1.9 (2026-10-01)
+
+**Manager 側のみ (ログ表示不具合修正 + バージョン表記修正) — エンジン動作ロジックに変更なし**
+
+エンジン (`UnLeaf_Service.exe`) の EcoQoS 解除ロジック・プロセス監視ロジックに変更はない。Manager のライブログ表示で DEBUG レベルのログが表示されない不具合の修正、ライブログラベルの多言語化。詳細は `docs/Manager_Specification.md` §7.9・§4.4.2・§G (v1.1.9) を参照。
+
+`resources/service.rc`/`app.rc` の `FILEVERSION`/`ProductVersion` リソースが `1.0.0.0` に固定されたままだった表記不具合も修正 (`resources/version.h` 新設、実行ロジックへの影響なし)。
+
+---
 
 ### v1.1.8 (2026-09-27)
 

@@ -191,6 +191,7 @@ bool UnLeafConfig::ParseIni(const std::string& contentIn) {
         logEnabled_ = true;
         crashDumpEnabled_ = false;
         managerWindowState_ = ManagerWindowState{};
+        managerLanguage_.clear();
         logColumnOrder_     = LogColumnOrder{};
 
         std::istringstream stream(content);
@@ -316,6 +317,21 @@ bool UnLeafConfig::ParseIni(const std::string& contentIn) {
                     else if (key == "LogColumnOrder0")  logColumnOrder_.order[0]      = std::stoi(value);
                     else if (key == "LogColumnOrder1")  logColumnOrder_.order[1]      = std::stoi(value);
                     else if (key == "LogColumnOrder2")  logColumnOrder_.order[2]      = std::stoi(value);
+                    else {
+                        // "Language" is matched case-insensitively on both key and value
+                        // (this is the one [Manager] setting realistically hand-edited).
+                        // WindowX/Maximized/LogColumnOrderN above stay case-sensitive,
+                        // unchanged from their existing behavior.
+                        std::string lowerKeyMgr = key;
+                        std::transform(lowerKeyMgr.begin(), lowerKeyMgr.end(), lowerKeyMgr.begin(),
+                                      [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+                        if (lowerKeyMgr == "language") {
+                            std::string lowerValueMgr = value;
+                            std::transform(lowerValueMgr.begin(), lowerValueMgr.end(), lowerValueMgr.begin(),
+                                          [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+                            managerLanguage_ = unleaf::Utf8ToWide(lowerValueMgr.c_str());
+                        }
+                    }
                 } catch (...) { /* 破損値は無視 */ }
                 // x/y >= -32768: 極端な負値での誤復元を防ぐ
                 if (managerWindowState_.width > 0 && managerWindowState_.height > 0 &&
@@ -366,18 +382,28 @@ std::string UnLeafConfig::SerializeIni() const {
     const bool hasColOrder  = (logColumnOrder_.order[0] >= 0 ||
                                logColumnOrder_.order[1] >= 0 ||
                                logColumnOrder_.order[2] >= 0);
-    if (managerWindowState_.valid || hasColOrder) {
+    if (managerWindowState_.valid || hasColOrder || !managerLanguage_.empty()) {
         oss << "[Manager]\n";
+        bool wroteWindowOrColumns = false;
         if (managerWindowState_.valid) {
             oss << "WindowX="      << managerWindowState_.x         << "\n";
             oss << "WindowY="      << managerWindowState_.y         << "\n";
             oss << "WindowWidth="  << managerWindowState_.width     << "\n";
             oss << "WindowHeight=" << managerWindowState_.height    << "\n";
             oss << "Maximized="    << (managerWindowState_.maximized ? "1" : "0") << "\n";
+            wroteWindowOrColumns = true;
         }
-        if (logColumnOrder_.order[0] >= 0) oss << "LogColumnOrder0=" << logColumnOrder_.order[0] << "\n";
-        if (logColumnOrder_.order[1] >= 0) oss << "LogColumnOrder1=" << logColumnOrder_.order[1] << "\n";
-        if (logColumnOrder_.order[2] >= 0) oss << "LogColumnOrder2=" << logColumnOrder_.order[2] << "\n";
+        if (logColumnOrder_.order[0] >= 0) { oss << "LogColumnOrder0=" << logColumnOrder_.order[0] << "\n"; wroteWindowOrColumns = true; }
+        if (logColumnOrder_.order[1] >= 0) { oss << "LogColumnOrder1=" << logColumnOrder_.order[1] << "\n"; wroteWindowOrColumns = true; }
+        if (logColumnOrder_.order[2] >= 0) { oss << "LogColumnOrder2=" << logColumnOrder_.order[2] << "\n"; wroteWindowOrColumns = true; }
+        if (!managerLanguage_.empty()) {
+            // Blank line before this sub-group, but only when something else was already
+            // written above it — keeps the block from starting with a leading blank line
+            // on a fresh install where the window has never been moved yet.
+            if (wroteWindowOrColumns) oss << "\n";
+            oss << "; UI language: ja / en (Manager only; falls back to OS locale if unset)\n";
+            oss << "Language=" << unleaf::WideToUtf8(managerLanguage_.c_str()) << "\n";
+        }
         oss << "\n";
     }
 
@@ -565,6 +591,16 @@ LogColumnOrder UnLeafConfig::GetLogColumnOrder() const {
 void UnLeafConfig::SetLogColumnOrder(const LogColumnOrder& order) {
     CSLockGuard lock(cs_);
     logColumnOrder_ = order;
+}
+
+std::wstring UnLeafConfig::GetManagerLanguage() const {
+    CSLockGuard lock(cs_);
+    return managerLanguage_;
+}
+
+void UnLeafConfig::SetManagerLanguage(const std::wstring& code) {
+    CSLockGuard lock(cs_);
+    managerLanguage_ = code;
 }
 
 } // namespace unleaf
