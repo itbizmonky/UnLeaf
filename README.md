@@ -8,6 +8,8 @@
 
 Originally created by kbn.
 
+📖 [UnLeaf 配布ページ（機能解説・インストールガイド・FAQ）](https://www.neomusha.com/posts/unleaf/)
+
 ---
 
 ## 🔥 なぜ UnLeaf なのか？ (圧倒的な技術的優位性)

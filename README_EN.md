@@ -8,6 +8,8 @@
 
 Originally created by kbn.
 
+📖 [UnLeaf download page (feature overview, install guide, FAQ — in Japanese)](https://www.neomusha.com/posts/unleaf/)
+
 ---
 
 ## 🔥 Why UnLeaf? (The Decisive Technical Advantage)

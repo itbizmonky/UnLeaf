@@ -192,7 +192,75 @@ Rule4
 
 ---
 
-## 10. CI構成ファイル
+## 10. リリース手順テンプレート
+
+バージョンアップ (`types.h` の `VERSION` 変更) を伴うリリース時の、コミットから GitHub Release 公開までのコマンド定型手順。`vX.Y.Z` は実際のバージョン番号に置き換える。
+
+### 前提
+
+以下が完了していること（`/docs-sync` スキルで一括確認可能）。
+
+```
+src/common/types.h        : VERSION = L"X.Y.Z"
+resources/version.h       : UNLEAF_VER_MAJOR/MINOR/PATCH
+docs/Engine_Specification.md   : バージョンヘッダ・Changelog
+docs/Manager_Specification.md  : バージョンヘッダ・Changelog（.gitignore 対象、git add 不要）
+CHANGELOG.md / README.md / README_EN.md / release.md : 最新エントリ追記済み
+```
+
+### 10.1 変更内容の確認
+
+```bash
+git status --short
+```
+
+`src/manager/**`・`docs/Manager_Specification.md`・`resources/app.rc` 等は allowlist 外（gitignore 対象）のため表示されない。表示された公開対象ファイルのみを次のステップで `add` する。
+
+### 10.2 commit
+
+```bash
+git add <公開対象ファイルを列挙 — 上記 status の出力に基づく>
+git commit -m "release: vX.Y.Z — <変更内容の要約>"
+```
+
+### 10.3 tag
+
+```bash
+git tag -a vX.Y.Z -m "UnLeaf vX.Y.Z"
+```
+
+### 10.4 push（本体・タグは別コマンド）
+
+```bash
+git push origin main
+git push origin vX.Y.Z
+```
+
+> **注意**: `git push origin main` だけではタグは送信されない（v1.1.8 リリース時に実際に漏れた失敗例）。タグは必ず個別に `git push origin vX.Y.Z`（または `git push origin --tags`）で送ること。
+
+### 10.5 配布用 ZIP 作成
+
+`build/Release/UnLeaf_Service.exe` / `UnLeaf_Manager.exe` 等を `UnLeaf_vX.Y.Z.zip` にまとめる（この作業はユーザー自身が実施）。
+
+### 10.6 GitHub Release 公開
+
+`release.md` の内容をそのまま Release 本文として使う（タイトル行 `# 🍃 UnLeaf vX.Y.Z — <summary>` は `--title` に流用）。
+
+```bash
+gh release create vX.Y.Z UnLeaf_vX.Y.Z.zip \
+  --title "🍃 UnLeaf vX.Y.Z — <変更内容の要約>" \
+  --notes-file release.md
+```
+
+確認:
+
+```bash
+gh release view vX.Y.Z
+```
+
+---
+
+## 11. CI構成ファイル
 
 ```
 .github/workflows/build.yml
@@ -200,7 +268,7 @@ Rule4
 
 ---
 
-## 11. 将来拡張
+## 12. 将来拡張
 
 * clang-tidy
 * coverage
@@ -208,7 +276,7 @@ Rule4
 
 ---
 
-## 12. 運用メリット
+## 13. 運用メリット
 
 ```
 自動ビルド
