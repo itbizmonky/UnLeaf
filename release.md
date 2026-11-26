@@ -72,7 +72,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 **Build Note:**
 - Windows Native C++ / Compiled with MSVC
-- SHA-256: (TBD)
+- SHA-256: (541FE83CA8FD7F4CA6AC70498B3602BC536F9CCDFFA514E6A9204A51CA70773F)
 
 ---
 
@@ -83,7 +83,7 @@ ctest --test-dir build -C Release --output-on-failure
 ![unleaf_before_after](https://github.com/user-attachments/assets/3d35e6d2-548d-4bc7-8678-946ec2a2c05a)
 
 ### UnLeaf Manager UI
-<img width="546" height="439" alt="スクリーンショット 2026-04-12 175809" src="https://github.com/user-attachments/assets/29f6411c-2061-4a15-b5cd-81db993ad608" />
+<img width="546" height="439" alt="スクリーンショット 2026-10-01 085243" src="https://github.com/user-attachments/assets/4b7034fd-105e-4bda-a233-e9037ae21e17" />
 
 ### EcoQoS before and after images
 <img width="1024" height="559" alt="EcoQoS before and after images" src="https://github.com/user-attachments/assets/02ae2b76-6eb1-4eca-83fc-aff15763ef15" />
