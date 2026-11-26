@@ -1,7 +1,7 @@
-# UnLeaf v1.1.0 Project Context
+# UnLeaf Project Context (v1.1.9)
 
-> **最終更新**: 2026-09-26
-> **ステータス**: **v1.1.7 稼働中・純 Release 運用中 (エンジン修正 2 件 + Manager ログ表示変更 1 件が未リリース。1 件目のエンジン修正のみ実機配備済み・2 件目は未配備)**
+> **最終更新**: 2026-11-26
+> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースの変更なし (GitHub Release・配布ページ・README 導線・Website 欄まで反映済み)**
 
 ---
 
@@ -24,42 +24,28 @@
 
 | 検証項目 | 結果 |
 |---------|------|
-| Manager UI多言語化(日英2言語) + 基本メニューバー(File>終了、設定>言語) | ✅ 実装完了・ビルド/実機確認済み・**未リリース** (2026-08-31)。レイアウトは言語に関わらず完全固定(実機比較で全コントロール座標・サイズ完全一致)。言語追従フォントは5ボタンのみ(Bahnschrift、上限は元サイズ据え置きでセーフティネット方式)、それ以外(対象ラベル・ステータス・ライブログ全般)は常にYu Gothic UI固定。詳細は `.claude/plans/UI_Localization_Menu_Plan.md` 参照 |
-| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (Service 2026-09-26 15:19 / Manager 2026-09-27 00:57、`build\Release` に反映済み。修正前の Service exe・PDB は `#BACKUP\20260926_BK\` に退避) |
-| ユニットテスト | ✅ 151/151 PASS (2026-09-26) |
-| §9.14 ServiceEngine メモリ増加対策 | ✅ 実装完了 (2026-04-03) |
-| §9.18 EcoQoS 検出補強 + ETW cold-dead 検知拡張 | ✅ 実装完了・v1.1.3 リリース済み (2026-04-28) |
-| §9.19 ETW Callback Non-Blocking Fix | ✅ 実装完了・v1.1.4 リリース済み (2026-05-01) |
-| ETW 観測性強化 (LOG_ALERT + firstCallbackLogged_ + DIAG etwAge/mode) | ✅ 実装完了・v1.1.4 に含む (2026-05-01) |
-| ETW 調査: MatchAnyKeyword=0x30 root cause 特定・修正 | ✅ 確認済み (2026-05-04) — MatchAnyKeyword=0 に変更し ETW デリバリ回復 |
-| §9.20 ETW 安定性改善 (MatchAnyKeyword・バッファ拡張・ログ最適化) | ✅ 実装完了・v1.1.5 リリース済み (2026-05-04) |
-| Incident #2/#3 + 2026-08〜09 クラッシュ (WER ダンプ 9 件) | ✅ 根本原因確定 (2026-09-26): `InitialScan` の親 PID 循環 → 無限再帰 → スタックオーバーフロー。`collectDescendants` に visited 集合を追加済み・**未リリース (バージョン未確定)**・修正版 Service は実機 (`C:\tools\自作アプリ\UnLeaf`) に**配備済み** (2026-09-26 15:20、ユーザー実施。以降クラッシュ 0 件だが循環は未再発のため実機での実証は未了)。詳細は §8 |
-| ETW 停止 (`DEGRADED_ETW`) 警告 — 孤児 ETW セッションが原因 | ✅ **根本原因確定・恒久対策実装済み (2026-09-27)**。9/23 04:10 にクラッシュしたプロセス (PID 5028) の ETW セッション `UnLeafProcessMonitor_5028` が OS に残存 (`logman query -ets` で `実行中` を確認)。マシンが 9/16 以降再起動されていないため消えず、以後の再起動 (00:17・00:34・09:34、いずれもサービス完全再作成後含む) すべてで新セッション (例 `UnLeafProcessMonitor_32600`) がイベントを配信できず、4 分後に Cold-dead → 縮退を繰り返していた。**暫定対応 (実施済み)**: 管理者権限で `logman stop UnLeafProcessMonitor_5028 -ets` 実行 → `Restart-Service UnLeafService` → 制御ループ開始 0.7 秒後 (15:23:04.796) に `[ETW] First callback received` — 再発なしを確認。**恒久対策 (実装・ビルド確認済み・未リリース)**: `ProcessMonitor::Start()` に `CleanupOrphanedSessions()` を追加 (`process_monitor.h/cpp`)。自 PID 以外の `UnLeafProcessMonitor_*` セッションを `QueryAllTracesW` で検出し `ControlTraceW(STOP)`。管理者権限の隔離ラボ (`UnLeafProcessMonitor_LABTEST_*`) で自セッション温存・他セッション停止・無関係セッション不可侵を確認、非管理者コンソール実行 (`--debug`) で無権限時に no-op へ縮退し回帰が無いことを確認。Release 警告ゼロ・151/151 PASS。実機での自動解消 (次に孤児が発生した際) は未確認。今回のクラッシュ修正 (collectDescendants) とは別コード (ETW 側) |
-| Manager ライブログ表示ポリシー (技術的な情報ログの非表示 + 既知の ETW 警告の言い換え) | ✅ 実装完了・ビルド/検証済み・**未リリース** (2026-09-27)。表示のみの絞り込みで `UnLeaf.log` は全件保持。実ログ 1,355 行中 243 行 (18%) を表示。`log_display_policy.h` 新設、Manager_Specification §7.9。Manager 実機表示は未確認 (ユーザー確認待ち) |
-| v1.1.0 リリース (§9.00〜§9.09 メモリ安定化) | ✅ 完了 (2026-03-26) |
-| RegistryPolicyManager v5 (IFEO/PT split) | ✅ 実装完了 (2026-03-29) |
-| CPU 暴走対策 (SetEvent 責務分離 + スピン検知) | ✅ 実装完了 (2026-03-29) |
-| プロアクティブポリシー生成 (§9.12) | ✅ 実装完了 (2026-03-30) |
-| CanonicalizePath 正規化統一 + 長パス対応 (§9.13) | ✅ 実装完了 (2026-03-30) |
-| ログローテーション完全安定化 (§8.59 + §8.60) | ✅ 完了 (2026-03-24) |
-| ログシーケンス逆転バグ修正 (§8.61) | ✅ 完了 (2026-03-25) |
-| リリース前ソースコード整理 (§8.56) | ✅ 完了 (2026-03-16) |
-| Service ETW 改善 | ✅ 保持 (§8.50 変更なし) |
-| ウィンドウ位置保存 | ✅ 保持 (§8.52 変更なし) |
+| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。最新コミット `775491d` (2026-11-26) は release.md の SHA-256/スクリーンショット同期。`origin/main` と同期済み (2026-11-26 時点) |
+| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-10-01 08:19、v1.1.9)。`build\Release` に反映済み |
+| ユニットテスト | ✅ 151/151 PASS (2026-11-26 再確認) |
+| 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ v1.1.9 の Manager 修正版を配備済み (2026-10-01 の実機 `UnLeaf.ini` で `[Manager]` の空行区切り・`Language=` の反映を確認) |
+| 配布ページ / 導線 | ✅ neomusha.com の配布ページ (`https://www.neomusha.com/posts/unleaf/`) は v1.1.9 反映済み (neomusha-blog `a1f72d6` / `febc107`)。2026-11-26 に GitHub の Website 欄を同 URL に設定し、README.md / README_EN.md 冒頭にリンクを追加 (`b509ff3`)。neomusha.com 運用セッションからの依頼 (被リンク確保が目的) で対応済み・報告済み |
+| Incident #2/#3 + 2026-08〜09 クラッシュ | ✅ 根本原因確定・v1.1.8 で修正リリース済み (`InitialScan` の親 PID 循環 → 無限再帰)。循環が実機で再発していないため、実機での実証は未了。詳細は §8 |
+| ETW 停止 (`DEGRADED_ETW`) — 孤児 ETW セッション | ✅ 根本原因確定・v1.1.8 で恒久対策リリース済み (`CleanupOrphanedSessions`)。次に孤児が発生した際の実機での自動解消は未確認。詳細は §8 |
+| Manager ライブログ表示 | ✅ 表示ポリシー (v1.1.8) + DEBUG 常時表示 (v1.1.9)。`UnLeaf.log` は全件保持。詳細は §10-B |
 
-> **WDAC 注記 (解消)**: §8.42 で ctest による全 104 件の PASS を確認。WDAC によるブロックは現環境では発生せず。
+> 実装履歴は §7、リリース履歴・手順は §9 を参照。
 
-### ドキュメント状態 (2026-05-04 更新)
+### ドキュメント状態 (2026-11-26 更新)
 
 | ファイル | 状態 |
 |---------|------|
-| `docs/Engine_Specification.md` | ✅ 最新 (v1.1.5・最終更新 2026-05-04) |
-| `docs/Manager_Specification.md` | ✅ 最新 (v1.0.3・最終更新 2026-03-24) |
-| `docs/UI_RULES.md` | ✅ 最新 (v1.0.3・最終更新 2026-03-24) |
-| `docs/GitHub_CI_Operation.md` | ✅ 最新 (v1.0.3・最終更新 2026-03-24) |
-| `README.md` | ✅ 最新 (v1.1.5・最終更新 2026-05-04) |
-| `README_EN.md` | ✅ 最新 (v1.1.5・最終更新 2026-05-04) |
-| `CHANGELOG.md` | ✅ 最新 (v1.1.5・最終更新 2026-05-04) |
+| `docs/Engine_Specification.md` | ✅ 最新 (v1.1.9・最終更新 2026-10-01) |
+| `docs/Manager_Specification.md` | ✅ 最新 (v1.1.9・最終更新 2026-10-01、.gitignore 対象) |
+| `docs/UI_RULES.md` | ヘッダは v1.1.0・2026-04-06 のまま (v1.1.7 の Manager 多言語化・メニューバーの反映要否は未確認、§10-D) |
+| `docs/GitHub_CI_Operation.md` | §10「リリース手順テンプレート」を 2026-11-26 に追加 (コミット→タグ→push→ZIP→`gh release create`)。最終更新日も 2026-11-26 に更新 (Version は v1.1.0 のまま) |
+| `README.md` / `README_EN.md` | ✅ 最新 (v1.1.9・配布ページリンク追加済み) |
+| `CHANGELOG.md` | ✅ 最新 (v1.1.9・2026-10-01) |
+| `release.md` | ✅ 公開済み v1.1.9 Release 本文と同期 (SHA-256 実値・最新スクリーンショット反映。差分は末尾の空行のみ) |
 
 ---
 
@@ -96,27 +82,40 @@ IPC レート制御: WM_TIMER (1s) → 3 秒ゲート → `PostMessage(WM_IPC_RE
 
 ```
 src/
-├── common/
-│   ├── types.h              VERSION 定数, ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath
+├── common/                  (公開・Service/Manager 共通)
+│   ├── types.h              VERSION 定数 (L"1.1.9"), ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath
 │   ├── logger.h/cpp         LightweightLogger (100KB ローテーション)
-│   ├── config.h/cpp         UnLeafConfig (INI パーサ, FindFirstChangeNotification)
+│   ├── config.h/cpp         UnLeafConfig (INI パーサ, FindFirstChangeNotification, [Manager] WindowX/…/Language/LogColumnOrder の永続化。Service/Manager 両プロセスが使用)
+│   ├── crash_handler.h/cpp  SetUnhandledExceptionFilter + MiniDumpWriteDump ([Logging] CrashDump=1 時のみ)
 │   ├── registry_manager.h/cpp RegistryPolicyManager v5 (IFEO/PT split, per-entry state machine, lock-free pending queue, proactive reconciliation)
 │   ├── scoped_handle.h      ScopedHandle / ScopedSCMHandle / WaitHandle RAII
+│   ├── security.h
 │   └── win_string_utils.h/cpp unleaf::Utf8ToWide / WideToUtf8
-├── engine/
+├── engine/                  (公開)
 │   ├── engine_policy.h      EnginePolicy 構造体 (タイミング定数集約、デフォルト値付き)
 │   ├── engine_logic.h       純粋 C++ 決定ロジック (Win32 依存なし)
 │   └── engine_logic.cpp     IsTargetProcess / IsCacheValid / ShouldExitPersistent 等
-├── service/
+├── service/                 (公開)
 │   ├── engine_core.h/cpp    EngineCore (WFMO ループ, 3フェーズ制御, SetEvent責務分離, スピン検知, CanonicalizePath, プロアクティブポリシー)
-│   ├── process_monitor.h/cpp ETW セッション管理
+│   ├── process_monitor.h/cpp ETW セッション管理 (CleanupOrphanedSessions を含む)
 │   ├── ipc_server.h/cpp     Named Pipe サーバー (DACL: SYSTEM + Admins)
-│   └── service_main.cpp     SCM エントリーポイント
-└── manager/
-    ├── main_window.h/cpp    Win32 GUI (ダークテーマ固定, GDI+)
+│   └── main.cpp / service_main.h/cpp  SCM エントリーポイント
+└── manager/                 (非公開・.gitignore 対象)
+    ├── main_window.h/cpp    Win32 GUI (ダークテーマ固定, GDI+, 仮想 ListView ライブログ)
+    ├── menu_bar.h/cpp      メニューバー (File > 終了、設定 > 言語)
+    ├── strings.h/cpp        UI 文字列 i18n (日英)。言語設定は UnLeafConfig 経由で UnLeaf.ini に保存
+    ├── generated/strings_data.h  resources/strings/strings_{ja,en}.json から scripts/gen_strings.ps1 で生成 (44 キー)
+    ├── log_engine.h/cpp     LogQueue / LogEngine (logThread_ ドライバ)
+    ├── log_display_policy.h ライブログ表示ポリシー (表示のみの絞り込み)
     ├── ipc_client.h/cpp     Named Pipe クライアント (lock 縮小設計)
-    ├── service_controller.h/cpp SCM 操作
+    ├── service_controller.h/cpp SCM 操作 (SCM Recovery Actions 設定を含む)
+    ├── resource.h
     └── main.cpp             WinMain (管理者権限昇格, GDI+ 初期化)
+
+resources/
+├── version.h                UNLEAF_VER_MAJOR/MINOR/PATCH/BUILD (app.rc / service.rc 共有。VERSION と同時に更新)
+├── service.rc               (公開) / app.rc (非公開)
+└── UnLeaf_Manager.manifest, app_icon.ico, strings/
 ```
 
 ---
@@ -161,9 +160,9 @@ src/
 
 ```
 build\Release\
-├── UnLeaf_Service.exe    (~748 KB)
-├── UnLeaf_Manager.exe    (~749 KB)
-├── UnLeaf_Tests.exe      (~957 KB, UNLEAF_BUILD_TESTS=ON 時のみ)
+├── UnLeaf_Service.exe    (~869 KB)
+├── UnLeaf_Manager.exe    (~842 KB)
+├── UnLeaf_Tests.exe      (~1.1 MB, UNLEAF_BUILD_TESTS=ON 時のみ)
 ├── UnLeaf.ini            (自動生成)
 └── UnLeaf.log            (100KB ローテーション)
 ```
@@ -238,6 +237,10 @@ ctest --test-dir build -C Release --output-on-failure
 | §9.18 | **EcoQoS 根本要件保証 + ETW cold-dead 検知拡張** (`engine_core.h/cpp`): Windows 11 Update (2026-04-26 以降) での EcoQoS OFF 不全に対する拡張実装。**根本要件**: 「EcoQoS を OFF にする」は ETW 状態によらず保証すべき。`PERIODIC_FULL_SCAN_INTERVAL` 60s→**20s** で ETW 破損中でも新規 Chrome ≤20s 以内に検知。`DEGRADED_SCAN_INTERVAL` 30s→**20s**。**ETW cold-dead 検知**: 起動/再起動後 eventCount=0 が `ETW_COLD_DEAD_THRESHOLD_MS=240s` 継続 + HasAnyTargetRunning()=true で強制再起動。`IsHealthy()` は ControlTrace(QUERY) 成功なら healthy 誤判定し cold dead を見逃す盲点を補完。**EtwState 3ステート機械**: HEALTHY → VERIFYING_RECOVERY (RestartETW 後) → DEGRADED (ETW_RECOVERY_VERIFY_MS=30s タイムアウト×2回)。`etwVerificationBaseCount_` で Start() 直後の基準値を固定し hotStall 後の lastEtwEventCount_ 汚染回避。`RestartETW()` ヘルパーで Stop/Sleep(50ms)/Start/state 更新を集約。HasAnyTargetRunning() に trackedProcesses_ fast path 追加。**障害カバー時間**: PID 張り付き〜30s / ETW silent drop〜20s / ETW cold dead〜240s+30s×2 / ETW hot stall〜30s+3min cooldown / ETW 完全停止〜90s。VERSION=`L"1.1.3"`。Release ビルド警告ゼロ・151/151 PASS 確認済み | 2026/04/28 |
 | §9.19 | **ETW Callback Non-Blocking Fix** (`engine_core.h/cpp`, `types.h`): ETW コールバックスレッド (`OnProcessStart`) からブロッキング OS コールを完全排除。変更前: コールバック内で `IsTrackedParent`/`IsTargetName`/`HasPathTargets`/`TryApplyByPath` を直接呼び出し、場合によっては `OpenProcess`/Job Object 操作等の重い処理が発生していた。変更後: 対象プロセス判定のみコールバック内で実施 (`IsTargetName \|\| IsTrackedParent \|\| HasPathTargets` — いずれも atomic/read-only でμs以内)、重い処理は `EnqueueRequest(EnforcementRequest(...))` で EngineControlLoop に委譲。`DispatchEnforcementRequest` に `ETW_PROCESS_START` 型の dispatch ロジックを新設。**ETW 観測性強化** (`process_monitor.h/cpp`, `engine_core.cpp`): ① `StartTraceW`/`EnableTraceEx2` 失敗を `LOG_DEBUG` → `LOG_ALERT` に昇格。② `firstCallbackLogged_` (per-session atomic<bool>) — ETW セッション開始後の初回コールバック到達を一回限りで `LOG_INFO` 出力。③ DIAG 行に `etwAge=` (最終イベント経過時間、未受信は "never") と `mode=` (NORMAL/DEGRADED_ETW) を追加。VERSION=`L"1.1.4"`。Release ビルド警告ゼロ・151/151 PASS 確認済み | 2026/05/01 |
 | §9.20 | **ETW 安定性改善 — MatchAnyKeyword=0x30 根本修正** (`process_monitor.h/cpp`, `engine_core.h/cpp`, `types.h`): ① `MatchAnyKeyword=0x30` → `0` 根本修正 — `Microsoft-Windows-Kernel-Process` プロバイダが Windows 11 Build 26200 で `keyword=0` のイベントを発行することを確認。非ゼロの `MatchAnyKeyword` (=0x30: PROCESS\|THREAD) が zero値と AND を取ると常に 0 になるため全コールバックが無音で除外され `DEGRADED_ETW` 遷移を引き起こしていた。`MatchAnyKeyword=0` に変更し ETW デリバリを回復。② ETW バッファ定数拡張: `ETW_BUFFER_SIZE_KB` 64→128 KB、`ETW_MIN_BUFFERS` 4→8、`ETW_MAX_BUFFERS` 32→64 (~1,200 events/sec に対応)。③ ConsumerThread 診断ログ追加: `OpenTraceW` ハンドル値、`ProcessTrace` 入退出・経過時間 (ms)、`firstCallbackLogged_` per-session リセット。④ `ResolveProcessPath` ノイズ抑制: `error=31`/`error=87` を DEBUG 出力から除外。⑤ ログレベル正規化: OpenTraceW/ProcessTrace ALERT→INFO、Lost event ALERT→DEBUG。⑥ Lost event DEBUG ログ 60s レート制限 (`lastLostLogTime_` atomic ULONGLONG デバウンス)。⑦ `[DIAG]` に `etwLost=N` フィールド追加 (`lastDiagLostCount_` スナップショットによるデルタ記録)。VERSION=`L"1.1.5"`。Release ビルド警告ゼロ・151/151 PASS 確認済み | 2026/05/04 |
+| v1.1.6 | **SCM Recovery Actions** (`service_controller.cpp`): `InstallService()` が `ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)` でクラッシュ時の自動再起動 (1 回目 10 秒・2 回目 30 秒・3 回目以降 60 秒、失敗カウンタは 24 時間でリセット、通常停止は対象外) を設定。新規インストール・既存サービス更新の双方で適用 | 2026/06/12 |
+| v1.1.7 | **Manager UI 多言語化 (日英) + 基本メニューバー** (`src/manager/` のみ、Engine 無変更): `Strings` クラス・JSON → ビルド時生成ヘッダ・`menu_bar.h/cpp`。レイアウト完全固定、言語追従フォントは 5 ボタンのみ。詳細は §10-A | 2026/08/31 (GitHub Release 2026/09/01) |
+| v1.1.8 | **Service クラッシュ修正 + ETW 孤児セッション除去 + ライブログ表示ポリシー**: ① `InitialScan` の `collectDescendants` に visited 集合を追加し、親 PID 循環による無限再帰 (スタックオーバーフロー `0xC00000FD`) を解消 (Engine_Specification §12.10)。② `ProcessMonitor::Start()` で自 PID 以外の `UnLeafProcessMonitor_*` ETW セッションを停止。③ Manager ライブログの技術的 INFO 非表示 + 既知 ETW 警告の言い換え (`log_display_policy.h`、表示のみ)。詳細は §8・§10-B。151/151 PASS | 2026/09/27 |
+| v1.1.9 | **Manager のみ (Service エンジン無変更)**: ① ライブログで DEBUG が表示されない不具合を修正 (`log_display_policy.h`、DEBUG 常時表示)。② ライブログラベルを言語追従化 (`lbl_live_log`)。③ 言語設定を `manager_language.txt` から `UnLeaf.ini [Manager] Language=` に一本化 (`UnLeafConfig::Get/SetManagerLanguage`、既存ユーザーは初回起動時に自動移行、キー/値は大文字小文字非依存、ウィンドウ位置ブロックとの間に空行)。④ `resources/version.h` 新設で FILEVERSION `1.0.0.0` 固定バグを解消 (§10-C)。151/151 PASS | 2026/10/01 |
 
 ---
 
@@ -291,7 +294,7 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 
 **Incident #2/#3 との関係:** 同一症状 (`0xc0000005 in ntdll`、ダンプ 0 バイト)。当時のダンプが無いため同一原因は**推定**。
 
-**修正 (未リリース・バージョン未確定):** `engine_core.cpp` の `collectDescendants` にルートごとの visited 集合 (ルート含む) を追加。循環なし入力では結果・順序とも従来と同一 (Engine_Specification §12.10)。
+**修正 (v1.1.8 / 2026-09-27 リリース済み):** `engine_core.cpp` の `collectDescendants` にルートごとの visited 集合 (ルート含む) を追加。循環なし入力では結果・順序とも従来と同一 (Engine_Specification §12.10)。
 
 | 検証 | 結果 |
 |------|------|
@@ -301,133 +304,94 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 
 **PDB の所在 (重要):** 実機に配備中の修正前 v1.1.7 バイナリと対応する `UnLeaf_Service.exe` / `.pdb` (2026-08-31 23:57 ビルド) は `#BACKUP\20260926_BK\` に退避済み。`#dump\` の 9/2・9/23 のダンプの解析にはこの PDB が必須 (`build\Release` の PDB は修正版に置き換わった)。
 
-**未実施 (次のアクション):** バージョン付与・リリースはユーザー指示待ち (バージョン変更は明示指示がない限り禁止)。
+**状態:** v1.1.8 としてリリース済み。実機で親 PID の循環が再発していないため、修正の実機での実証は未了。
 
-**ダンプ運用の決定:** 内蔵ダンプ (`crash_handler`、`CrashDump` 既定 0) はコード変更なしで維持。確実な取得は OS 標準の WER LocalDumps を推奨し、手順を Engine_Specification §11.6 / README / README_EN に記載済み。内蔵ダンプ機能の廃止は別タスク (未着手)。現在の実機 `UnLeaf.ini` は `CrashDump=1` のまま (変更はユーザー判断)。
+**ダンプ運用の決定:** 内蔵ダンプ (`crash_handler`、`CrashDump` 既定 0) はコード変更なしで維持。確実な取得は OS 標準の WER LocalDumps を推奨し、手順を Engine_Specification §11.6 / README / README_EN に記載済み。内蔵ダンプ機能の廃止は別タスク (未着手)。実機 `UnLeaf.ini` は 2026-10-01 時点で `CrashDump=0` (変更はユーザー判断)。
 
 **運用上の注意:**
 - ダンプ解析にはそのバイナリに対応する PDB が必須。`build.ps1` は `build` ディレクトリを削除するため、配備したバイナリの PDB はリリースごとに別途保管すること (8 月分のダンプは v1.1.6 の PDB が無く関数名を解決できなかった)
 - Fix 3 (`ReopenProcessHandle` の MSDN 準拠修正、コミット `924f207`) は適用済みのまま。Fix 1 (`WT_EXECUTEONLYONCE` → `WT_EXECUTEDEFAULT`) は、Incident #2/#3 が本件と同一原因なら不要。UNLEAF_RACE_DEBUG インフラ (CMakeLists option・scoped_handle.h・LOG_RACE マクロ) はコードに保持 (既定 OFF、Release への影響なし)
----
 
-## 9. リリース確認事項
+### Incident: DEGRADED_ETW — 孤児 ETW セッション (2026-09-27 確定・v1.1.8 で恒久対策)
 
-### v1.0.3 リリース (2026-03-25) ✅
-
-| 項目 | 状態 |
-|------|------|
-| `CheckRotation()` 完全再設計・無限再帰根絶 (§8.60) | ✅ 完了 |
-| POSIX rename 導入 (§8.60) | ✅ 完了 |
-| `RotationMutexGuard` RAII 化 (§8.60) | ✅ 完了 |
-| `SafeInternalLog()` 新設 (§8.60) | ✅ 完了 |
-| `FlushFileBuffers` / `WriteFile` エラーハンドリング (§8.60) | ✅ 完了 |
-| ログシーケンス逆転バグ修正・`hRotationEvent_` 追加 (§8.61) | ✅ 完了 |
-| `VERSION` 定数変更 → `L"1.0.3"` | ✅ 完了 |
-| CHANGELOG.md 更新 | ✅ 完了 (2026-03-25) |
-| README.md / README_EN.md 更新 | ✅ 完了 (2026-03-24) |
-| docs/ ヘッダー 4 ファイル更新 | ✅ 完了 (2026-03-24) |
-| ユニットテスト | ✅ 104/104 PASS (2026-03-25) |
-
-### v1.0.2 リリース (2026-03-16) ✅
-
-| 項目 | 状態 |
-|------|------|
-| ETW Zombie Session Cleanup (§8.50) | ✅ 完了 |
-| ETW Lost Event Detection (§8.50) | ✅ 完了 |
-| ETW Buffer Configuration 明示化 (§8.50) | ✅ 完了 |
-| `VERSION` 定数変更 → `L"1.0.2"` | ✅ 完了 |
-| Manager ロギング統一 (§8.51) | ✅ 完了 |
-| ウィンドウ位置・状態永続化 (§8.52) | ✅ 完了 (104/104 PASS 確認済み) |
-| LoadInitialLogTail フィルター漏れ修正 + ShouldDisplayInUILog 一元化 (§8.53) | ✅ 完了 |
-| [DEBG] カラー修正 + RefreshLogDisplay endPos 修正 (§8.54) | ✅ 完了 |
-| ライブログ切り戻し → Phase 3+4 で再実装 (§8.55→§8.57/58) | ✅ 完了 |
-| ソースコード整理 (§8.56) | ✅ 完了 |
-| LogEngine / LogQueue 基盤実装 (§8.57) | ✅ 完了 |
-| Virtual ListView ライブログ表示 / RichEdit 廃止 (§8.58) | ✅ 完了 |
-| CHANGELOG.md 更新 | ✅ 完了 (2026-03-16) |
-| ドキュメント全体更新 | ✅ 完了 (2026-03-16) |
-
-### v1.0.1 リリース (2026-03-09) ✅ (参考)
-
-| 項目 | 状態 |
-|------|------|
-| バグ修正 4 件 (§8.37〜§8.39, §8.48) | ✅ 完了 |
-| engine_logic 分離 + EnginePolicy 導入 (§8.40〜§8.43) | ✅ 完了 |
-| ユニットテスト 104/104 PASS | ✅ 確認済み |
-| GitHub Actions CI 導入 (§8.45) | ✅ 完了 |
-| GdiplusShutdown RAII 化 + リポジトリ整備 (§8.46〜§8.47) | ✅ 完了 |
-
-### v1.0.0 リリース (2026-03-06) ✅ (参考)
-
-| 検証項目 | 結果 |
-|---------|------|
-| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ |
-| ユニットテスト | ✅ 104/104 PASS |
-| Manager Phase A 長期計測 (42.74h) | ✅ 全指標合格 |
-| Service Phase B 長期計測 (29.62h) | ✅ 全指標合格 |
-| 設計耐久性検証 (§8.33) | ✅ 完了 (2026-03-04) |
+- **症状**: 再起動のたびに、ETW セッションが 4 分後に Cold-dead を検知して `DEGRADED_ETW` へ縮退することを繰り返した
+- **根本原因**: 9/23 04:10 にクラッシュしたプロセス (PID 5028) の `UnLeafProcessMonitor_5028` セッションが OS に残存 (`logman query -ets` で確認)。マシンは 9/16 以降再起動されておらず (高速スタートアップ) セッションが消えず、以後の新セッション (例 `UnLeafProcessMonitor_32600`) はイベントを配信できなかった
+- **暫定対応 (実施済み)**: 管理者権限で `logman stop UnLeafProcessMonitor_5028 -ets` → `Restart-Service UnLeafService` → 0.7 秒後に `[ETW] First callback received` を確認
+- **恒久対策 (v1.1.8)**: `ProcessMonitor::Start()` に `CleanupOrphanedSessions()` を追加 (`process_monitor.h/cpp`)。自 PID 以外の `UnLeafProcessMonitor_*` を `QueryAllTracesW` で検出し `ControlTraceW(STOP)`。管理者権限の隔離ラボ (`UnLeafProcessMonitor_LABTEST_*`) で自セッション温存・他セッション停止・無関係セッション不可侵を確認。非管理者のコンソール実行では no-op に縮退し回帰なし
+- **未確認**: 次に孤児が発生した際の、実機での自動解消
+- クラッシュ修正 (`collectDescendants`) とは別コード (ETW 側)
 
 ---
 
-## 10. v1.1.4 開発状況 + バックログ
+## 9. リリース履歴・手順
 
-### 9-0. v1.1.4 リリース済み (2026-05-01 現在最新)
+### リリース履歴 (GitHub Release)
 
-| 項目 | 状態 |
-|------|------|
-| §9.00〜§9.09 メモリ安定化 | ✅ リリース済み (v1.1.0 / 2026-03-26) |
-| §9.10 RegistryPolicyManager v5 (IFEO/PT split) | ✅ リリース済み (v1.1.0 / 2026-03-29) |
-| §9.11 CPU 暴走対策 (SetEvent 責務分離 + スピン検知) | ✅ リリース済み (v1.1.0 / 2026-03-29) |
-| §9.12 プロアクティブポリシー生成 | ✅ リリース済み (v1.1.0 / 2026-03-30) |
-| §9.13 CanonicalizePath 正規化統一 + 長パス対応 | ✅ リリース済み (v1.1.0 / 2026-03-30) |
-| §9.15 ProcessMonitor Hardening + CrashDump 対応 | ✅ リリース済み (v1.1.1 / 2026-04-10) |
-| §9.16 jobObjects_ ハンドルリーク修正 + ETW ヒープ断片化抑制 | ✅ リリース済み (v1.1.2 / 2026-04-20) |
-| §9.17-B HeapOptimizeResources 適用 | ✅ リリース済み (v1.1.2 / 2026-04-20) |
-| §9.18 EcoQoS 検出補強 (Windows 11 Update 対策) | ✅ リリース済み (v1.1.3 / 2026-04-28) |
-| §9.19 ETW Callback Non-Blocking Fix + 観測性強化 | ✅ リリース済み (v1.1.4 / 2026-05-01) |
-| ユニットテスト | ✅ 151/151 PASS (2026-05-01) |
-| `VERSION` 定数 | `L"1.1.4"` |
+| バージョン | 日付 | 内容 |
+|-----------|------|------|
+| v1.0.0 | 2026-03-06 | Open Source Engine Core 初版 (Phase A/B 長期計測合格) |
+| v1.0.1 | 2026-03-09 | バグ修正 4 件・engine_logic 分離 + EnginePolicy・GitHub Actions CI 導入 |
+| v1.0.2 | 2026-03-16 | ETW 信頼性改善・Manager ロギング統一・ウィンドウ位置保存・Virtual ListView ライブログ |
+| v1.0.3 | 2026-03-25 | ログローテーション完全安定化・シーケンス逆転修正 |
+| v1.1.0 | 2026-03-26 | メモリ安定化・RegistryPolicyManager v5・CPU 暴走対策・プロアクティブポリシー |
+| v1.1.1 | 2026-04-10 | ProcessMonitor Hardening・CrashDump opt-in |
+| v1.1.2 | 2026-04-20 | jobObjects_ ハンドルリーク修正・ETW ヒープ断片化抑制 |
+| v1.1.3 | 2026-04-28 | EcoQoS 根本要件保証・ETW cold-dead 検知 |
+| v1.1.4 | 2026-05-01 | ETW コールバック非ブロッキング化・観測性強化 |
+| v1.1.5 | 2026-05-04 | ETW `MatchAnyKeyword` 根本修正・バッファ拡張 |
+| v1.1.6 | 2026-06-12 | SCM Recovery Actions |
+| v1.1.7 | 2026-09-01 | Manager UI 多言語化 + メニューバー (CHANGELOG 日付は 2026-08-31) |
+| v1.1.8 | 2026-09-27 | InitialScan 無限再帰修正・孤児 ETW セッション除去・ライブログ表示ポリシー |
+| v1.1.9 | 2026-10-01 | DEBUG 表示修正・ラベル i18n・設定ファイル一本化・バージョン表記修正 (Manager のみ) |
 
-### 9-A. 解消済み項目
+### リリース手順
 
-| 項目 | 解消状況 |
-|------|---------|
-| [LIVE-1] [DEBG] カラー精度改善 | ✅ §8.55 適用済み |
-| [LIVE-2] Manager 操作ログのファイル永続化 | ✅ §8.57 UICallback 方式で解消 |
-| [LIVE-3] RefreshLogDisplay — 選択状態保持 | ✅ RichEdit 廃止 (§8.58) により不要 |
-| [LIVE-4] RefreshLogDisplay — PARAFORMAT2 行間制御 | ✅ RichEdit 廃止 (§8.58) により不要 |
+1. `/docs-sync` でドキュメント・配布ページを同期する。バージョンを上げる場合は `types.h` の `VERSION` と `resources/version.h` を同時に更新する (バージョン変更はユーザーの明示指示が必要)
+2. コミット → タグ → push → ZIP 作成 (ユーザー実施) → `gh release create` は **`docs/GitHub_CI_Operation.md` §10 のテンプレート**に従う。`git push origin main` ではタグは送られないため、`git push origin vX.Y.Z` を別途実行する。git commit / push はユーザーが行う
+3. Release 公開後、ZIP の SHA-256 と最新スクリーンショットを `release.md` に反映してコミットする (v1.1.9 で実施)
+4. 配布ページ (`D:\IDE\Antigravity\otimusya_Astro` の `src/content/raw/unleaf.html` と `src/data/posts.ts` の `updatedDate`) は UnLeaf セッションから直接 commit・push してよい (リポジトリは `itbizmonky/neomusha-blog`)
 
 ---
 
-### 9-B. v1.1+ バックログ
+## 10. 設計判断の記録 + バックログ
+
+### 10-A. Manager UI 多言語化 + 基本メニュー (v1.1.7 リリース済み)
+
+`src/manager/` 配下のみの改修 (Engine/Service 無変更)。実行計画・修正履歴は `.claude/plans/UI_Localization_Menu_Plan.md`。経緯: 1 回目 (9 言語) は「言語過多」「言語切替でレイアウトが崩れる」「ライブログは英語固定であるべき」の 3 点で全面切り戻し。2 回目 (v2) も「対象ラベル・ライブログのフォントが変わる」「ボタン文字が大きすぎる」と指摘され、言語追従フォントを 5 ボタンのみに縮小 (v3) して確定。
+
+| 項目 | 現状 |
+|------|------|
+| UI 文字列の外部化 | JSON 原本 → ビルド時に C++ ヘッダへ埋め込み (実行時ファイル I/O なし)。日英 2 言語・44 キー (`strings_{ja,en}.json` → `scripts/gen_strings.ps1` → `generated/strings_data.h`) |
+| レイアウト完全固定 | 言語切替で座標・サイズが一切変わらない。`ComputeLayoutMetrics`/`MeasureButtons` は言語非依存の固定リファレンスフォントで計測。対象 `LISTBOX` に `LBS_NOINTEGRALHEIGHT` |
+| 言語追従フォント | 5 つのオーナードローボタン (`fonts_.btnFit`) のみ。英語は Bahnschrift → Segoe UI Variable Display → Segoe UI。サイズ上限は元の `fonts_.sm` と同じで、はみ出す場合のみ縮小するセーフティネット方式 (「最大化」はしない)。対象ラベル・ステータス・ライブログ全般は常に Yu Gothic UI 固定 |
+| ライブログ | 表示エリア (列見出し・トグル・コンテキストメニュー・ログ本文・フォント) は翻訳・フォント切替とも対象外 (英語固定)。ただしラベル「ライブログ:」/「Live Log:」は v1.1.9 から言語に追従 |
+| 言語設定の保存先 | v1.1.9 から `UnLeaf.ini [Manager] Language=ja/en`。旧 `manager_language.txt` は初回起動時に自動移行して削除。`Language` のキー・値のみ大文字小文字非依存 (他の `[Manager]` キーは従来どおり大文字小文字を区別)。`config.h/cpp` は公開 (OSS) Service ビルドにも入るため Manager 非公開型に依存させず、言語は文字列コード ("ja"/"en") で保持 |
+| メニューバー | File > 終了 / 設定 > 言語 (`menu_bar.h/cpp`) |
+
+### 10-B. ライブログ表示仕様 (v1.1.9 で確定)
+
+- 3 つの独立したスイッチ: `LogLevel` (ERROR/ALERT/INFO/DEBUG。ファイルへ出力する範囲を Service 側で決定)・`LogEnabled` (出力の ON/OFF、Log Output トグル)・ビューア側の一時停止
+- Manager のライブログは**表示のみ**の絞り込み (`log_display_policy.h`): DEBUG は常時表示 (opt-in 済みの意思表示のため)。INFO は既知の技術的メッセージ (VerifyAndRepair・起動配線・設定リロード内部など) を非表示。ERROR/ALERT 等は常時表示し、既知の ETW 警告は平易な英語に言い換える。`UnLeaf.log` 自体は全件保持
+- Manager 自身のロガーレベルは既定 (INFO) のまま。`SetLogLevel()` を呼ぶのは Service プロセスの `engine_core.cpp` のみ
+- **不採用 (ユーザー判断 2026-10-01): ログ停止インジケータ (赤チップ)**。理由: ① Log Output トグルの色で ON/OFF は既に判別できるため冗長。② 赤い「停止」表示は深刻なエラーが起きたと誤解されるおそれがある。再提案しないこと (経緯は Manager_Specification §G)
+
+### 10-C. バージョン管理の一元化 (v1.1.9)
+
+`resources/version.h` (`UNLEAF_VER_MAJOR/MINOR/PATCH/BUILD`) を `app.rc` / `service.rc` が共有する。バージョンアップ時は `types.h` の `VERSION` と同時に更新する (CLAUDE.md にルール化済み)。`.gitignore` で `!resources/version.h` を allowlist 済み (公開の `service.rc` が include するため必須)。
+
+### 10-D. バックログ
 
 | 項目 | 優先度 | フェーズ | 備考 |
 |-----|--------|---------|-----|
-| WDAC ポリシー対応 | 中 | C | §8.42 で ctest 直接実行 PASS を確認。現環境では実害なし |
-| ThemePalette 構造体への `clr*_` 集約 | 低 | C | §8.28 で RGB 重複解消済み。構造化は任意 |
+| WDAC ポリシー対応 | 中 | C | ctest 直接実行 PASS を確認済み。現環境では実害なし |
+| ThemePalette 構造体への `clr*_` 集約 | 低 | C | RGB 重複解消済み (§8.28)。テーマ切替の要望が出るまで保留 |
+| 内蔵ダンプ機能 (`crash_handler`) の廃止検討 | 低 | C | ダンプが 0 バイトになる問題あり。当面は WER LocalDumps を推奨して維持。別タスク (未着手) |
+| `docs/UI_RULES.md` のヘッダ・内容確認 | 低 | A | v1.1.7 の多言語化・メニューバーの反映要否が未確認 |
 
 フェーズ定義:
 - Phase A: 安全性・保守性強化 (コード変更小・リスク低)
 - Phase B: テスト可能性向上 (関数抽出 + テストコード追加)
 - Phase C: インフラ・UX 改善 (長期・条件付き)
-
----
-
-### 9-C. Manager UI多言語化 + 基本メニュー実装 (2026-08-31・未リリース)
-
-`src/manager/` 配下のみの改修(Engine/Serviceは無変更)。1回目の実装(9言語対応)はユーザー確認で「言語過多」「言語切替でレイアウト崩れ」「ライブログは英語固定であるべき」の3点が指摘され全面切り戻し済み。2回目の実装(v2)完了後も「対象ラベルのフォントが変わる」「ライブログのフォントが変わる」「ボタン文字が大きすぎて不格好」の3点が指摘され、言語追従フォントの範囲を5ボタンのみに縮小するv3修正を実施。実行計画・修正履歴は `.claude/plans/UI_Localization_Menu_Plan.md` に記録済み。
-
-| 項目 | 状態 |
-|------|------|
-| UI文字列の外部化(JSON原本→ビルド時C++ヘッダ埋め込み、実行時ファイルI/O無し) | ✅ 実装完了(日英2言語・43キー) |
-| レイアウト完全固定(言語切替で座標・サイズが一切変わらない) | ✅ 実装完了・実機確認済み(全コントロール座標・サイズ完全一致)。`ComputeLayoutMetrics`/`MeasureButtons`を言語非依存の固定リファレンスフォントで計測するよう分離、対象`LISTBOX`に`LBS_NOINTEGRALHEIGHT`追加 |
-| 言語追従フォントは5つのオーナードローボタン(`fonts_.btnFit`)のみに限定 | ✅ 実装完了。対象プロセスラベル・ステータス類・ライブログ全般は常にYu Gothic UI固定(`OnLanguageChanged`でも再生成しない) |
-| ボタンフォントのサイズは元の`fonts_.sm`と同じ上限、はみ出す場合のみ縮小するセーフティネット方式(「最大化」はしない) | ✅ 実装完了(`FindBestFitHeight`、上限`DpiScale(9)`) |
-| 英語表示フォント(ボタンのみ): Bahnschrift → Segoe UI Variable Display → Segoe UI フォールバック | ✅ 実装完了(`EnumFontFamiliesExW`存在チェック、開発機で確認済み) |
-| ライブログ(ラベル・列見出し・トグル・コンテキストメニュー・フォント)は翻訳・フォント切替とも対象外 | ✅ 該当コード不変。v3修正で列見出しの1px差異も解消 |
-| 基本メニューバー(File>終了、設定>言語) | ✅ 実装完了・実機確認済み |
-| ビルド(Manager/Service/Tests、警告ゼロ) + ユニットテスト151/151 PASS | ✅ 確認済み (2026-08-31) |
-| `VERSION` 定数 | 変更なし(ユーザー明示指示なしのため据え置き) |
 
 ---
 
