@@ -1,7 +1,7 @@
 # UnLeaf Project Context (v1.1.9)
 
-> **最終更新**: 2026-11-26
-> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースの変更なし (GitHub Release・配布ページ・README 導線・Website 欄まで反映済み)**
+> **最終更新**: 2026-11-29
+> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースの変更なし (GitHub Release・配布ページ・README 導線・Website 欄まで反映済み)。2026-11-29 から開発プロセスに第三者AIレビュー (xreview) を導入 (§10-D)**
 
 ---
 
@@ -24,7 +24,7 @@
 
 | 検証項目 | 結果 |
 |---------|------|
-| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。最新コミット `775491d` (2026-11-26) は release.md の SHA-256/スクリーンショット同期。`origin/main` と同期済み (2026-11-26 時点) |
+| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。リリース後のコミットはドキュメントの更新だけで、コードの変更はない |
 | ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-10-01 08:19、v1.1.9)。`build\Release` に反映済み |
 | ユニットテスト | ✅ 151/151 PASS (2026-11-26 再確認) |
 | 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ v1.1.9 の Manager 修正版を配備済み (2026-10-01 の実機 `UnLeaf.ini` で `[Manager]` の空行区切り・`Language=` の反映を確認) |
@@ -32,6 +32,7 @@
 | Incident #2/#3 + 2026-08〜09 クラッシュ | ✅ 根本原因確定・v1.1.8 で修正リリース済み (`InitialScan` の親 PID 循環 → 無限再帰)。循環が実機で再発していないため、実機での実証は未了。詳細は §8 |
 | ETW 停止 (`DEGRADED_ETW`) — 孤児 ETW セッション | ✅ 根本原因確定・v1.1.8 で恒久対策リリース済み (`CleanupOrphanedSessions`)。次に孤児が発生した際の実機での自動解消は未確認。詳細は §8 |
 | Manager ライブログ表示 | ✅ 表示ポリシー (v1.1.8) + DEBUG 常時表示 (v1.1.9)。`UnLeaf.log` は全件保持。詳細は §10-B |
+| 開発プロセス: 第三者AIレビュー | ✅ 2026-11-29 運用開始。計画とコード差分を OpenAI Codex が独立してレビューし、Claude と Codex の双方が OK したものだけをユーザーに提示する (CLAUDE.md にルール化済み)。詳細は §10-D |
 
 > 実装履歴は §7、リリース履歴・手順は §9 を参照。
 
@@ -41,7 +42,7 @@
 |---------|------|
 | `docs/Engine_Specification.md` | ✅ 最新 (v1.1.9・最終更新 2026-10-01) |
 | `docs/Manager_Specification.md` | ✅ 最新 (v1.1.9・最終更新 2026-10-01、.gitignore 対象) |
-| `docs/UI_RULES.md` | ヘッダは v1.1.0・2026-04-06 のまま (v1.1.7 の Manager 多言語化・メニューバーの反映要否は未確認、§10-D) |
+| `docs/UI_RULES.md` | ヘッダは v1.1.0・2026-04-06 のまま (v1.1.7 の Manager 多言語化・メニューバーの反映要否は未確認、§10-E) |
 | `docs/GitHub_CI_Operation.md` | §10「リリース手順テンプレート」を 2026-11-26 に追加 (コミット→タグ→push→ZIP→`gh release create`)。最終更新日も 2026-11-26 に更新 (Version は v1.1.0 のまま) |
 | `README.md` / `README_EN.md` | ✅ 最新 (v1.1.9・配布ページリンク追加済み) |
 | `CHANGELOG.md` | ✅ 最新 (v1.1.9・2026-10-01) |
@@ -379,7 +380,19 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 
 `resources/version.h` (`UNLEAF_VER_MAJOR/MINOR/PATCH/BUILD`) を `app.rc` / `service.rc` が共有する。バージョンアップ時は `types.h` の `VERSION` と同時に更新する (CLAUDE.md にルール化済み)。`.gitignore` で `!resources/version.h` を allowlist 済み (公開の `service.rc` が include するため必須)。
 
-### 10-D. バックログ
+### 10-D. 第三者AIレビュー (xreview、2026-11-29 導入)
+
+| 項目 | 現状 |
+|------|------|
+| 目的 | Claude の成果物 (実装計画・コード差分) を他社AIが独立してレビューする。ユーザーに届くのは、Claude とレビューAIの双方が OK したものだけにする |
+| レビューAI | OpenAI Codex (GPT-6.2 Sol、effort high)。Codex CLI を読み取り専用のサンドボックスで、画面なしで実行する。認証は ChatGPT アカウントのサインイン |
+| 関門 | Gate1 = コード変更を伴う計画、Gate2 = 差分（コード、および `docs/` 配下の設計書。docs-sync の更新や、設計書だけの変更も対象）。どちらも最大3往復。合意できなければ両論を並べてユーザーが判断する |
+| 報告 | 計画と完了報告の末尾にレビュー結果を付ける。Codex の指摘に反論・保留したものは、1件ずつ要点と理由を載せる（ユーザーが記録を開かなくても分かるようにする） |
+| 選定理由 | Google の個人向けプランは、他社エージェントから CLI を呼ぶことを規約で認めていない。GitHub 上のレビューBotは push 後のレビューになるため、要件を満たさない |
+| 実装 | `/xreview` スキル (`.claude/skills/xreview/`。.gitignore 対象)。設計書は `.claude/plans/ThirdParty_Review_Design.md`、レビューログは `.claude/reviews/` |
+| 今後 | 本番での初適用 → Phase 2 (Stop フックで強制) → Phase 3 (5〜10タスク後に効果を評価)。利用条件が変わったときの扱いは設計書 §8 |
+
+### 10-E. バックログ
 
 | 項目 | 優先度 | フェーズ | 備考 |
 |-----|--------|---------|-----|
