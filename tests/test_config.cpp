@@ -1,10 +1,18 @@
-// UnLeaf Unit Tests - Config parser/serializer/target management
-// Tests: ParseIni, SerializeIni, AddTarget, RemoveTarget, IsTargetEnabled, SetTargetEnabled
+// UnLeaf Unit Tests - Config parser/serializer/target management/file handling
+// Tests: ParseIni, SerializeIni, AddTarget, RemoveTarget, IsTargetEnabled, SetTargetEnabled,
+//        Initialize/Reload/Save on disk, legacy JSON migration, PersistLogEnabled
 
 #include <gtest/gtest.h>
 #include "common/config.h"
+#include <aclapi.h>
+#include <sddl.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
 
 using namespace unleaf;
+namespace fs = std::filesystem;
 
 // ============================================================
 // ConfigParserTest - friend access to private ParseIni/SerializeIni
@@ -22,12 +30,36 @@ protected:
         return config().SerializeIni();
     }
 
-    void SetUp() override {
-        auto& cfg = config();
-        cfg.targets_.clear();
-        cfg.logLevel_ = LogLevel::LOG_INFO;
-        cfg.logEnabled_ = true;
+    static int callFindMalformedSectionHeader(const std::string& content) {
+        return UnLeafConfig::FindMalformedSectionHeader(content);
     }
+
+    static int callFindInvalidUtf8Line(const std::string& content) {
+        return UnLeafConfig::FindInvalidUtf8Line(content);
+    }
+
+    static std::string callPatchLogEnabled(const std::string& content, bool enabled) {
+        return UnLeafConfig::PatchLogEnabled(content, enabled);
+    }
+
+    void setConfigPath(const std::wstring& path) { config().configPath_ = path; }
+
+    // The singleton outlives each test: put every field back to its initial state.
+    // Saves use a per-process lock name so a running UnLeaf service is never involved.
+    void ResetConfigState() {
+        auto& cfg = config();
+        cfg.ApplySettings(UnLeafConfig::ParsedSettings{});
+        cfg.configPath_.clear();
+        cfg.lastModTime_ = 0;
+        cfg.changeCallback_ = nullptr;
+        cfg.saveAllowed_ = true;
+        cfg.readFailureLogged_ = false;
+        cfg.reloadPending_ = false;
+        cfg.saveMutexName_ = L"Local\\UnLeafConfigSaveTest-" + std::to_wstring(GetCurrentProcessId());
+    }
+
+    void SetUp() override { ResetConfigState(); }
+    void TearDown() override { ResetConfigState(); }
 };
 
 // --- ParseIni tests ---
@@ -216,4 +248,532 @@ TEST_F(ConfigTargetTest, SetTargetEnabled) {
 
 TEST_F(ConfigTargetTest, SetTargetEnabledNotFound) {
     EXPECT_FALSE(config().SetTargetEnabled(L"nonexistent.exe", true));
+}
+
+TEST_F(ConfigTargetTest, SetTargetsRestoresList) {
+    config().AddTarget(L"notepad.exe");
+    const auto before = config().GetTargets();
+    config().AddTarget(L"calc.exe");
+    config().SetTargets(before);
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
+}
+
+// --- Malformed section header detection / LogEnabled patching (pure functions) ---
+
+TEST_F(ConfigParserTest, MalformedHeaderDetected) {
+    EXPECT_EQ(callFindMalformedSectionHeader("[Logging]\nLogLevel=INFO\n[Targets\nnotepad.exe=1\n"), 3);
+    EXPECT_EQ(callFindMalformedSectionHeader("\xEF\xBB\xBF[Targets] ; comment\r\n"), 1);
+    EXPECT_EQ(callFindMalformedSectionHeader("[Logging]\r\n; [not a header\r\n#[nor this\r\n  [Targets]  \r\n"), 0);
+    EXPECT_EQ(callFindMalformedSectionHeader(""), 0);
+}
+
+TEST_F(ConfigParserTest, InvalidUtf8LineDetected) {
+    // "テスト" in Shift_JIS inside a path (not valid UTF-8)
+    EXPECT_EQ(callFindInvalidUtf8Line("[Targets]\nC:\\\x83\x65\x83\x58\x83\x67\\a.exe=1\n"), 2);
+    // Shift_JIS only in a comment: comments are never written back, so not reported
+    EXPECT_EQ(callFindInvalidUtf8Line("; \x83\x65\x83\x58\x83\x67\n[Targets]\nnotepad.exe=1\n"), 0);
+    // Valid UTF-8 ("テスト") with a BOM
+    EXPECT_EQ(callFindInvalidUtf8Line("\xEF\xBB\xBF[Targets]\nC:\\\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\\a.exe=1\n"), 0);
+    EXPECT_EQ(callFindInvalidUtf8Line(""), 0);
+}
+
+TEST_F(ConfigParserTest, PatchLogEnabledLeavesMatchingValueUntouched) {
+    const std::string content = "[Logging]\r\nLogEnabled = yes\r\n[Targets]\r\nnotepad.exe=1";
+    EXPECT_EQ(callPatchLogEnabled(content, true), content);
+}
+
+// ============================================================
+// ConfigFileTest - Initialize / Reload / Save / migration on a temp directory
+// ============================================================
+
+namespace {
+
+std::string ReadAll(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void WriteRaw(const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+}
+
+std::wstring CurrentUserSid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    std::vector<BYTE> buf(len);
+    std::wstring result;
+    if (GetTokenInformation(token, TokenUser, buf.data(), len, &len)) {
+        LPWSTR sid = nullptr;
+        if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &sid)) {
+            result = sid;
+            LocalFree(sid);
+        }
+    }
+    CloseHandle(token);
+    return result;
+}
+
+// UTF-16LE with BOM, as an editor's "Unicode" encoding writes it
+std::string Utf16LeWithBom(const std::wstring& text) {
+    std::string bytes = "\xFF\xFE";
+    bytes.append(reinterpret_cast<const char*>(text.data()), text.size() * sizeof(wchar_t));
+    return bytes;
+}
+
+// Sets a protected DACL on a file or directory
+bool SetDirectoryDacl(const fs::path& dir, const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = nullptr;
+    GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
+}
+
+} // anonymous namespace
+
+class ConfigFileTest : public ConfigParserTest {
+protected:
+    fs::path dir_;
+
+    void SetUp() override {
+        ConfigParserTest::SetUp();
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        dir_ = fs::path(tmp) / (L"UnLeafConfigTest-" + std::to_wstring(GetCurrentProcessId()) +
+                                L"-" + fs::path(info->name()).wstring());
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+        fs::create_directories(dir_);
+    }
+
+    void TearDown() override {
+        ConfigParserTest::TearDown();
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+
+    fs::path iniPath() const { return dir_ / L"UnLeaf.ini"; }
+    fs::path jsonPath() const { return dir_ / L"UnLeaf.json"; }
+    bool init() { return config().Initialize(dir_.wstring()); }
+
+    // Simulates a fresh process start on the same directory
+    bool reinit() {
+        ResetConfigState();
+        return init();
+    }
+};
+
+// --- Initialize / Save ---
+
+TEST_F(ConfigFileTest, InitializeCreatesDefaultFile) {
+    EXPECT_TRUE(init());
+    EXPECT_TRUE(fs::exists(iniPath()));
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_NE(ReadAll(iniPath()).find("[Targets]"), std::string::npos);
+}
+
+TEST_F(ConfigFileTest, SaveReportsResult) {
+    ASSERT_TRUE(init());
+    ASSERT_TRUE(config().AddTarget(L"notepad.exe"));
+    EXPECT_TRUE(config().Save());
+    EXPECT_NE(ReadAll(iniPath()).find("notepad.exe=1"), std::string::npos);
+
+    setConfigPath((dir_ / L"no-such-dir" / L"UnLeaf.ini").wstring());
+    EXPECT_FALSE(config().Save());
+}
+
+TEST_F(ConfigFileTest, ReloadWhileFileIsBeingWrittenKeepsPreviousSettings) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+
+    // Another program holds the file open for writing and is part-way through new content
+    HANDLE h = CreateFileW(iniPath().c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    WriteRaw(iniPath(), "[Targets]\ncalc.exe=1\nmspaint.exe=1\n");
+
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Retry);
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
+    EXPECT_TRUE(config().HasFileChanged());   // still pending: retried on the next check
+
+    CloseHandle(h);
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_EQ(config().GetTargets().size(), 2u);
+}
+
+TEST_F(ConfigFileTest, UnreadableFileBlocksSavingUntilFixed) {
+    // Larger than the 1 MB limit
+    std::string huge = "[Targets]\nnotepad.exe=1\n";
+    huge += std::string(1100000, ';');
+    WriteRaw(iniPath(), huge);
+
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().Save());
+    EXPECT_EQ(ReadAll(iniPath()), huge);
+
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, FailedReloadKeepsPreviousSettingsAndBlocksSaving) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+
+    const std::string huge = std::string(1100000, ';');
+    WriteRaw(iniPath(), huge);
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Failed);
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_FALSE(config().Save());
+    EXPECT_EQ(ReadAll(iniPath()), huge);
+}
+
+TEST_F(ConfigFileTest, MalformedHeaderAppliesSettingsButBlocksSaving) {
+    const std::string broken =
+        "[Logging]\nLogLevel=DEBUG\n[Targets\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), broken);
+
+    EXPECT_TRUE(init());                                   // same as before: the file is used
+    EXPECT_EQ(config().GetLogLevel(), LogLevel::LOG_DEBUG);
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().Save());
+    EXPECT_EQ(ReadAll(iniPath()), broken);
+
+    WriteRaw(iniPath(), "[Logging]\nLogLevel=DEBUG\n[Targets]\nnotepad.exe=1\n");
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, Utf16IniIsNeitherUsedNorOverwritten) {
+    const std::string utf16 = Utf16LeWithBom(L"[Logging]\r\nLogEnabled=1\r\n[Targets]\r\nnotepad.exe=1\r\n");
+    WriteRaw(iniPath(), utf16);
+
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), utf16);
+}
+
+TEST_F(ConfigFileTest, Utf16AtRuntimeKeepsPreviousSettings) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+
+    const std::string utf16 = Utf16LeWithBom(L"[Targets]\r\n");
+    WriteRaw(iniPath(), utf16);
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Failed);
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_FALSE(config().Save());
+    EXPECT_EQ(ReadAll(iniPath()), utf16);
+}
+
+TEST_F(ConfigFileTest, ReadPermissionFixResumesWithoutTimestampChange) {
+    const std::string ini = "[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+
+    // Deny reading the contents only (attributes and timestamps stay visible)
+    ASSERT_TRUE(SetDirectoryDacl(iniPath(), L"D:P(D;;0x1;;;" + user + L")(A;;FA;;;" + user + L")"));
+    const auto stamp = fs::last_write_time(iniPath());
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(config().IsSaveAllowed());
+
+    // Fixing the permissions does not touch the last write time ...
+    ASSERT_TRUE(SetDirectoryDacl(iniPath(), L"D:P(A;;FA;;;" + user + L")"));
+    ASSERT_EQ(fs::last_write_time(iniPath()), stamp);
+
+    // ... yet the next check still re-reads (the Manager's 1 s timer) and saving resumes
+    EXPECT_TRUE(config().HasFileChanged());
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, RestoredFileWithOriginalTimestampIsReloaded) {
+    const std::string good = "[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), good);
+    ASSERT_TRUE(init());
+    const auto goodStamp = fs::last_write_time(iniPath());
+
+    // Replaced by an unreadable file with a different timestamp
+    WriteRaw(iniPath(), std::string(1100000, ';'));
+    fs::last_write_time(iniPath(), goodStamp + std::chrono::seconds(10));
+    ASSERT_TRUE(config().HasFileChanged());
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Failed);
+    EXPECT_FALSE(config().IsSaveAllowed());
+
+    // A good copy comes back with its original timestamp (e.g. restored from a backup)
+    WriteRaw(iniPath(), good);
+    fs::last_write_time(iniPath(), goodStamp);
+    EXPECT_TRUE(config().HasFileChanged());
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().HasFileChanged());
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, InvalidUtf8TargetLineAppliesSettingsButBlocksSaving) {
+    // Shift_JIS path in a target line: a full save would rewrite those bytes
+    const std::string ini =
+        "[Logging]\nLogLevel=DEBUG\nLogEnabled=1\n[Targets]\nC:\\\x83\x65\x83\x58\x83\x67\\a.exe=1\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+
+    EXPECT_TRUE(init());                                   // same as before: the file is used
+    EXPECT_EQ(config().GetLogLevel(), LogLevel::LOG_DEBUG);
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+}
+
+TEST_F(ConfigFileTest, NonUtf8CommentDoesNotBlockSaving) {
+    WriteRaw(iniPath(), "; \x83\x65\x83\x58\x83\x67\n[Targets]\nnotepad.exe=1\n");
+    EXPECT_TRUE(init());
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, Utf8JapanesePathAllowsSaving) {
+    WriteRaw(iniPath(), "\xEF\xBB\xBF[Targets]\nC:\\\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\\a.exe=1\n");
+    EXPECT_TRUE(init());
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_TRUE(config().Save());
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+}
+
+TEST_F(ConfigFileTest, MissingFileKeepsSettingsAndAllowsSaving) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+    fs::remove(iniPath());
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::NotFound);
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_TRUE(config().Save());
+    EXPECT_NE(ReadAll(iniPath()).find("notepad.exe=1"), std::string::npos);
+}
+
+// --- Legacy JSON migration ---
+
+TEST_F(ConfigFileTest, JsonMigrationSucceedsAndKeepsJson) {
+    const std::string json =
+        R"({"version":1,"targets":[{"name":"notepad.exe","enabled":true},{"name":"calc.exe","enabled":false}]})";
+    WriteRaw(jsonPath(), json);
+
+    ASSERT_TRUE(init());
+    EXPECT_TRUE(fs::exists(iniPath()));
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+    ASSERT_EQ(config().GetTargets().size(), 2u);
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
+    EXPECT_FALSE(config().IsTargetEnabled(L"calc.exe"));
+    EXPECT_TRUE(config().IsSaveAllowed());
+
+    // Later starts use the INI; the JSON is left alone
+    ASSERT_TRUE(config().AddTarget(L"mspaint.exe"));
+    ASSERT_TRUE(config().Save());
+    ASSERT_TRUE(reinit());
+    EXPECT_EQ(config().GetTargets().size(), 3u);
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+}
+
+TEST_F(ConfigFileTest, JsonMigrationFailsWhenIniCannotBeWritten) {
+    const std::string json = R"({"targets":[{"name":"notepad.exe","enabled":true}]})";
+    WriteRaw(jsonPath(), json);
+
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+    // Deny "create file" in the directory while keeping read access
+    ASSERT_TRUE(SetDirectoryDacl(dir_, L"D:P(D;;0x2;;;" + user + L")(A;OICI;FA;;;" + user +
+                                       L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+    EXPECT_FALSE(config().IsSaveAllowed());
+
+    ASSERT_TRUE(SetDirectoryDacl(dir_, L"D:P(A;OICI;FA;;;" + user + L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+}
+
+TEST_F(ConfigFileTest, JsonWithoutTargetsArrayFails) {
+    const std::string json = R"({"version":1})";
+    WriteRaw(jsonPath(), json);
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+    EXPECT_FALSE(config().IsSaveAllowed());
+}
+
+TEST_F(ConfigFileTest, TruncatedJsonFails) {
+    const std::string json = R"({"targets":[{"name":"notepad.exe","enabled":true}])";
+    WriteRaw(jsonPath(), json);
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+    EXPECT_FALSE(config().IsSaveAllowed());
+}
+
+TEST_F(ConfigFileTest, JsonWithUnreadableElementFails) {
+    const std::string json =
+        R"({"targets":[{"name":"notepad.exe","enabled":true},{"name":"calc.exe","enabled":1}]})";
+    WriteRaw(jsonPath(), json);
+    EXPECT_FALSE(init());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+    EXPECT_FALSE(config().IsSaveAllowed());
+}
+
+TEST_F(ConfigFileTest, JsonWithUnexpectedElementsFails) {
+    for (const std::string json : { std::string(R"({"targets":[null]})"),
+                                    std::string(R"({"targets":["notepad.exe"]})"),
+                                    std::string(R"({"targets":[{"name":""}]})"),
+                                    std::string(R"({"targets":[{"name":"a\u0000.exe"}]})"),
+                                    std::string(R"({"targets":[{"name":"a\n.exe"}]})"),
+                                    std::string(R"({"targets":{"name":"notepad.exe"}})") }) {
+        ResetConfigState();
+        WriteRaw(jsonPath(), json);
+        EXPECT_FALSE(init()) << json;
+        EXPECT_FALSE(fs::exists(iniPath())) << json;
+        EXPECT_EQ(ReadAll(jsonPath()), json);
+    }
+}
+
+TEST_F(ConfigFileTest, JsonPathContainingBracketMigrates) {
+    WriteRaw(jsonPath(), R"({"targets":[{"name":"C:\\Apps\\[Beta]\\a.exe","enabled":false}]})");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"C:\\Apps\\[Beta]\\a.exe");
+    EXPECT_FALSE(config().GetTargets()[0].enabled);
+}
+
+TEST_F(ConfigFileTest, JsonWithEmptyTargetsMigrates) {
+    WriteRaw(jsonPath(), R"({"targets": []})");
+    EXPECT_TRUE(init());
+    EXPECT_TRUE(fs::exists(iniPath()));
+    EXPECT_TRUE(config().GetTargets().empty());
+    EXPECT_TRUE(config().IsSaveAllowed());
+}
+
+TEST_F(ConfigFileTest, JsonPathContainingBraceMigrates) {
+    WriteRaw(jsonPath(), R"({"targets":[{"name":"C:\\Apps\\{x}\\a.exe","enabled":true}]})");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"C:\\Apps\\{x}\\a.exe");
+
+    // The migrated INI reads back to the same entry
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"C:\\Apps\\{x}\\a.exe");
+}
+
+TEST_F(ConfigFileTest, ExistingIniWinsOverUnmigratedJson) {
+    const std::string ini = "[Targets]\nnotepad.exe=1\n";
+    const std::string json = R"({"targets":[{"name":"calc.exe","enabled":true}]})";
+    WriteRaw(iniPath(), ini);
+    WriteRaw(jsonPath(), json);
+
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+    EXPECT_EQ(ReadAll(jsonPath()), json);
+}
+
+// --- PersistLogEnabled ---
+
+TEST_F(ConfigFileTest, PersistLogEnabledChangesOnlyThatLine) {
+    const std::string ini =
+        "; my notes\r\n[Logging]\r\nLogLevel=DEBUG\r\nLogEnabled = 1\r\n\r\n[Targets]\r\nnotepad.exe=1\r\n";
+    WriteRaw(iniPath(), ini);
+    ASSERT_TRUE(init());
+    ASSERT_TRUE(config().IsLogEnabled());
+
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()),
+        "; my notes\r\n[Logging]\r\nLogLevel=DEBUG\r\nLogEnabled = 0\r\n\r\n[Targets]\r\nnotepad.exe=1\r\n");
+    EXPECT_TRUE(config().IsLogEnabled());   // memory untouched until the next reload
+
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_FALSE(config().IsLogEnabled());
+    EXPECT_EQ(config().GetLogLevel(), LogLevel::LOG_DEBUG);
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledHandlesBomCaseDuplicatesAndSections) {
+    const std::string ini =
+        "\xEF\xBB\xBF[LOGGING]\nlogenabled=1\n[Targets]\nnotepad.exe=1\n[logging]\n  LOGENABLED=yes\nLogEnabled=on\n";
+    WriteRaw(iniPath(), ini);
+    ASSERT_TRUE(init());
+
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()),
+        "\xEF\xBB\xBF[LOGGING]\nlogenabled=0\n[Targets]\nnotepad.exe=1\n[logging]\n  LOGENABLED=0\nLogEnabled=0\n");
+
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_FALSE(config().IsLogEnabled());
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledAddsMissingKey) {
+    WriteRaw(iniPath(), "[Logging]\nLogLevel=INFO\n[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), "[Logging]\nLogEnabled=0\nLogLevel=INFO\n[Targets]\nnotepad.exe=1\n");
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_FALSE(config().IsLogEnabled());
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledAddsMissingSection) {
+    WriteRaw(iniPath(), "[Targets]\r\nnotepad.exe=1");
+    ASSERT_TRUE(init());
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), "[Targets]\r\nnotepad.exe=1\r\n[Logging]\r\nLogEnabled=0\r\n");
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_FALSE(config().IsLogEnabled());
+    EXPECT_EQ(config().GetTargets().size(), 1u);
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledSameValueDoesNotWrite) {
+    const std::string ini = "[Logging]\nLogEnabled=0\n[Targets]\n";
+    WriteRaw(iniPath(), ini);
+    ASSERT_TRUE(init());
+    const auto before = fs::last_write_time(iniPath());
+    EXPECT_TRUE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+    EXPECT_EQ(fs::last_write_time(iniPath()), before);
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledRefusesMalformedHeader) {
+    const std::string ini = "[Logging\nLogEnabled=1\n[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+    ASSERT_TRUE(init());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+}
+
+TEST_F(ConfigFileTest, PersistLogEnabledRefusesMissingFile) {
+    WriteRaw(iniPath(), "[Targets]\n");
+    ASSERT_TRUE(init());
+    fs::remove(iniPath());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_FALSE(fs::exists(iniPath()));
 }

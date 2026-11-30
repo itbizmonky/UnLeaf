@@ -130,6 +130,7 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **ProcessMonitor** | `process_monitor.h/cpp` | ETW セッション管理。プロセス起動・スレッド生成イベントの受信。起動時に孤児セッションを自動掃除 (§12.11) |
 | **IPCServer** | `ipc_server.h/cpp` | Named Pipe サーバー。Manager との通信、認可処理 |
 | **UnLeafConfig** | `config.h/cpp` | INI 設定ファイルの読み書き、変更検知 |
+| **file_utils** | `file_utils.h/cpp` | 書きかけを見せないファイル保存 (`WriteFileAtomically`) と、書き込み中を検出する読み取り (`ReadWholeFile`)。§9.6 |
 | **RegistryPolicyManager** | `registry_manager.h/cpp` | レジストリポリシーの適用・クリーンアップ・マニフェスト永続化 |
 | **LightweightLogger** | `logger.h/cpp` | スレッドセーフなファイルロガー (100KB ローテーション) |
 | **CrashHandler** | `crash_handler.h/cpp` | `SetUnhandledExceptionFilter` ベースの MiniDump ライター (opt-in; `[Logging] CrashDump=1`) |
@@ -352,6 +353,7 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │  waitHandles[5] = {
   │    [0] stopEvent_              ← サービス停止シグナル (Manual Reset)
   │    [1] configChangeHandle_     ← FindFirstChangeNotification
+  │                                  (無い・再登録に失敗した場合は configPlaceholderEvent_)
   │    [2] safetyNetTimer_         ← Waitable Timer (10s 周期)
   │    [3] enforcementRequestEvent_← Auto-Reset (キュー非空時)
   │    [4] hWakeupEvent_           ← Auto-Reset (プロセス終了通知)
@@ -369,7 +371,7 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │
   │    // Debounced config reload
   │    if (configChangePending_ && debounce elapsed)
-  │      → HandleConfigChange()
+  │      → configChangePending_ = HandleConfigChange()  // 書き込み中なら true (再試行)
   │
   │    // Piggybacked maintenance
   │    PerformPeriodicMaintenance(now)
@@ -1011,14 +1013,18 @@ game.exe=0
 - 不明なセクションは警告ログ出力後にスキップ
 - 不正なプロセス名 (`IsValidProcessName()` 不合格) はスキップ
 - クリティカルプロセス名は `IsCriticalProcess()` でブロック
-- ファイルサイズ上限: 1 MB
+- ファイルサイズ上限: 1 MB (超えた場合は読めないファイルとして扱う。§9.6.3)
+- **壊れた見出し**: `[` で始まり `]` で終わらない行 (例: `[Targets`、`[Targets] ; メモ`) があれば、読めた分の設定は従来どおり反映するが、保存を止める (§9.6.3)。パーサーはこの行を見出しと認識できず、後続の行を直前のセクションに入れてしまうため、そのまま全体を保存すると、その行以降の設定が失われる
+- **UTF-8 として正しくない行**: コメント以外の行に UTF-8 として正しくないバイト列 (Shift_JIS で保存した日本語のパスなど) があれば、同じく読めた分は反映するが、保存を止める。全体を保存すると、その行の元のバイト列が置換文字に変わって失われるため。コメント行は対象外 (全体の保存はコメントを以前から書き出さないので、新たに失われるものはない)
+- **UTF-16 などで保存されたファイル**: 先頭が UTF-16 の BOM (`FF FE`/`FE FF`) か、NUL を含む内容は、読めないファイルとして扱う (§9.6.3 の `Failed`)。パーサーには空の設定に見えるため
 
 ### 9.2 変更検知
 
-- `FindFirstChangeNotificationW` でベースディレクトリの `FILE_NOTIFY_CHANGE_LAST_WRITE` を監視
+- `FindFirstChangeNotificationW` でベースディレクトリの `FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME` を監視 (保存は一時ファイルのリネームで行うため、ファイル名の変更も監視する)
 - ディレクトリレベルの通知のため、ログファイルの書き込みでも発火する
 - **デバウンス**: `CONFIG_DEBOUNCE_MS` (2s) で false positive を抑制
 - `HasFileChanged()`: ファイル更新時刻が前回と異なるか確認 (INI ファイル以外の変更を排除)
+- 監視ハンドルを作れなかった場合 (起動時) や、`FindNextChangeNotification` が失敗した場合は、待機配列の該当位置に一度もシグナルしないイベント `configPlaceholderEvent_` を置く。制御ループ (再適用キュー、Safety Net、プロセス終了処理) は止まらない。以後の設定変更は、サービスを再起動するまで検知されない (既存の ALERT のとおり)。再登録の失敗の直前に受け取った通知は `configChangePending_` に残るため、再読み込みが 1 回だけ行われうる
 
 ### 9.3 リロードフロー
 
@@ -1030,14 +1036,20 @@ configChangePending_ = true
 FindNextChangeNotification() (次回通知を再登録)
   │
   ▼ (2s debounce 経過後)
-HandleConfigChange()
+configChangePending_ = HandleConfigChange()
   │
-  ├── HasFileChanged() → false → return (false positive)
+  ├── HasFileChanged() → false → return false (false positive)
   │
   ├── HasFileChanged() → true
   │     │
   │     ▼
   │   UnLeafConfig::Reload()
+  │     ├── Retry (他のプロセスが書き込み中)
+  │     │     → 前の設定のまま。return true (次の起床時に再試行。遅くとも Safety Net の 10s)
+  │     ├── Failed / NotFound
+  │     │     → 前の設定のまま。ポリシーの再適用もしない。return false
+  │     │     (警告は失敗が続く間 1 回だけ。成功したら "[CONFIG] Config file readable again")
+  │     └── Ok
   │     │
   │     ▼
   │   ログレベル・有効/無効を反映
@@ -1079,7 +1091,76 @@ CleanupRemovedTargets()
 
 ### 9.5 JSON マイグレーション
 
-旧バージョンの `UnLeaf.json` が存在し、`UnLeaf.ini` が存在しない場合、自動的に JSON → INI マイグレーションを実行する。マイグレーション成功後、旧 JSON ファイルは削除される。
+旧バージョンの `UnLeaf.json` が存在し、`UnLeaf.ini` が存在しない場合、自動的に JSON → INI マイグレーションを実行する。
+
+- 旧 JSON は nlohmann/json で文書全体を解析する。
+- 次の場合はマイグレーションの失敗とし、INI を作らずに保存を止める (`Initialize()` は `false` を返す。Service は起動しない)。
+  - 旧 JSON を読めない。
+  - JSON として正しくない (途中で途切れたファイルを含む)。
+  - 最上位がオブジェクトでない、または `targets` が配列でない。
+  - 配列の要素がオブジェクトでない、`name` が空でない文字列でない、`enabled` があるのに真偽値でない (想定外の形の要素を黙って捨てないため)。
+  - `name` に NUL や改行 (`\u0000`、`\n` などを復号したもの) を含む (書き出した INI が読めなくなるため)。
+  - INI の作成に失敗した。
+- `"targets": []` のような正常な空の配列は成功として扱う。`enabled` がない要素は有効とする (従来どおり)。ほかのキーは無視する。
+- INI は作成のみ (`createOnly`) で書く。他の UnLeaf プロセスが先に作っていれば、そちらを読む。
+- **旧 JSON ファイルは、マイグレーションの成否にかかわらず削除しない** (以前は成功後に削除していた)。INI ができたあとは読まれないだけで、動作には影響しない。停電の直後や、上の検査をすり抜ける壊れ方の場合も、元のデータが残る。
+
+### 9.6 保存と読み込みの安全性
+
+#### 9.6.1 守る範囲
+
+UnLeaf 自身の操作 (Manager と Service が同時に動く場合を含む) で、設定ファイルの内容を失ったり壊したりしない。停電や異常終了のあとも、元のファイルか新しいファイルのどちらかが完全な形で残る。一方、UnLeaf 以外のプログラム (エディターなど) が同じファイルをほぼ同時に書く競合は扱わない。例えば、Manager を開いたままエディターで INI を保存し、Manager が再読み込みする前 (最長 1 秒) に Manager でも保存すると、エディターの変更は失われる (従来と同じ)。
+
+#### 9.6.2 保存 (`WriteFileAtomically`)
+
+```
+WriteFileAtomically(path, bytes, createOnly)
+  │
+  ├── (置き換え時) 既存ファイルの DACL を読む (保護フラグを含む)。読めなければ失敗 (元のファイルは残る)
+  │     ボリュームが永続 ACL を持たない (FILE_PERSISTENT_ACLS がない: FAT32/exFAT) と確認できた場合だけ、コピーを省く
+  ├── 同じフォルダに一意な一時ファイル <path>.<pid>-<n>.tmp を CREATE_NEW で作る (既存の名前は開かない)
+  ├── 一時ファイルに DACL を写す (置き換え時。失敗したら一時ファイルを消して失敗)
+  ├── 書き込み → FlushFileBuffers
+  └── ハンドル経由のリネームで公開
+        SetFileInformationByHandle(FileRenameInfoEx, POSIX_SEMANTICS | REPLACE_IF_EXISTS)
+        使えないファイルシステム (FAT32/exFAT) では FileRenameInfo
+        createOnly のときは置き換えない (既にあれば AlreadyExists)
+        共有違反などは 50ms 間隔で最大 10 回やり直す。失敗したら一時ファイルをハンドル経由で消す
+```
+
+- 読み手は削除共有付きで開くため (§9.6.3)、POSIX のリネームは読み手がいても成功する。
+- ファイルの所有者は保存したプロセスになる (維持しない)。アクセス権 (DACL) は置き換えの前と同じものを付け、緩めない。
+- 一時ファイルは異常終了のときに残ることがある。中身は使われないので、削除してよい。
+
+`UnLeafConfig::Save()` は、プロセス間ミューテックス `Global\UnLeafConfigSave` (§14.2) を最長 2 秒待って取得してから `WriteFileAtomically` で書き、結果を返す。ミューテックスを作れない・開けない・時間内に取れない場合は、保存を失敗にする (データを失わない側に倒す)。
+
+#### 9.6.3 読み込み (`ReadWholeFile`) と保存の停止
+
+- 書き込み共有を許さずに開く (`FILE_SHARE_READ | FILE_SHARE_DELETE`)。他のプロセスが書き込み用に開いている間は `Retry` になり、書きかけの内容を読まない。
+- 更新時刻は読む前に取る。更新時刻を記録するのは `Ok` と `NotFound` のときだけである。`Retry` と `Failed` のあとは `reloadPending_` を立て、`HasFileChanged()` は更新時刻にかかわらず真を返す。次の確認 (Manager の 1 秒タイマー、Service の次の変更通知) で必ず読み直すため、権限の修復や、正常なファイルを元の更新時刻のまま戻す (バックアップからのコピーなど) 直し方でも復帰する。`reloadPending_` は、読み込みが `Ok`・`NotFound` になるか、保存・新規作成・移行に成功すると下ろす。失敗のログは、失敗が続く間 1 回だけ出す。解析はローカル変数に行い、成功したときだけ反映する。
+- エディターで「Unicode」(UTF-16) として保存された INI は、パーサーには空の設定に見えるため、そのまま反映・保存すると設定が失われる。そのため読めないファイル (`Failed`) として扱う (§9.1)。
+- `Reload()` の結果 (`ConfigLoadResult`):
+
+| 結果 | 条件 | 設定 | 保存 |
+|------|------|------|------|
+| `Ok` | 読めた | 反映 | 再開 (見出しが壊れている、または UTF-8 として正しくない行があれば停止。§9.1) |
+| `NotFound` | ファイルがない | 前の設定のまま | 変えない (上書きする相手がない) |
+| `Retry` | 書き込み中 | 前の設定のまま | 変えない |
+| `Failed` | 読めない (アクセス拒否、1 MB 超、UTF-16 などで保存されている) | 前の設定のまま | 停止 |
+
+- 保存が止まっている間 (`IsSaveAllowed() == false`)、`Save()` は書かずに `false` を返す。読めない、または見出しが壊れたファイルを、メモリ上の設定で上書きしないため。ファイルを直して読み込みに成功すれば、保存は自動で再開する。
+- `Initialize()`: ファイルがあれば、`Retry` の間だけ最長 2 秒 (100ms × 20 回) 読み直す。読めなければ保存を止めて `false` を返す (Service は起動しない)。見出しが壊れている場合や UTF-8 として正しくない行がある場合は、設定を反映して `true` を返す (従来どおり起動する) が、保存は止める。ファイルがなければ §9.5 の移行を試し、旧 JSON もなければ初期設定を作成のみ (`createOnly`) で作る。
+
+#### 9.6.4 `PersistLogEnabled` (`CMD_SET_LOG_ENABLED`)
+
+Service が INI を書くのは、新規作成と JSON の移行 (どちらも作成のみ) と、この 1 行の書き換えだけである。Service がメモリ上の設定で INI の全体を保存すると、Manager が直前に保存した変更 (対象の追加など、Service がまだ再読み込みしていないもの) を上書きしてしまうため。
+
+- ミューテックスを取ったまま、ディスク上の INI を読み、`[Logging]` の `LogEnabled` の行だけを書き換えて、`WriteFileAtomically` で保存する。
+- 行の探し方は、パーサーと同じ規則にする (BOM を除く、前後の空白を除く、`;`・`#` のコメント、セクション名とキー名は大文字小文字を区別しない)。`[Logging]` が複数あっても、`LogEnabled` の行はすべて書き換える。
+- 値だけを置き換え、ほかの行と改行コードはバイト単位でそのまま残す。キーがなければ最初の `[Logging]` の直後に、セクションもなければ末尾に追加する。
+- 内容が変わらなければ書かない (Manager が先に同じ値を保存している通常の場合)。
+- INI が読めない (ファイルがない場合、UTF-16 などで保存されている場合を含む)、見出しが壊れている、または UTF-8 として正しくない行がある場合は、書き換えずに `{"error": "..."}` を返す (保存を止める条件と同じ)。
+- メモリ上の設定には触れない (次の再読み込みで反映される)。IPC スレッドとエンジンスレッドの競合を新たに作らないため。
 
 ---
 
@@ -1232,7 +1313,7 @@ Manager プロセスは 100 write ごとに `CheckStaleHandle()` を呼び出す
 ### 11.3 動的制御
 
 - **ログレベル変更**: INI の `LogLevel` 値を変更 → 設定リロードで即時反映
-- **ログ有効/無効**: INI の `LogEnabled` またはIPCの `CMD_SET_LOG_ENABLED` で切替
+- **ログ有効/無効**: INI の `LogEnabled` またはIPCの `CMD_SET_LOG_ENABLED` で切替。IPC を受けた Service は、ロガーへ即時反映したうえで、INI の `LogEnabled` の行だけを書き換える (`UnLeafConfig::PersistLogEnabled`、§9.6.4)。INI の全体は書かない
 - **`enabled_`**: `std::atomic<bool>` で保護。acquire/release セマンティクスで安全にアクセス
 
 ### 11.4 出力フォーマット
@@ -1338,12 +1419,14 @@ Initialize(baseDir)
   │
   ├── 1. baseDir_ 設定
   ├── 2. stopEvent_ = CreateEventW(Manual Reset)
+  ├── 2a. configPlaceholderEvent_ = CreateEventW(Manual Reset, 非シグナル。一度もシグナルしない)
   ├── 3. UnLeafConfig::Initialize(baseDir)
   ├── 4. LightweightLogger::Initialize(baseDir)
   ├── 5. ログレベル・有効/無効設定の反映
   ├── 6. RefreshTargetSet() (ターゲット名セット構築)
   ├── 7. timerQueue_ = CreateTimerQueue()
-  ├── 8. configChangeHandle_ = FindFirstChangeNotificationW(baseDir, LAST_WRITE)
+  ├── 8. configChangeHandle_ = FindFirstChangeNotificationW(baseDir, LAST_WRITE | FILE_NAME)
+  │      (失敗しても続行。ALERT を出し、待機配列では configPlaceholderEvent_ で代替)
   ├── 9. safetyNetTimer_ = CreateWaitableTimerW(Auto-Reset)
   ├── 10. enforcementRequestEvent_ = CreateEventW(Auto-Reset)
   ├── 11. hWakeupEvent_ = CreateEventW(Auto-Reset)
@@ -1378,7 +1461,8 @@ Start()
 EngineControlLoop()
   │
   ├── waitHandles[5] 構築
-  │     [1] が INVALID_HANDLE_VALUE の場合、stopEvent_ で代替
+  │     [1] が INVALID_HANDLE_VALUE の場合、configPlaceholderEvent_ で代替
+  │     (WaitForMultipleObjects は同じハンドルの重複を受け付けないため、stopEvent_ は使わない)
   │
   ├── while (!stopRequested_)
   │   │
@@ -1394,6 +1478,8 @@ EngineControlLoop()
   │   │   │   configChangeDetected_++
   │   │   │   configChangePending_ = true
   │   │   │   FindNextChangeNotification()
+  │   │   │     失敗 → ALERT、ハンドルを閉じ、[1] を configPlaceholderEvent_ に差し替え
+  │   │   │           (閉じたハンドルが残ると次の待機が WAIT_FAILED になりループが終わるため)
   │   │   │
   │   │   ├── WAIT_SAFETY_NET
   │   │   │   wakeupSafetyNet_++
@@ -1409,7 +1495,8 @@ EngineControlLoop()
   │   │
   │   ├── Debounced config reload
   │   │   configChangePending_ && (now - lastConfigCheckTime_ >= 2s)
-  │   │   → HandleConfigChange() → configChangePending_ = false
+  │   │   → configChangePending_ = HandleConfigChange()
+  │   │     (INI が書き込み中で読めなかった場合だけ true のまま残り、次の起床時に再試行)
   │   │
   │   └── PerformPeriodicMaintenance(now)
   │       ├── ETW health (30s): restart if unhealthy
@@ -1904,8 +1991,11 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | 名前 | 用途 | 取得箇所 |
 |------|------|---------|
 | `Global\UnLeafLogRotation` | ログローテーション排他 | `LightweightLogger::CheckRotation()` (Service のみ) |
+| `Global\UnLeafConfigSave` | UnLeaf.ini の書き込み排他 (Manager と Service) | `UnLeafConfig::Save()`、`UnLeafConfig::PersistLogEnabled()` |
 
-INFINITE 待機。`WAIT_ABANDONED` (前回保持プロセスが異常終了) の場合も取得とみなしてローテーションを継続する。Mutex ハンドルは `Initialize()` で `CreateMutexW` により確保し、`Shutdown()` で `CloseHandle`。
+`Global\UnLeafLogRotation`: INFINITE 待機。`WAIT_ABANDONED` (前回保持プロセスが異常終了) の場合も取得とみなしてローテーションを継続する。Mutex ハンドルは `Initialize()` で `CreateMutexW` により確保し、`Shutdown()` で `CloseHandle`。
+
+`Global\UnLeafConfigSave`: 保存のたびに `CreateMutexExW` で作成または開き、最長 2 秒待つ。DACL を明示し、SYSTEM と Administrators にだけアクセスを許す (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`)。ハンドルは待機と解放に必要な権限 (`SYNCHRONIZE | MUTEX_MODIFY_STATE`) だけを求める。`WAIT_ABANDONED` は取得とみなす (前の保持者の書き込みはアトミックなので、ファイルは壊れていない)。作れない・開けない・時間内に取れない場合は保存を失敗にする。作成のみの書き込み (新規作成、JSON の移行) はこのミューテックスを使わない (既存のファイルを置き換えないため)。`cs_` を保持したまま待つのは `Save()` だけで、`PersistLogEnabled()` は `cs_` を放してから待つ。
 
 ### 14.3 ロック順序 (プロセス内)
 
@@ -2520,7 +2610,7 @@ IsValidProcessName(name)
 | GET_LOGS | 7 | PUBLIC | LogRequest (8 bytes) | LogResponseHeader + data |
 | GET_STATS | 8 | PUBLIC | なし | uint32_t (追跡プロセス数) |
 | HEALTH_CHECK | 9 | PUBLIC | なし | JSON (詳細ヘルス情報) |
-| SET_LOG_ENABLED | 10 | ADMIN | 1 byte (0/1) | `{"success": true}` |
+| SET_LOG_ENABLED | 10 | ADMIN | 1 byte (0/1) | `{"success": true}`。INI の `LogEnabled` の行を保存できなかった場合は `{"error": "Failed to save log setting to config file"}` (ロガーへの反映は行われる。§9.6.4) |
 
 ### ログ取得プロトコル
 
@@ -2648,6 +2738,19 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 ---
 
 ## F. 変更履歴 (Changelog)
+
+### 未リリース
+
+**設定ファイルの保存と読み込みの安全性 (Engine / 共通)**
+
+- **保存をアトミックに**: `UnLeafConfig::Save()` はファイルを切り詰めてから書いていたため、Service が 0 バイトや書きかけの内容を読み、全ポリシーを外すことがあった。同じフォルダの一時ファイルに書いてから、ハンドル経由のリネームで置き換える方式に変えた (`file_utils.h/cpp` 新設)。DACL は置き換えの前と同じものを付ける。保存の失敗も検出して返す。Manager と Service の保存は `Global\UnLeafConfigSave` で順番にする (§9.6.2, §14.2)
+- **書き込み中のファイルを読まない**: 読み込みは書き込み共有を許さずに開き、他のプロセスが書き込み中なら前の設定のまま再試行する。読めない場合も前の設定を保ち、ポリシーの再適用をしない (§9.3, §9.6.3)
+- **読めない・壊れた設定ファイルを上書きしない**: 読めない場合 (UTF-16 などで保存された場合を含む)、`[` で始まり `]` で終わらない見出しがある場合、コメント以外の行が UTF-8 として正しくない場合は、保存を止める。後の 2 つの場合も、設定は従来どおり読めた分を反映する。読めるようになれば、更新時刻が変わらない直し方でも保存は自動で再開する (§9.1, §9.6.3)
+- **`CMD_SET_LOG_ENABLED` で INI 全体を保存しない**: Service がメモリ上の設定で INI 全体を保存し、Manager が直前に保存した変更を上書きすることがあった。`LogEnabled` の行だけを書き換える方式に変えた。保存できなかった場合はエラーを返す (§9.6.4, 付録 B)
+- **変更監視の失敗で制御ループが止まらないように**: `FindNextChangeNotification` の失敗で閉じたハンドルが待機配列に残る問題と、起動時に監視を作れない場合に `stopEvent_` が配列に 2 回入る問題で、制御ループが終了していた。一度もシグナルしない `configPlaceholderEvent_` で代替する。監視条件にファイル名の変更を加えた (§9.2, §12.1, §12.3)
+- **JSON マイグレーション**: 旧 JSON を JSON ライブラリ (nlohmann/json) で解析するようにした。途切れた JSON や想定外の形の要素を含む JSON は移行せず、Service を起動しない (以前は読めた要素だけを移行し、残りを黙って捨てていた)。旧 `UnLeaf.json` は移行の成否にかかわらず削除しなくなった (§9.5)
+
+---
 
 ### v1.1.9 (2026-10-01)
 

@@ -84,6 +84,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 set(COMMON_SOURCES
     src/common/logger.cpp           # ログ出力・ローテーション
     src/common/config.cpp           # INI 設定ファイル読み書き
+    src/common/file_utils.cpp       # アトミックなファイル書き込み・読み取り
     src/common/registry_manager.cpp # レジストリポリシー管理
     src/common/win_string_utils.cpp # UTF-8 ↔ ワイド文字列変換
     src/common/crash_handler.cpp    # MiniDumpWriteDump クラッシュダンプ
@@ -94,6 +95,7 @@ set(COMMON_HEADERS
     src/common/scoped_handle.h      # RAII ハンドル管理
     src/common/logger.h
     src/common/config.h
+    src/common/file_utils.h
     src/common/registry_manager.h
     src/common/crash_handler.h
 )
@@ -265,6 +267,7 @@ if(UNLEAF_BUILD_TESTS)
     add_executable(UnLeaf_Tests
         tests/test_types.cpp
         tests/test_config.cpp
+        tests/test_file_utils.cpp
         tests/test_logger.cpp
         tests/test_engine_logic.cpp
         tests/test_engine_policy.cpp
@@ -282,6 +285,7 @@ if(UNLEAF_BUILD_TESTS)
         advapi32
         kernel32
         user32
+        nlohmann_json::nlohmann_json   # config.cpp (legacy JSON migration)
     )
 
     include(GoogleTest)

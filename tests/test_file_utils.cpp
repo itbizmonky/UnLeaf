@@ -1,0 +1,247 @@
+// UnLeaf Unit Tests - Crash-safe file helpers
+// Tests: WriteFileAtomically, ReadWholeFile
+
+#include <gtest/gtest.h>
+#include "common/file_utils.h"
+#include <aclapi.h>
+#include <sddl.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+using namespace unleaf;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string ReadAll(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void WriteRaw(const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+}
+
+size_t CountTempFiles(const fs::path& dir) {
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().extension() == L".tmp") ++n;
+    }
+    return n;
+}
+
+std::wstring CurrentUserSid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    std::vector<BYTE> buf(len);
+    std::wstring result;
+    if (GetTokenInformation(token, TokenUser, buf.data(), len, &len)) {
+        LPWSTR sid = nullptr;
+        if (ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &sid)) {
+            result = sid;
+            LocalFree(sid);
+        }
+    }
+    CloseHandle(token);
+    return result;
+}
+
+std::wstring DaclSddl(const fs::path& p) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return L"";
+    }
+    LPWSTR str = nullptr;
+    std::wstring result;
+    if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION, &str, nullptr)) {
+        result = str;
+        LocalFree(str);
+    }
+    LocalFree(sd);
+    return result;
+}
+
+bool SetProtectedDacl(const fs::path& p, const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = nullptr;
+    GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
+}
+
+} // anonymous namespace
+
+class FileUtilsTest : public ::testing::Test {
+protected:
+    fs::path dir_;
+    fs::path file_;
+
+    void SetUp() override {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        dir_ = fs::path(tmp) / (L"UnLeafFileUtilsTest-" + std::to_wstring(GetCurrentProcessId()) +
+                                L"-" + fs::path(info->name()).wstring());
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+        fs::create_directories(dir_);
+        file_ = dir_ / L"target.ini";
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+};
+
+// --- WriteFileAtomically ---
+
+TEST_F(FileUtilsTest, ReplaceWritesContentAndLeavesNoTempFile) {
+    WriteRaw(file_, "old content");
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "new content", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "new content");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, ReplaceCreatesMissingFile) {
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "fresh", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "fresh");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, EmptyContentIsWritten) {
+    WriteRaw(file_, "something");
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "", false), AtomicWriteResult::Ok);
+    EXPECT_TRUE(fs::exists(file_));
+    EXPECT_EQ(fs::file_size(file_), 0u);
+}
+
+TEST_F(FileUtilsTest, CreateOnlyCreatesMissingFile) {
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "created", true), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "created");
+}
+
+TEST_F(FileUtilsTest, CreateOnlyKeepsExistingFile) {
+    WriteRaw(file_, "existing");
+    DWORD err = 0;
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "replacement", true, &err),
+              AtomicWriteResult::AlreadyExists);
+    EXPECT_EQ(ReadAll(file_), "existing");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, FailsWhileTargetIsOpenWithoutDeleteSharing) {
+    WriteRaw(file_, "original");
+    HANDLE h = CreateFileW(file_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+
+    DWORD err = 0;
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "replacement", false, &err),
+              AtomicWriteResult::Failed);
+    EXPECT_NE(err, 0u);
+    CloseHandle(h);
+
+    EXPECT_EQ(ReadAll(file_), "original");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+
+    // Works again once the other handle is gone
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "replacement", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "replacement");
+}
+
+TEST_F(FileUtilsTest, ReplaceSucceedsWhileReaderHoldsFile) {
+    // A reader opened like ReadWholeFile (read + delete sharing) must not block a save
+    WriteRaw(file_, "before");
+    HANDLE h = CreateFileW(file_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "after", false), AtomicWriteResult::Ok);
+    CloseHandle(h);
+    EXPECT_EQ(ReadAll(file_), "after");
+}
+
+TEST_F(FileUtilsTest, ReplaceKeepsProtectedDacl) {
+    WriteRaw(file_, "secured");
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+    ASSERT_TRUE(SetProtectedDacl(file_,
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")(A;;FR;;;WD)"));
+
+    const std::wstring before = DaclSddl(file_);
+    ASSERT_NE(before.find(L"D:P"), std::wstring::npos);
+
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "updated", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "updated");
+    EXPECT_EQ(DaclSddl(file_), before);
+}
+
+TEST_F(FileUtilsTest, ReplaceKeepsInheritedDacl) {
+    WriteRaw(file_, "plain");
+    const std::wstring before = DaclSddl(file_);
+    ASSERT_FALSE(before.empty());
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "plain 2", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(DaclSddl(file_), before);
+}
+
+TEST_F(FileUtilsTest, FailsWhenDirectoryIsMissing) {
+    const fs::path missing = dir_ / L"no-such-dir" / L"x.ini";
+    DWORD err = 0;
+    EXPECT_EQ(WriteFileAtomically(missing.wstring(), "data", false, &err), AtomicWriteResult::Failed);
+    EXPECT_NE(err, 0u);
+}
+
+// --- ReadWholeFile ---
+
+TEST_F(FileUtilsTest, ReadReturnsWholeContent) {
+    const std::string content = "[Targets]\r\nnotepad.exe=1\r\n";
+    WriteRaw(file_, content);
+    std::string out;
+    EXPECT_EQ(ReadWholeFile(file_.wstring(), 1024, out), ReadFileResult::Ok);
+    EXPECT_EQ(out, content);
+}
+
+TEST_F(FileUtilsTest, ReadMissingFileIsNotFound) {
+    std::string out;
+    EXPECT_EQ(ReadWholeFile(file_.wstring(), 1024, out), ReadFileResult::NotFound);
+    EXPECT_EQ(ReadWholeFile((dir_ / L"no-such-dir" / L"x.ini").wstring(), 1024, out),
+              ReadFileResult::NotFound);
+}
+
+TEST_F(FileUtilsTest, ReadRetriesWhileWriterHoldsFile) {
+    WriteRaw(file_, "partial");
+    HANDLE h = CreateFileW(file_.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    std::string out;
+    EXPECT_EQ(ReadWholeFile(file_.wstring(), 1024, out), ReadFileResult::Retry);
+    CloseHandle(h);
+    EXPECT_EQ(ReadWholeFile(file_.wstring(), 1024, out), ReadFileResult::Ok);
+    EXPECT_EQ(out, "partial");
+}
+
+TEST_F(FileUtilsTest, ReadTooLargeFails) {
+    WriteRaw(file_, "0123456789");
+    std::string out;
+    DWORD err = 0;
+    EXPECT_EQ(ReadWholeFile(file_.wstring(), 4, out, &err), ReadFileResult::Failed);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_FILE_TOO_LARGE));
+    EXPECT_TRUE(out.empty());
+}

@@ -149,6 +149,7 @@ EngineCore::EngineCore()
     , stopEvent_(nullptr)
     , timerQueue_(nullptr)
     , configChangeHandle_(INVALID_HANDLE_VALUE)
+    , configPlaceholderEvent_(nullptr)
     , safetyNetTimer_(nullptr)
     , enforcementRequestEvent_(nullptr)
     , hWakeupEvent_(nullptr)
@@ -174,6 +175,7 @@ EngineCore::EngineCore()
     , startTime_(0)
     , lastConfigCheckTime_(0)
     , configChangePending_(false)
+    , configReloadWarned_(false)
     , hasPathTargets_(false) {
 }
 
@@ -188,6 +190,15 @@ bool EngineCore::Initialize(const std::wstring& baseDir) {
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stopEvent_) {
         LOG_ERROR(L"Engine: Failed to create stop event");
+        return false;
+    }
+
+    // Never-signaled stand-in for the config watch handle in the wait array
+    // (WaitForMultipleObjects rejects duplicate handles and fails on closed ones)
+    configPlaceholderEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!configPlaceholderEvent_) {
+        LOG_ERROR(L"Engine: Failed to create config placeholder event");
+        CleanupHandles();
         return false;
     }
 
@@ -225,7 +236,8 @@ bool EngineCore::Initialize(const std::wstring& baseDir) {
     configChangeHandle_ = FindFirstChangeNotificationW(
         configDir.c_str(),
         FALSE,  // Do not watch subtree
-        FILE_NOTIFY_CHANGE_LAST_WRITE
+        // FILE_NAME: saves replace UnLeaf.ini by renaming a temp file over it
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME
     );
     if (configChangeHandle_ == INVALID_HANDLE_VALUE) {
         LOG_ALERT(L"Engine: FindFirstChangeNotification failed - config changes require restart");
@@ -577,6 +589,10 @@ void EngineCore::CleanupHandles() {
         FindCloseChangeNotification(configChangeHandle_);
         configChangeHandle_ = INVALID_HANDLE_VALUE;
     }
+    if (configPlaceholderEvent_) {
+        CloseHandle(configPlaceholderEvent_);
+        configPlaceholderEvent_ = nullptr;
+    }
     if (safetyNetTimer_) {
         CloseHandle(safetyNetTimer_);
         safetyNetTimer_ = nullptr;
@@ -647,7 +663,8 @@ void EngineCore::EngineControlLoop() {
     // Build wait handle array
     HANDLE waitHandles[WAIT_COUNT];
     waitHandles[WAIT_STOP] = stopEvent_;
-    waitHandles[WAIT_CONFIG_CHANGE] = (configChangeHandle_ != INVALID_HANDLE_VALUE) ? configChangeHandle_ : stopEvent_;
+    waitHandles[WAIT_CONFIG_CHANGE] = (configChangeHandle_ != INVALID_HANDLE_VALUE)
+                                          ? configChangeHandle_ : configPlaceholderEvent_;
     waitHandles[WAIT_SAFETY_NET] = safetyNetTimer_;
     waitHandles[WAIT_ENFORCEMENT_REQUEST] = enforcementRequestEvent_;
     waitHandles[WAIT_PROCESS_EXIT] = hWakeupEvent_;
@@ -694,6 +711,8 @@ void EngineCore::EngineControlLoop() {
                                   L"config change detection disabled");
                         FindCloseChangeNotification(configChangeHandle_);
                         configChangeHandle_ = INVALID_HANDLE_VALUE;
+                        // Keep the loop alive: a closed handle would make the next wait fail
+                        waitHandles[WAIT_CONFIG_CHANGE] = configPlaceholderEvent_;
                     }
                 }
                 break;
@@ -720,9 +739,10 @@ void EngineCore::EngineControlLoop() {
 
         // Process debounced config change
         if (configChangePending_ && now - lastConfigCheckTime_ >= CONFIG_DEBOUNCE_MS) {
-            HandleConfigChange();
+            // Stays pending while the file is being written by another process; the next
+            // wakeup (at the latest the 10 s Safety Net) retries after the debounce interval.
+            configChangePending_ = HandleConfigChange();
             lastConfigCheckTime_ = now;
-            configChangePending_ = false;
         }
 
         PerformPeriodicMaintenance(now);
@@ -1086,15 +1106,29 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
 }
 
 // Handle config file change notification
-void EngineCore::HandleConfigChange() {
+bool EngineCore::HandleConfigChange() {
     // Confirm INI file specifically changed (notification is for any file in directory)
     if (!UnLeafConfig::Instance().HasFileChanged()) {
-        return;  // False positive - not our file
+        return false;  // False positive - not our file
+    }
+
+    const ConfigLoadResult loadResult = UnLeafConfig::Instance().Reload();
+    if (loadResult != ConfigLoadResult::Ok) {
+        // Keep running on the previous settings: no re-apply, no target cleanup.
+        if (!configReloadWarned_) {
+            configReloadWarned_ = true;
+            LOG_ALERT(loadResult == ConfigLoadResult::Retry
+                ? L"[CONFIG] Config file is being written by another process - keeping previous settings, will retry"
+                : L"[CONFIG] Config file could not be read - keeping previous settings");
+        }
+        return loadResult == ConfigLoadResult::Retry;
+    }
+    if (configReloadWarned_) {
+        configReloadWarned_ = false;
+        LOG_INFO(L"[CONFIG] Config file readable again");
     }
 
     LOG_INFO(L"Config: Reloading (event-driven notification)");
-
-    UnLeafConfig::Instance().Reload();
     configReloadCount_.fetch_add(1, std::memory_order_relaxed);
 
     // Apply logger settings from reloaded config
@@ -1124,6 +1158,7 @@ void EngineCore::HandleConfigChange() {
     InitialScan();
 
     LOG_INFO(L"Config: Reload complete");
+    return false;
 }
 
 // SAFETY NET - Insurance consistency check (NOT monitoring)

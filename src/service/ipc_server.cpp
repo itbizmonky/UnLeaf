@@ -497,9 +497,11 @@ std::string IPCServer::ProcessCommand(IPCCommand cmd, const std::string& data) {
             // Update logger
             LightweightLogger::Instance().SetEnabled(enabled);
 
-            // Update config
-            UnLeafConfig::Instance().SetLogEnabled(enabled);
-            UnLeafConfig::Instance().Save();
+            // Persist only the LogEnabled line. A full Save() from this thread would write the
+            // Service's in-memory copy over changes the Manager has just saved (e.g. a new
+            // target the engine has not reloaded yet). In-memory settings follow on the next
+            // reload of the file.
+            const bool persisted = UnLeafConfig::Instance().PersistLogEnabled(enabled);
 
             // Log the change
             if (enabled) {
@@ -508,6 +510,9 @@ std::string IPCServer::ProcessCommand(IPCCommand cmd, const std::string& data) {
                 LOG_INFO(L"Service: Log output disabled via IPC");
             }
 
+            if (!persisted) {
+                return R"({"error": "Failed to save log setting to config file"})";
+            }
             return R"({"success": true})";
         }
         default:

@@ -291,8 +291,9 @@ private:
     // Dispatch a single enforcement request
     void DispatchEnforcementRequest(const EnforcementRequest& req);
 
-    // Handle config file change notification
-    void HandleConfigChange();
+    // Handle config file change notification.
+    // Returns true when the file could not be read yet (being written) and should be retried.
+    bool HandleConfigChange();
 
     // SAFETY NET - Insurance consistency check (NOT monitoring)
     // Checks only tracked processes for EcoQoS re-enablement
@@ -467,7 +468,8 @@ private:
     // Event-driven synchronization handles
     HANDLE timerQueue_;                   // Timer Queue for deferred verification and persistent timers
     HANDLE configChangeHandle_;           // FindFirstChangeNotification handle
-    HANDLE safetyNetTimer_;               // Waitable Timer for safety net (10s)
+    HANDLE configPlaceholderEvent_;       // Never-signaled event; fills WAIT_CONFIG_CHANGE when no watch handle exists
+    HANDLE safetyNetTimer_;             // Waitable Timer for safety net (10s)
     HANDLE enforcementRequestEvent_;      // Auto-reset event to signal queue has items
     HANDLE hWakeupEvent_;                 // Auto-reset event for process exit wakeup
 
@@ -550,6 +552,7 @@ private:
     // Config change debounce (FindFirstChangeNotification fires for all directory writes)
     ULONGLONG lastConfigCheckTime_;
     bool configChangePending_;
+    bool configReloadWarned_;             // a failed reload was reported; cleared on the next success
 
     // Operation mode and health tracking
     OperationMode operationMode_;
