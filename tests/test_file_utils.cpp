@@ -85,6 +85,42 @@ bool SetProtectedDacl(const fs::path& p, const std::wstring& sddl) {
     return err == ERROR_SUCCESS;
 }
 
+// Sets an UNPROTECTED DACL by name: `sddl` gives the explicit ACEs; Windows adds the inherited
+// ones from the parent folder and marks the DACL auto-inherited ("AI"), as Explorer does.
+bool SetUnprotectedDacl(const fs::path& p, const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = nullptr;
+    GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
+}
+
+// Replaces a folder's DACL WITHOUT propagating it to existing files (SetKernelObjectSecurity
+// does no inheritance work), leaving the folder and its existing children out of step.
+bool SetFolderDaclWithoutPropagation(const fs::path& dir, const std::wstring& sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    HANDLE h = CreateFileW(dir.c_str(), READ_CONTROL | WRITE_DAC,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    bool ok = false;
+    if (h != INVALID_HANDLE_VALUE) {
+        ok = SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd) != FALSE;
+        CloseHandle(h);
+    }
+    LocalFree(sd);
+    return ok;
+}
+
 } // anonymous namespace
 
 class FileUtilsTest : public ::testing::Test {
@@ -192,12 +228,67 @@ TEST_F(FileUtilsTest, ReplaceKeepsProtectedDacl) {
     EXPECT_EQ(DaclSddl(file_), before);
 }
 
+// Gives the test folder a known, protected, inheritable DACL (set by name, so files created in
+// it carry an auto-inherited "AI" DACL, as on the CI machines) instead of depending on %TEMP%.
+static bool UseKnownFolderDacl(const fs::path& dir) {
+    const std::wstring user = CurrentUserSid();
+    return !user.empty() &&
+           SetProtectedDacl(dir, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user + L")");
+}
+
 TEST_F(FileUtilsTest, ReplaceKeepsInheritedDacl) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
     WriteRaw(file_, "plain");
+
     const std::wstring before = DaclSddl(file_);
-    ASSERT_FALSE(before.empty());
+    ASSERT_EQ(before.rfind(L"D:AI", 0), 0u) << before;        // auto-inherited, not protected
+    ASSERT_NE(before.find(L";ID;"), std::wstring::npos) << before;   // has inherited ACEs
+
     EXPECT_EQ(WriteFileAtomically(file_.wstring(), "plain 2", false), AtomicWriteResult::Ok);
     EXPECT_EQ(DaclSddl(file_), before);
+}
+
+TEST_F(FileUtilsTest, ReplaceKeepsExplicitAcesInUnprotectedDacl) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    WriteRaw(file_, "explicit");
+    ASSERT_TRUE(SetUnprotectedDacl(file_, L"D:(A;;FR;;;WD)"));   // Everyone: read (explicit)
+
+    const std::wstring before = DaclSddl(file_);
+    ASSERT_EQ(before.rfind(L"D:AI", 0), 0u) << before;
+    ASSERT_NE(before.find(L"(A;;FR;;;WD)"), std::wstring::npos) << before;
+    ASSERT_NE(before.find(L";ID;"), std::wstring::npos) << before;
+
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "explicit 2", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(DaclSddl(file_), before);
+}
+
+TEST_F(FileUtilsTest, ReplaceDoesNotWidenWhenFolderInheritanceDiffers) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    WriteRaw(file_, "narrow");
+    const std::wstring before = DaclSddl(file_);
+    const std::wstring addedAce = L"FW;;;WD)";   // Everyone: generic write (0x120116)
+    ASSERT_EQ(before.find(addedAce), std::wstring::npos) << before;
+
+    // The folder now hands Everyone write access to NEW files, but the existing file was not
+    // updated (no propagation)
+    const std::wstring dirSddl = DaclSddl(dir_);
+    ASSERT_TRUE(SetFolderDaclWithoutPropagation(dir_, dirSddl + L"(A;OICI;0x120116;;;WD)"));
+    ASSERT_EQ(DaclSddl(file_), before);                         // existing file unchanged
+    const fs::path probe = dir_ / L"probe.txt";
+    WriteRaw(probe, "probe");
+    ASSERT_NE(DaclSddl(probe).find(addedAce), std::wstring::npos) << DaclSddl(probe);   // new files get it
+
+    // Replacing the existing file must not take over the wider folder inheritance
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "still narrow", false), AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "still narrow");
+    const std::wstring after = DaclSddl(file_);
+    EXPECT_EQ(after.find(addedAce), std::wstring::npos) << after;
+    // Same ACEs as before (the auto-inherited flag may differ on this fallback path)
+    auto stripFlags = [](const std::wstring& s) {
+        const size_t paren = s.find(L'(');
+        return paren == std::wstring::npos ? s : s.substr(paren);
+    };
+    EXPECT_EQ(stripFlags(after), stripFlags(before));
 }
 
 TEST_F(FileUtilsTest, FailsWhenDirectoryIsMissing) {

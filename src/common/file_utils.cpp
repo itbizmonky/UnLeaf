@@ -4,6 +4,7 @@
 #include <aclapi.h>
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cwchar>
 #include <vector>
 
@@ -46,6 +47,132 @@ struct DaclCopy {
     ~DaclCopy() { if (sd) LocalFree(sd); }
 };
 
+// DACL and its protected flag of an open handle (needs READ_CONTROL)
+DWORD ReadHandleDacl(HANDLE h, DaclCopy& copy) {
+    DWORD err = GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, &copy.dacl, nullptr, &copy.sd);
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!GetSecurityDescriptorControl(copy.sd, &control, &revision)) {
+        return GetLastError();
+    }
+    copy.isProtected = (control & SE_DACL_PROTECTED) != 0;
+    return ERROR_SUCCESS;
+}
+
+// Same protection and the same ACEs in the same order (byte for byte). The auto-inherited
+// flag is not compared: it records how the DACL was produced, not who may access the file.
+bool SameDacl(const DaclCopy& a, const DaclCopy& b) {
+    if (a.isProtected != b.isProtected) return false;
+    if (a.dacl == nullptr || b.dacl == nullptr) return a.dacl == b.dacl;
+    if (a.dacl->AceCount != b.dacl->AceCount) return false;
+    for (DWORD i = 0; i < a.dacl->AceCount; ++i) {
+        void* aceA = nullptr;
+        void* aceB = nullptr;
+        if (!GetAce(a.dacl, i, &aceA) || !GetAce(b.dacl, i, &aceB)) return false;
+        const auto* headerA = static_cast<const ACE_HEADER*>(aceA);
+        const auto* headerB = static_cast<const ACE_HEADER*>(aceB);
+        if (headerA->AceSize != headerB->AceSize ||
+            memcmp(aceA, aceB, headerA->AceSize) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Copy of `src` holding only its explicit (not inherited) ACEs, in their original order
+bool BuildExplicitOnlyAcl(PACL src, std::vector<BYTE>& storage, PACL& out) {
+    DWORD size = sizeof(ACL);
+    for (DWORD i = 0; i < src->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(src, i, &ace)) return false;
+        const auto* header = static_cast<const ACE_HEADER*>(ace);
+        if ((header->AceFlags & INHERITED_ACE) == 0) size += header->AceSize;
+    }
+    try {
+        storage.assign(size, 0);
+    } catch (...) {
+        return false;
+    }
+    out = reinterpret_cast<PACL>(storage.data());
+    if (!InitializeAcl(out, size, src->AclRevision)) return false;
+    for (DWORD i = 0; i < src->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(src, i, &ace)) return false;
+        const auto* header = static_cast<const ACE_HEADER*>(ace);
+        if ((header->AceFlags & INHERITED_ACE) != 0) continue;
+        if (!AddAce(out, src->AclRevision, MAXDWORD, ace, header->AceSize)) return false;
+    }
+    return true;
+}
+
+// Gives the open temp file the DACL of the file it replaces. Returns ERROR_SUCCESS only when
+// the temp file's ACEs and protection then match the original exactly, so a replace never
+// changes who may access the file.
+DWORD ApplyDacl(HANDLE temp, const std::wstring& tempPath, const DaclCopy& src) {
+    DaclCopy result;
+
+    if (!src.isProtected && src.dacl != nullptr) {
+        // 1. Explicit ACEs only, by name: the OS recomputes the inherited part from the folder
+        //    and keeps the auto-inherited flag, as Explorer and icacls do. (Opening by name for
+        //    READ_CONTROL/WRITE_DAC is not subject to the temp handle's share mode.)
+        std::vector<BYTE> storage;
+        PACL explicitAcl = nullptr;
+        if (!BuildExplicitOnlyAcl(src.dacl, storage, explicitAcl)) {
+            return ERROR_INVALID_ACL;
+        }
+        DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(tempPath.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, explicitAcl, nullptr);
+        if (err != ERROR_SUCCESS) {
+            return err;
+        }
+        err = ReadHandleDacl(temp, result);
+        if (err != ERROR_SUCCESS) {
+            return err;
+        }
+        if (SameDacl(result, src)) {
+            return ERROR_SUCCESS;
+        }
+        // The folder's inheritance differs from the original (e.g. a permission change that was
+        // not propagated to existing files): never take it over, copy the original exactly.
+        //
+        // 2a. Exact copy for an unprotected DACL. SetSecurityInfo cannot be used here: on some
+        //     Windows versions it recomputes the inherited ACEs from the folder as well (the
+        //     very thing being avoided). SetKernelObjectSecurity stores the ACEs as given.
+        //     The auto-inherited flag is lost on this path: keeping it would need
+        //     SE_DACL_AUTO_INHERIT_REQ, which makes the kernel merge the temp file's current
+        //     (folder-derived) inherited ACEs back in. Who may access the file is unchanged.
+        SECURITY_DESCRIPTOR sd;
+        if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+            !SetSecurityDescriptorDacl(&sd, TRUE, src.dacl, FALSE) ||
+            !SetKernelObjectSecurity(temp, DACL_SECURITY_INFORMATION, &sd)) {
+            const DWORD setErr = GetLastError();
+            return setErr != ERROR_SUCCESS ? setErr : ERROR_INVALID_ACL;
+        }
+    } else {
+        // 2b. Protected or NULL DACL: no inheritance is involved; copy it by handle.
+        const SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION |
+            (src.isProtected ? PROTECTED_DACL_SECURITY_INFORMATION
+                             : UNPROTECTED_DACL_SECURITY_INFORMATION);
+        const DWORD err = SetSecurityInfo(temp, SE_FILE_OBJECT, si, nullptr, nullptr, src.dacl, nullptr);
+        if (err != ERROR_SUCCESS) {
+            return err;
+        }
+    }
+
+    // Whatever path was taken: publish only if the result matches the original.
+    DaclCopy copied;
+    const DWORD readErr = ReadHandleDacl(temp, copied);
+    if (readErr != ERROR_SUCCESS) {
+        return readErr;
+    }
+    return SameDacl(copied, src) ? ERROR_SUCCESS : ERROR_INVALID_ACL;
+}
+
 // ERROR_SUCCESS: `copy` filled, or `noAcls` set when the volume keeps no ACLs at all
 // (FAT32/exFAT), in which case there is nothing to preserve.
 // ERROR_FILE_NOT_FOUND: nothing to copy. Otherwise: error.
@@ -68,19 +195,7 @@ DWORD ReadDacl(const std::wstring& path, DaclCopy& copy, bool& noAcls) {
         return ERROR_SUCCESS;
     }
 
-    DWORD err = GetSecurityInfo(h.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                nullptr, nullptr, &copy.dacl, nullptr, &copy.sd);
-    if (err != ERROR_SUCCESS) {
-        return err;
-    }
-
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    if (!GetSecurityDescriptorControl(copy.sd, &control, &revision)) {
-        return GetLastError();
-    }
-    copy.isProtected = (control & SE_DACL_PROTECTED) != 0;
-    return ERROR_SUCCESS;
+    return ReadHandleDacl(h.get(), copy);
 }
 
 std::wstring MakeTempPath(const std::wstring& path) {
@@ -171,12 +286,14 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
     }
 
     // New, uniquely named temp file in the same directory (never opens an existing name).
+    // READ_CONTROL: ApplyDacl reads the result back to check it.
     ScopedHandle temp;
+    std::wstring tempPath;
     DWORD createErr = ERROR_SUCCESS;
     for (int i = 0; i < kTempNameAttempts; ++i) {
-        const std::wstring tempPath = MakeTempPath(path);
+        tempPath = MakeTempPath(path);
         temp = MakeScopedHandle(CreateFileW(
-            tempPath.c_str(), GENERIC_WRITE | DELETE | WRITE_DAC, 0,
+            tempPath.c_str(), GENERIC_WRITE | DELETE | WRITE_DAC | READ_CONTROL, 0,
             nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (temp) break;
         createErr = GetLastError();
@@ -193,11 +310,7 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
     };
 
     if (haveDacl) {
-        const SECURITY_INFORMATION si = DACL_SECURITY_INFORMATION |
-            (dacl.isProtected ? PROTECTED_DACL_SECURITY_INFORMATION
-                              : UNPROTECTED_DACL_SECURITY_INFORMATION);
-        const DWORD err = SetSecurityInfo(temp.get(), SE_FILE_OBJECT, si,
-                                          nullptr, nullptr, dacl.dacl, nullptr);
+        const DWORD err = ApplyDacl(temp.get(), tempPath, dacl);
         if (err != ERROR_SUCCESS) {
             return abandon(err);
         }
