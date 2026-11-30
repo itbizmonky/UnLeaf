@@ -4,6 +4,8 @@
 
 #include <string>
 #include <set>
+#include <vector>
+#include <utility>
 #include <cstdint>
 #include "engine_policy.h"
 
@@ -52,5 +54,12 @@ ProcessPhase NextPhaseOnViolation(uint32_t violationCount,
 //   other  -> 0  (caller should treat 0 as invalid and return early)
 uint32_t DeferredVerifyDelayMs(uint8_t step,
                                const EnginePolicy& policy) noexcept;
+
+// Builds "PERSISTENT: name(pid), name(pid), ..." for the periodic stats log.
+// The result is never longer than maxChars. Room for "..." is kept while more entries follow,
+// so a list that is cut always ends with "..." (unless maxChars is below 15, the prefix plus
+// "...", in which case the text is simply cut at maxChars).
+std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint32_t>>& items,
+                                  size_t maxChars);
 
 } // namespace engine_logic

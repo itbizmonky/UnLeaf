@@ -232,3 +232,63 @@ TEST(IsTargetByPathTest, FilenameOnlyInput) {
     std::set<std::wstring> names = {L"bar.exe"};
     EXPECT_TRUE(IsTargetByPath(L"bar.exe", paths, names));
 }
+
+// ============================================================
+// FormatPersistentList — periodic stats line, always length-bounded
+// ============================================================
+
+using engine_logic::FormatPersistentList;
+using PersistentItems = std::vector<std::pair<std::wstring, uint32_t>>;
+
+TEST(FormatPersistentListTest, Empty) {
+    EXPECT_EQ(FormatPersistentList({}, 511), L"PERSISTENT: ");
+}
+
+TEST(FormatPersistentListTest, AllFit) {
+    const PersistentItems items = { { L"chrome.exe", 1234 }, { L"msedge.exe", 42 } };
+    EXPECT_EQ(FormatPersistentList(items, 511), L"PERSISTENT: chrome.exe(1234), msedge.exe(42)");
+}
+
+TEST(FormatPersistentListTest, ExactFitHasNoEllipsis) {
+    const PersistentItems items = { { L"a.exe", 1 }, { L"b.exe", 2 } };
+    const std::wstring full = L"PERSISTENT: a.exe(1), b.exe(2)";
+    EXPECT_EQ(FormatPersistentList(items, full.size()), full);
+}
+
+TEST(FormatPersistentListTest, StopsWithEllipsisWhenNextEntryDoesNotFit) {
+    const PersistentItems items = { { L"a.exe", 1 }, { L"b.exe", 2 } };
+    const std::wstring full = L"PERSISTENT: a.exe(1), b.exe(2)";
+    // One character short of the second entry; room left for the "..."
+    const std::wstring out = FormatPersistentList(items, full.size() - 1);
+    EXPECT_EQ(out, L"PERSISTENT: a.exe(1)...");
+    EXPECT_LE(out.size(), full.size() - 1);
+}
+
+TEST(FormatPersistentListTest, KeepsRoomForEllipsisWhileMoreEntriesFollow) {
+    const PersistentItems items = { { L"a.exe", 1 }, { L"b.exe", 2 } };
+    const std::wstring firstOnly = L"PERSISTENT: a.exe(1)";
+    // The first entry would fit, but not together with the "..." that must follow it
+    const std::wstring out = FormatPersistentList(items, firstOnly.size() + 1);
+    EXPECT_EQ(out, L"PERSISTENT: ...");
+    // With room for both, the first entry is kept and the cut is still marked
+    EXPECT_EQ(FormatPersistentList(items, firstOnly.size() + 3), firstOnly + L"...");
+}
+
+TEST(FormatPersistentListTest, CutAtMaxOnlyBelowPrefixPlusEllipsis) {
+    const PersistentItems items = { { L"a.exe", 1 } };
+    EXPECT_EQ(FormatPersistentList(items, 5), L"PERSI");
+    EXPECT_EQ(FormatPersistentList(items, 0), L"");
+}
+
+TEST(FormatPersistentListTest, ManyAndLongNamesStayBounded) {
+    PersistentItems items;
+    const std::wstring longName = std::wstring(251, L'x') + L".exe";   // 255-character name
+    items.emplace_back(longName, 7);
+    for (uint32_t pid = 1000; pid < 1100; ++pid) {
+        items.emplace_back(L"chrome.exe", pid);                         // ~100 entries (> 511 chars)
+    }
+    const std::wstring out = FormatPersistentList(items, 511);
+    EXPECT_NE(out.find(longName + L"(7)"), std::wstring::npos);         // the long name is formatted
+    EXPECT_LE(out.size(), 511u);
+    EXPECT_EQ(out.substr(out.size() - 3), L"...");
+}

@@ -63,4 +63,34 @@ uint32_t DeferredVerifyDelayMs(uint8_t step,
     }
 }
 
+std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint32_t>>& items,
+                                  size_t maxChars) {
+    static const wchar_t kEllipsis[] = L"...";
+    constexpr size_t kEllipsisLen = 3;
+
+    std::wstring out = L"PERSISTENT: ";
+    for (size_t i = 0; i < items.size(); ++i) {
+        std::wstring entry = (i == 0) ? std::wstring() : std::wstring(L", ");
+        entry += items[i].first;
+        entry += L"(";
+        entry += std::to_wstring(items[i].second);
+        entry += L")";
+
+        // Keep room for "..." unless this is the last entry, so a cut list always shows it.
+        const bool isLast = (i + 1 == items.size());
+        const size_t limit = isLast ? maxChars
+                                    : (maxChars >= kEllipsisLen ? maxChars - kEllipsisLen : 0);
+        if (out.size() + entry.size() > limit) {
+            out += kEllipsis;
+            break;
+        }
+        out += entry;
+    }
+    // Only when maxChars is smaller than the prefix plus "..." (15 characters)
+    if (out.size() > maxChars) {
+        out.resize(maxChars);
+    }
+    return out;
+}
+
 } // namespace engine_logic

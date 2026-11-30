@@ -943,14 +943,14 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     if (tp.phase == ProcessPhase::PERSISTENT) {
                         StartPersistentTimer(req.pid);
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[PERSISTENT] %s (PID:%lu) via thread event (violations=%u)",
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) via thread event (violations=%u)",
                                    tp.name.c_str(), req.pid, tp.violationCount);
                         LOG_DEBUG(logBuf);
                     } else {
                         tp.phaseStartTime = now;
                         ScheduleDeferredVerification(req.pid, 1);
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[VIOLATION] %s (PID:%lu) via thread event -> AGGRESSIVE",
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via thread event -> AGGRESSIVE",
                                    tp.name.c_str(), req.pid);
                         LOG_DEBUG(logBuf);
                     }
@@ -964,7 +964,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
                     {
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[ETW_BOOST] %s (PID:%lu) EcoQoS=%s",
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) EcoQoS=%s",
                                    tp.name.c_str(), req.pid, ecoQoSOn ? L"ON->enforce" : L"OFF->skip");
                         LOG_DEBUG(logBuf);
                     }
@@ -997,7 +997,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         tp.phaseStartTime = now;
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[PHASE] %s (PID:%lu) -> STABLE", tp.name.c_str(), req.pid);
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[PHASE] %s (PID:%lu) -> STABLE", tp.name.c_str(), req.pid);
                         LOG_DEBUG(logBuf);
                     } else {
                         // Schedule next verification
@@ -1014,7 +1014,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
                         StartPersistentTimer(req.pid);
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[PERSISTENT] %s (PID:%lu) violations=%u",
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) violations=%u",
                                    tp.name.c_str(), req.pid, tp.violationCount);
                         LOG_DEBUG(logBuf);
                     } else {
@@ -1054,7 +1054,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         tp.phaseStartTime = now;
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
                         wchar_t logBuf[256];
-                        swprintf_s(logBuf, L"[PHASE] %s (PID:%lu) PERSISTENT -> STABLE (clean 60s)",
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[PHASE] %s (PID:%lu) PERSISTENT -> STABLE (clean 60s)",
                                    tp.name.c_str(), req.pid);
                         LOG_DEBUG(logBuf);
                     }
@@ -1081,7 +1081,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         ScheduleDeferredVerification(req.pid, 1);
                     }
                     wchar_t logBuf[256];
-                    swprintf_s(logBuf, L"[SAFETY_NET] %s (PID:%lu) violation detected",
+                    _snwprintf_s(logBuf, _TRUNCATE, L"[SAFETY_NET] %s (PID:%lu) violation detected",
                                tp.name.c_str(), req.pid);
                     LOG_DEBUG(logBuf);
                 }
@@ -1907,23 +1907,23 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                 enfTotal, enfOk, enfFail, enfAvgUs, enfMaxUs);
             LOG_DEBUG(statsBuf);
 
-            if (persistentCount > 0) {
-                CSLockGuard lock2(trackedCs_);
-                wchar_t pBuf[512];
-                int pos = swprintf_s(pBuf, L"PERSISTENT: ");
-                bool first = true;
-                for (const auto& [p, t] : trackedProcesses_) {
-                    if (t->phase == ProcessPhase::PERSISTENT) {
-                        int remaining = 512 - pos;
-                        if (remaining <= 0) break;
-                        int written = swprintf_s(pBuf + pos, remaining,
-                                                 first ? L"%s(%lu)" : L", %s(%lu)",
-                                                 t->name.c_str(), p);
-                        if (written > 0) pos += written;
-                        first = false;
+            // PERSISTENT list: only built when DEBUG output is on, and length-bounded by
+            // FormatPersistentList (a fixed buffer with swprintf_s ended the process once the
+            // names no longer fit).
+            if (persistentCount > 0 &&
+                LightweightLogger::Instance().IsEnabled() &&
+                LightweightLogger::Instance().GetLogLevel() >= LogLevel::LOG_DEBUG) {
+                std::vector<std::pair<std::wstring, uint32_t>> items;
+                {
+                    CSLockGuard lock2(trackedCs_);
+                    for (const auto& [p, t] : trackedProcesses_) {
+                        if (t->phase == ProcessPhase::PERSISTENT) {
+                            items.emplace_back(t->name, static_cast<uint32_t>(p));
+                        }
                     }
                 }
-                LOG_DEBUG(pBuf);
+                constexpr size_t kPersistentListMaxChars = 511;   // same as the former 512-char buffer
+                LOG_DEBUG(engine_logic::FormatPersistentList(items, kPersistentListMaxChars));
             }
         }
         lastStatsLogTime_ = now;
@@ -2259,7 +2259,7 @@ bool EngineCore::ApplyRegistryPolicy(const std::wstring& exePath, const std::wst
         policyApplyCount_.fetch_add(1, std::memory_order_relaxed);
 
         wchar_t logBuf[256];
-        swprintf_s(logBuf, L"[REGISTRY] Policy applied for: %s", exeName.c_str());
+        _snwprintf_s(logBuf, _TRUNCATE, L"[REGISTRY] Policy applied for: %s", exeName.c_str());
         LOG_DEBUG(logBuf);
     }
 
@@ -2426,7 +2426,7 @@ void EngineCore::HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error) {
     if (!processAlive) {
         if (shouldLog) {
             wchar_t logBuf[256];
-            swprintf_s(logBuf, L"[CLEANUP] %s (PID:%lu) process exited (exitCode=%lu)",
+            _snwprintf_s(logBuf, _TRUNCATE, L"[CLEANUP] %s (PID:%lu) process exited (exitCode=%lu)",
                        tp->name.c_str(), pid, exitCode);
             LOG_DEBUG(logBuf);
         }
@@ -2440,7 +2440,7 @@ void EngineCore::HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error) {
                 tp->nextRetryTime = GetTickCount64() + RETRY_BACKOFF_BASE_MS;
             } else if (shouldLog) {
                 wchar_t logBuf[256];
-                swprintf_s(logBuf, L"[GIVE_UP] %s (PID:%lu) access denied - giving up after 2 retries",
+                _snwprintf_s(logBuf, _TRUNCATE, L"[GIVE_UP] %s (PID:%lu) access denied - giving up after 2 retries",
                            tp->name.c_str(), pid);
                 LOG_DEBUG(logBuf);
             }
@@ -2461,7 +2461,7 @@ void EngineCore::HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error) {
                 tp->nextRetryTime = GetTickCount64() + backoff;
             } else if (shouldLog) {
                 wchar_t logBuf[256];
-                swprintf_s(logBuf, L"[GIVE_UP] %s (PID:%lu) error=%lu - max retries reached",
+                _snwprintf_s(logBuf, _TRUNCATE, L"[GIVE_UP] %s (PID:%lu) error=%lu - max retries reached",
                            tp->name.c_str(), pid, error);
                 LOG_DEBUG(logBuf);
             }
@@ -2912,7 +2912,7 @@ bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isC
     HANDLE hProcess = OpenProcess(access, FALSE, pid);
     if (!hProcess) {
         wchar_t logBuf[256];
-        swprintf_s(logBuf, L"[SKIP] %s (PID:%lu) OpenProcess failed (error=%lu)",
+        _snwprintf_s(logBuf, _TRUNCATE, L"[SKIP] %s (PID:%lu) OpenProcess failed (error=%lu)",
                    name.c_str(), pid, GetLastError());
         LOG_DEBUG(logBuf);
         return false;
@@ -2941,7 +2941,7 @@ bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isC
 
         if (resolvedPath.empty()) {
             wchar_t diagBuf[512];
-            swprintf_s(diagBuf,
+            _snwprintf_s(diagBuf, _TRUNCATE,
                 L"[DIAG] ApplyOptimization: path resolution failed for %s (PID:%lu) hint=%s",
                 name.c_str(), pid,
                 preResolvedPath.empty() ? L"(empty)" : L"(NT device path)");
@@ -2996,7 +2996,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
             }
         } else {
             wchar_t diagBuf[256];
-            swprintf_s(diagBuf,
+            _snwprintf_s(diagBuf, _TRUNCATE,
                 L"[DIAG] ApplyOptimizationWithHandle: empty path, policy deferred for %s (PID:%lu)",
                 name.c_str(), pid);
             LOG_DEBUG(diagBuf);
@@ -3007,7 +3007,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
 
     // Log the optimization with path
     wchar_t optBuf[512];
-    swprintf_s(optBuf, L"[TRACK] %s %s (PID: %lu) Child=%d path=%s",
+    _snwprintf_s(optBuf, _TRUNCATE, L"[TRACK] %s %s (PID: %lu) Child=%d path=%s",
                isChild ? L"[CHILD]" : L"[TARGET]", name.c_str(), pid, isChild ? 1 : 0,
                resolvedPath.empty() ? L"(unresolved)" : resolvedPath.c_str());
     LOG_DEBUG(optBuf);
@@ -3503,7 +3503,7 @@ void EngineCore::RefreshTargetSet() {
                 std::wstring norm = CanonicalizePath(target.name);
                 if (norm.empty()) {
                     wchar_t logBuf[512];
-                    swprintf_s(logBuf,
+                    _snwprintf_s(logBuf, _TRUNCATE,
                                L"[REGISTRY] Target path canonicalization failed, skipping: %s",
                                target.name.c_str());
                     LOG_ALERT(logBuf);

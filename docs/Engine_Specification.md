@@ -1966,8 +1966,10 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `ShouldExitPersistent` | `bool(uint64_t, uint64_t)` | PERSISTENT → STABLE 遷移判定 (60s clean) |
 | `NextPhaseOnViolation` | `ProcessPhase(uint32_t, const EnginePolicy&) noexcept` | 違反後フェーズ決定 |
 | `DeferredVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 遅延検証タイマー遅延計算 |
+| `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
+| `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 
-全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (32 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
+全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (45 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
 
 ---
 
@@ -2776,6 +2778,11 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 - **`CMD_SET_LOG_ENABLED` で INI 全体を保存しない**: Service がメモリ上の設定で INI 全体を保存し、Manager が直前に保存した変更を上書きすることがあった。`LogEnabled` の行だけを書き換える方式に変えた。保存できなかった場合はエラーを返す (§9.6.4, 付録 B)
 - **変更監視の失敗で制御ループが止まらないように**: `FindNextChangeNotification` の失敗で閉じたハンドルが待機配列に残る問題と、起動時に監視を作れない場合に `stopEvent_` が配列に 2 回入る問題で、制御ループが終了していた。一度もシグナルしない `configPlaceholderEvent_` で代替する。監視条件にファイル名の変更を加えた (§9.2, §12.1, §12.3)
 - **JSON マイグレーション**: 旧 JSON を JSON ライブラリ (nlohmann/json) で解析するようにした。途切れた JSON や想定外の形の要素を含む JSON は移行せず、Service を起動しない (以前は読めた要素だけを移行し、残りを黙って捨てていた)。INI に書いて読み戻せない名前を含む場合も移行しない。旧 `UnLeaf.json` は移行の成否にかかわらず削除しなくなった (§9.5)
+
+**ログ出力の安全性 (Engine / 共通)**
+
+- **長い名前やパスで Service が異常終了しないように**: 名前やパスをログに出すときに、長い名前やパスで Service が異常終了することがあった不具合を修正した。ログの行は、収まらない部分を切り詰める
+- **統計の PERSISTENT の一覧**: 長さを抑えて作り、打ち切ったときは `...` で終わる。DEBUG のログを出す設定のときだけ作る (§13.5)
 
 **登録名の検証 (共通)**
 

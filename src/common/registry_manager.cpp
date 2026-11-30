@@ -354,8 +354,10 @@ bool RegistryPolicyManager::SetIFEOPerfOptions(const std::wstring& exeName, DWOR
     if (!EnsureKeyExists(HKEY_LOCAL_MACHINE, keyPath, &hKey)) {
         DWORD error = GetLastError();
         wchar_t buf[192];
-        swprintf_s(buf, L"[REGISTRY] Failed to create IFEO PerfOptions for %s (error=%lu)",
-                   exeName.c_str(), error);
+        // _TRUNCATE: a long name (an IFEO key name is limited to 255 characters, so this is
+        // exactly where long names end up) must shorten the log line, not end the process.
+        _snwprintf_s(buf, _TRUNCATE, L"[REGISTRY] Failed to create IFEO PerfOptions for %s (error=%lu)",
+                     exeName.c_str(), error);
         LOG_DEBUG(buf);
         return false;
     }
@@ -365,8 +367,8 @@ bool RegistryPolicyManager::SetIFEOPerfOptions(const std::wstring& exeName, DWOR
 
     if (success) {
         wchar_t buf[128];
-        swprintf_s(buf, L"[REGISTRY] Set IFEO CpuPriorityClass=%lu for: %s",
-                   cpuPriority, exeName.c_str());
+        _snwprintf_s(buf, _TRUNCATE, L"[REGISTRY] Set IFEO CpuPriorityClass=%lu for: %s",
+                     cpuPriority, exeName.c_str());
         LOG_DEBUG(buf);
     }
 

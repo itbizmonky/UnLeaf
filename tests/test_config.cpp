@@ -829,6 +829,20 @@ TEST_F(ConfigFileTest, ExistingWidenedNamesAndPrefixedPathsAreKept) {
     EXPECT_TRUE(config().IsTargetEnabled(L"calc.exe"));
 }
 
+TEST_F(ConfigFileTest, ExistingLongNameIsKept) {
+    // The 259-character name an older Manager registered (255 'a' + ".exe"): still loaded and
+    // kept through a save of another change (the name limit stays at 260)
+    const std::string name = std::string(255, 'a') + ".exe";
+    WriteRaw(iniPath(), "[Targets]\n" + name + "=1\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 2u);
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    ASSERT_TRUE(config().Save());
+    ASSERT_TRUE(reinit());
+    EXPECT_EQ(config().GetTargets().size(), 3u);
+    EXPECT_TRUE(config().IsTargetEnabled(std::wstring(255, L'a') + L".exe"));
+}
+
 TEST_F(ConfigFileTest, ExistingPathWithDelIsKept) {
     // U+007F is a legal file name character and was accepted before: keep it on save
     WriteRaw(iniPath(), "[Targets]\nC:\\Apps\\a\x7F" "b\\app.exe=1\n");
