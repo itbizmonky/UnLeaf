@@ -136,7 +136,9 @@ UnLeafConfig::UnLeafConfig()
     , logEnabled_(true)
     , crashDumpEnabled_(false)
     , lastModTime_(0)
-    , saveAllowed_(true)
+    , saveBlock_(SaveBlock::None)
+    , saveBlockLine_(0)
+    , saveBlockError_(0)
     , readFailureLogged_(false)
     , reloadPending_(false)
     , saveMutexName_(L"Global\\UnLeafConfigSave") {
@@ -161,9 +163,14 @@ bool UnLeafConfig::Initialize(const std::wstring& baseDir) {
             }
             if (r != ConfigLoadResult::NotFound) {
                 // Exists but unreadable: never create, migrate, or save over it.
-                saveAllowed_ = false;
-                LOG_ERROR(L"Config: Cannot read " + configPath_ +
-                          L" - saving is disabled until the file can be read");
+                // A Failed read already recorded the specific reason; keep it.
+                if (r == ConfigLoadResult::Retry) {
+                    BlockSaving(SaveBlock::Busy);
+                } else if (saveBlock_ == SaveBlock::None) {
+                    BlockSaving(SaveBlock::Unreadable);
+                }
+                LOG_ERROR(L"Config: Cannot read " + configPath_ + L" (" + DescribeSaveBlockLocked() +
+                          L") - saving is disabled until the file can be read");
                 return false;
             }
 
@@ -173,7 +180,7 @@ bool UnLeafConfig::Initialize(const std::wstring& baseDir) {
                 return true;
             }
             if (migration == MigrationResult::Failed) {
-                saveAllowed_ = false;
+                BlockSaving(SaveBlock::MigrationFailed);
                 return false;
             }
             if (migration == MigrationResult::IniAppeared) {
@@ -212,7 +219,7 @@ bool UnLeafConfig::CreateDefaultFile(bool& alreadyExists) {
     if (r == AtomicWriteResult::Ok) {
         lastModTime_ = GetFileModTime();
         reloadPending_ = false;
-        saveAllowed_ = true;
+        AllowSaving();
         return true;
     }
     if (r == AtomicWriteResult::AlreadyExists) {
@@ -265,7 +272,7 @@ UnLeafConfig::MigrationResult UnLeafConfig::MigrateFromJson(const std::wstring& 
 
     lastModTime_ = GetFileModTime();
     reloadPending_ = false;
-    saveAllowed_ = true;
+    AllowSaving();
     LOG_INFO(L"Config: Migrated from JSON to INI format (" +
              std::to_wstring(targets_.size()) + L" targets, legacy file kept)");
     return MigrationResult::Migrated;
@@ -278,12 +285,12 @@ ConfigLoadResult UnLeafConfig::Reload() {
         return LoadFromDisk();
     }
     catch (const std::exception& e) {
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::Unreadable);
         LOG_ERROR(std::wstring(L"Config: Load error - ") + unleaf::Utf8ToWide(e.what()));
         return ConfigLoadResult::Failed;
     }
     catch (...) {
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::Unreadable);
         LOG_ERROR(L"Config: Load error - unknown exception");
         return ConfigLoadResult::Failed;
     }
@@ -312,7 +319,7 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
 
         case ReadFileResult::Failed:
             reloadPending_ = true;
-            saveAllowed_ = false;
+            BlockSaving(SaveBlock::Unreadable, 0, err);
             if (!readFailureLogged_) {
                 readFailureLogged_ = true;
                 LOG_ERROR(L"Config: Cannot read " + configPath_ + ErrorSuffix(err) +
@@ -326,7 +333,7 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
 
     if (IsUnsupportedEncoding(content)) {
         reloadPending_ = true;
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::NotUtf8Text);
         if (!readFailureLogged_) {
             readFailureLogged_ = true;
             LOG_ERROR(L"Config: " + configPath_ + L" is not UTF-8 text (saved as UTF-16?) - "
@@ -338,7 +345,7 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
     ParsedSettings parsed;
     if (!ParseIniInto(content, parsed)) {
         reloadPending_ = true;
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::Unreadable, 0, ERROR_INVALID_DATA);
         return ConfigLoadResult::Failed;
     }
 
@@ -353,18 +360,18 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
     // full save would lose content (lines the parser could not place, or the original bytes of
     // a non-UTF-8 line such as a Shift_JIS path), so saving stays off until the file is fixed.
     if (badHeaderLine > 0) {
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::MalformedHeader, badHeaderLine);
         LOG_ERROR(L"Config: Malformed section header at line " + std::to_wstring(badHeaderLine) +
                   L" (missing ']') - saving is disabled until the file is fixed");
     } else if (badUtf8Line > 0) {
-        saveAllowed_ = false;
+        BlockSaving(SaveBlock::InvalidUtf8Line, badUtf8Line);
         LOG_ERROR(L"Config: Line " + std::to_wstring(badUtf8Line) +
                   L" is not valid UTF-8 - saving is disabled until the file is saved as UTF-8");
     } else {
-        if (!saveAllowed_) {
+        if (saveBlock_ != SaveBlock::None) {
             LOG_INFO(L"Config: File read successfully - saving re-enabled");
         }
-        saveAllowed_ = true;
+        AllowSaving();
     }
 
     if (changeCallback_) {
@@ -377,9 +384,9 @@ bool UnLeafConfig::Save() {
     CSLockGuard lock(cs_);
 
     try {
-        if (!saveAllowed_) {
-            LOG_ALERT(L"Config: Save skipped - " + configPath_ +
-                      L" could not be read or has a malformed section header");
+        if (saveBlock_ != SaveBlock::None) {
+            LOG_ALERT(L"Config: Save skipped - " + configPath_ + L": " + DescribeSaveBlockLocked() +
+                      L" (fix the file to re-enable saving)");
             return false;
         }
         if (configPath_.empty()) {
@@ -417,7 +424,45 @@ bool UnLeafConfig::Save() {
 
 bool UnLeafConfig::IsSaveAllowed() const {
     CSLockGuard lock(cs_);
-    return saveAllowed_;
+    return saveBlock_ == SaveBlock::None;
+}
+
+std::wstring UnLeafConfig::DescribeSaveBlock() const {
+    CSLockGuard lock(cs_);
+    return DescribeSaveBlockLocked();
+}
+
+void UnLeafConfig::BlockSaving(SaveBlock reason, int line, DWORD error) {
+    saveBlock_      = reason;
+    saveBlockLine_  = line;
+    saveBlockError_ = error;
+}
+
+void UnLeafConfig::AllowSaving() {
+    BlockSaving(SaveBlock::None);
+}
+
+std::wstring UnLeafConfig::DescribeSaveBlockLocked() const {
+    switch (saveBlock_) {
+        case SaveBlock::None:
+            return std::wstring();
+        case SaveBlock::Unreadable:
+            return saveBlockError_ != 0
+                ? L"the file could not be read" + ErrorSuffix(saveBlockError_)
+                : std::wstring(L"the file could not be read");
+        case SaveBlock::Busy:
+            return L"the file was being written by another process";
+        case SaveBlock::NotUtf8Text:
+            return L"the file is not UTF-8 text (saved as UTF-16?)";
+        case SaveBlock::MalformedHeader:
+            return L"malformed section header at line " + std::to_wstring(saveBlockLine_) +
+                   L" (missing ']')";
+        case SaveBlock::InvalidUtf8Line:
+            return L"line " + std::to_wstring(saveBlockLine_) + L" is not valid UTF-8";
+        case SaveBlock::MigrationFailed:
+            return L"the legacy " + std::wstring(CONFIG_FILENAME_OLD) + L" could not be migrated";
+    }
+    return std::wstring();
 }
 
 bool UnLeafConfig::PersistLogEnabled(bool enabled) {
@@ -683,12 +728,20 @@ bool UnLeafConfig::ParseIniInto(const std::string& contentIn, ParsedSettings& ou
                 // key = process name, value = 1 (enabled) or 0 (disabled)
                 bool enabled = (value == "1" || value == "true");
 
-                // Convert to wide string
-                int size = MultiByteToWideChar(CP_UTF8, 0, key.c_str(),
+                // Convert to wide string. Bytes that are not valid UTF-8 (e.g. a Shift_JIS
+                // path) are not turned into U+FFFD and applied: such a target is skipped.
+                // (Saving is blocked for that file as well, so its bytes are kept.)
+                int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key.c_str(),
                                                static_cast<int>(key.size()), nullptr, 0);
+                if (size <= 0 && !key.empty()) {
+                    LOG_ALERT(L"Config: Target that is not valid UTF-8 ignored");
+                    continue;
+                }
                 std::wstring wideName(size, L'\0');
-                MultiByteToWideChar(CP_UTF8, 0, key.c_str(),
-                                   static_cast<int>(key.size()), &wideName[0], size);
+                if (size > 0) {
+                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key.c_str(),
+                                       static_cast<int>(key.size()), &wideName[0], size);
+                }
 
                 // Validate entry (name or absolute path)
                 if (!IsValidTargetEntry(wideName)) {
@@ -891,8 +944,7 @@ bool UnLeafConfig::ParseJsonTargets(const std::string& contentIn, std::vector<Ta
                 return false;
             }
             const std::string name = nameIt->get<std::string>();
-            // NUL or a line break (decoded from \u0000, \n, ...) would make the INI unreadable
-            if (name.empty() || name.find_first_of(std::string("\0\r\n", 3)) != std::string::npos) {
+            if (name.empty()) {
                 return false;
             }
             bool enabled = true;
@@ -910,6 +962,15 @@ bool UnLeafConfig::ParseJsonTargets(const std::string& contentIn, std::vector<Ta
             std::wstring wideName(size, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, name.c_str(),
                                static_cast<int>(name.size()), &wideName[0], size);
+
+            // A name that cannot be written to UnLeaf.ini and read back unchanged (NUL or a
+            // line break decoded from \u0000 / \n, '=', a leading '[' ';' '#' or blank) would
+            // be lost or break the INI, so the migration stops instead.
+            if (!IsIniSafeTargetKey(wideName)) {
+                LOG_ERROR(L"Config: Legacy target name cannot be stored in UnLeaf.ini: \"" +
+                          wideName + L"\"");
+                return false;
+            }
 
             parsed.emplace_back(wideName, enabled);
         }
@@ -929,24 +990,29 @@ bool UnLeafConfig::ParseJsonTargets(const std::string& contentIn, std::vector<Ta
     }
 }
 
-bool UnLeafConfig::AddTarget(const std::wstring& name) {
+AddTargetResult UnLeafConfig::AddTarget(const std::wstring& name) {
+    // Same checks, in the same terms, as ParseIniInto applies when reading the file back,
+    // so a target that is added is never dropped on the next reload.
+    if (!IsValidTargetEntry(name)) {
+        return AddTargetResult::Invalid;
+    }
+    const std::wstring checkName = IsPathEntry(name) ? ExtractFileName(name) : name;
+    if (IsCriticalProcess(checkName)) {
+        return AddTargetResult::Protected;
+    }
+
     CSLockGuard lock(cs_);
 
     // Check if already exists
     std::wstring lowerName = ToLower(name);
     for (const auto& target : targets_) {
         if (ToLower(target.name) == lowerName) {
-            return false;
+            return AddTargetResult::Duplicate;
         }
     }
 
-    // Check if critical process
-    if (IsCriticalProcess(name)) {
-        return false;
-    }
-
     targets_.emplace_back(name, true);
-    return true;
+    return AddTargetResult::Added;
 }
 
 bool UnLeafConfig::RemoveTarget(const std::wstring& name) {

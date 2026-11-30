@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include "common/types.h"
+#include "common/registry_manager.h"   // SplitPowerThrottleManifestLine
 
 using namespace unleaf;
 
@@ -88,12 +89,51 @@ TEST(IsValidProcessNameTest, Backslash) {
     EXPECT_FALSE(IsValidProcessName(L"dir\\notepad.exe"));
 }
 
-TEST(IsValidProcessNameTest, InvalidCharSpace) {
-    EXPECT_FALSE(IsValidProcessName(L"note pad.exe"));
+// ASCII names may contain blanks and the file-name-legal symbols (2026-11: "notepad++.exe"
+// and friends used to be dropped by the Service on reload)
+TEST(IsValidProcessNameTest, AsciiSymbolsAccepted) {
+    EXPECT_TRUE(IsValidProcessName(L"note pad.exe"));
+    EXPECT_TRUE(IsValidProcessName(L"note@pad.exe"));
+    EXPECT_TRUE(IsValidProcessName(L"notepad++.exe"));
+    EXPECT_TRUE(IsValidProcessName(L"League of Legends.exe"));
+    EXPECT_TRUE(IsValidProcessName(L"a[1].exe"));
+    EXPECT_TRUE(IsValidProcessName(L"app (x64).exe"));
+    EXPECT_TRUE(IsValidProcessName(L"a!#$%&'+,;^`{}~.exe"));
 }
 
-TEST(IsValidProcessNameTest, InvalidCharAt) {
-    EXPECT_FALSE(IsValidProcessName(L"note@pad.exe"));
+// Names that already were valid stay valid (iswalnum is Unicode-aware in MSVC)
+TEST(IsValidProcessNameTest, NonAsciiLettersStillAccepted) {
+    EXPECT_TRUE(IsValidProcessName(L"テスト.exe"));        // テスト.exe
+    EXPECT_TRUE(IsValidProcessName(L"Äpp.exe"));                  // Äpp.exe
+    EXPECT_TRUE(IsValidProcessName(L"テスト_v1-2.exe"));   // テスト_v1-2.exe
+}
+
+// Symbols are not widened for names that contain non-ASCII characters (yet)
+TEST(IsValidProcessNameTest, NonAsciiWithNewSymbolsRejected) {
+    EXPECT_FALSE(IsValidProcessName(L"テスト (x64).exe"));  // テスト (x64).exe
+    EXPECT_FALSE(IsValidProcessName(L"Ä+app.exe"));                // Ä+app.exe
+}
+
+TEST(IsValidProcessNameTest, FileNameIllegalCharsRejected) {
+    for (const wchar_t* name : { L"a:b.exe", L"a*b.exe", L"a?b.exe", L"a\"b.exe",
+                                 L"a<b.exe", L"a>b.exe", L"a|b.exe" }) {
+        EXPECT_FALSE(IsValidProcessName(name)) << name;
+    }
+}
+
+TEST(IsValidProcessNameTest, IniUnsafeNamesRejected) {
+    EXPECT_FALSE(IsValidProcessName(L"a=b.exe"));        // key/value separator
+    EXPECT_FALSE(IsValidProcessName(L";app.exe"));       // comment
+    EXPECT_FALSE(IsValidProcessName(L"#app.exe"));       // comment
+    EXPECT_FALSE(IsValidProcessName(L"[app].exe"));      // section header
+    EXPECT_FALSE(IsValidProcessName(L" app.exe"));       // trimmed by the parser
+    EXPECT_FALSE(IsValidProcessName(L"a\tb.exe"));       // control character
+    EXPECT_FALSE(IsValidProcessName(L"a\x7F" L"b.exe")); // DEL
+}
+
+TEST(IsValidProcessNameTest, NonAlnumNonAsciiRejected) {
+    EXPECT_FALSE(IsValidProcessName(L"a�b.exe"));   // replacement character
+    EXPECT_FALSE(IsValidProcessName(L"a\xD800" L"b.exe")); // unpaired surrogate
 }
 
 TEST(IsValidProcessNameTest, CaseInsensitiveExe) {
@@ -315,6 +355,104 @@ TEST(IsValidTargetEntryTest, NoExeExtensionPath) {
 
 TEST(IsValidTargetEntryTest, EmptyString) {
     EXPECT_FALSE(IsValidTargetEntry(L""));
+}
+
+// Paths with Win32 namespace prefixes were accepted before and must stay valid
+TEST(IsValidTargetEntryTest, PrefixedPathsAccepted) {
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\?\\C:\\Apps\\app.exe"));
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\?\\UNC\\server\\share\\app.exe"));
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\.\\C:\\Apps\\app.exe"));
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\server\\share\\app.exe"));
+    EXPECT_TRUE(IsValidTargetEntry(L"C:\\\u30C6\u30B9\u30C8\\{x} [y]\\a.exe"));  // non-ASCII unchanged
+    // Forward slashes after a prefixed drive (CanonicalizePath turns them into '\')
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\?\\C:/Apps/app.exe"));
+    EXPECT_TRUE(IsValidTargetEntry(L"\\\\.\\C:/Apps/app.exe"));
+    // Unprefixed "C:/" was never accepted (unchanged)
+    EXPECT_FALSE(IsValidTargetEntry(L"C:/Apps/app.exe"));
+}
+
+TEST(IsValidTargetEntryTest, Utf16SurrogatesInPaths) {
+    EXPECT_TRUE(IsValidTargetEntry(L"C:\\Apps\\\U0001F600\\a.exe"));         // valid pair
+    EXPECT_FALSE(IsValidTargetEntry(L"C:\\Apps\\\xD800" L"x\\a.exe"));       // lone high
+    EXPECT_FALSE(IsValidTargetEntry(L"C:\\Apps\\\xDC00" L"x\\a.exe"));       // lone low
+}
+
+// [PowerThrottlePolicies] lines: "<path>=<exe name>"; a folder may contain '='
+TEST(PowerThrottleManifestLineTest, SplitsAtLastEquals) {
+    std::wstring path;
+    std::wstring name;
+    ASSERT_TRUE(SplitPowerThrottleManifestLine(L"C:\\Apps=Portable\\notepad++.exe=notepad++.exe", path, name));
+    EXPECT_EQ(path, L"C:\\Apps=Portable\\notepad++.exe");
+    EXPECT_EQ(name, L"notepad++.exe");
+
+    // Existing manifests (a single '=') split exactly as before
+    ASSERT_TRUE(SplitPowerThrottleManifestLine(L"C:\\Apps\\app.exe=app.exe", path, name));
+    EXPECT_EQ(path, L"C:\\Apps\\app.exe");
+    EXPECT_EQ(name, L"app.exe");
+
+    EXPECT_FALSE(SplitPowerThrottleManifestLine(L"no separator", path, name));
+    EXPECT_FALSE(SplitPowerThrottleManifestLine(L"=app.exe", path, name));
+    EXPECT_FALSE(SplitPowerThrottleManifestLine(L"C:\\Apps\\app.exe=", path, name));
+}
+
+// A tracked child process can have '=' in its own file name (not a registered name)
+TEST(PowerThrottleManifestLineTest, FileNameWithEqualsSplitsExactly) {
+    std::wstring path;
+    std::wstring name;
+    ASSERT_TRUE(SplitPowerThrottleManifestLine(
+        L"C:\\Apps=Portable\\helper=worker.exe=helper=worker.exe", path, name));
+    EXPECT_EQ(path, L"C:\\Apps=Portable\\helper=worker.exe");
+    EXPECT_EQ(name, L"helper=worker.exe");
+
+    // The recorded name is lower case; the path may not be
+    ASSERT_TRUE(SplitPowerThrottleManifestLine(L"C:\\Apps\\A=B.exe=a=b.exe", path, name));
+    EXPECT_EQ(path, L"C:\\Apps\\A=B.exe");
+    EXPECT_EQ(name, L"a=b.exe");
+}
+
+TEST(PowerThrottleManifestLineTest, WrittenPairsReadBackUnchanged) {
+    // What ApplyPolicy checks before writing: "<path>=<lowercase file name>" round-trips
+    for (const wchar_t* p : { L"c:\\program files\\google\\chrome\\application\\chrome.exe",
+                              L"c:\\apps=portable\\notepad++.exe",
+                              L"c:\\a=b\\c=d\\x=y=z.exe",
+                              L"\\\\server\\share=1\\app.exe" }) {
+        const std::wstring fullPath = p;
+        const std::wstring lowerName = ToLower(fullPath.substr(fullPath.find_last_of(L'\\') + 1));
+        std::wstring path;
+        std::wstring name;
+        ASSERT_TRUE(SplitPowerThrottleManifestLine(fullPath + L"=" + lowerName, path, name)) << p;
+        EXPECT_EQ(path, fullPath) << p;
+        EXPECT_EQ(name, lowerName) << p;
+    }
+}
+
+TEST(IsValidTargetEntryTest, IllegalPathCharsRejected) {
+    for (const wchar_t* path : { L"C:\\Apps\\a*b.exe", L"C:\\Apps\\a?b.exe", L"C:\\Apps\\a\"b.exe",
+                                 L"C:\\Apps\\a<b.exe", L"C:\\Apps\\a>b.exe", L"C:\\Apps\\a|b.exe",
+                                 L"C:\\Apps\\a=b.exe", L"C:\\Apps\\a\tb.exe",
+                                 L"C:\\Apps\\a:b.exe", L"\\\\server\\share:x\\a.exe",
+                                 L"\\\\?\\UNC\\server\\C:\\a.exe", L"\\\\?\\C:\\a\\b:c.exe" }) {
+        EXPECT_FALSE(IsValidTargetEntry(path)) << path;
+    }
+}
+
+TEST(IsValidTargetEntryTest, OverLongPathRejected) {
+    const std::wstring path = L"C:\\" + std::wstring(MAX_PATH, L'a') + L".exe";
+    EXPECT_FALSE(IsValidTargetEntry(path));
+}
+
+TEST(IsIniSafeTargetKeyTest, Rules) {
+    EXPECT_TRUE(IsIniSafeTargetKey(L"notepad++.exe"));
+    EXPECT_TRUE(IsIniSafeTargetKey(L"a;b#c[d].exe"));    // only leading ; # [ are special
+    EXPECT_FALSE(IsIniSafeTargetKey(L""));
+    EXPECT_FALSE(IsIniSafeTargetKey(L"[game].exe"));
+    EXPECT_FALSE(IsIniSafeTargetKey(L";a.exe"));
+    EXPECT_FALSE(IsIniSafeTargetKey(L"#a.exe"));
+    EXPECT_FALSE(IsIniSafeTargetKey(L"a=b.exe"));
+    EXPECT_FALSE(IsIniSafeTargetKey(L" a.exe"));
+    EXPECT_FALSE(IsIniSafeTargetKey(L"a.exe "));
+    EXPECT_FALSE(IsIniSafeTargetKey(std::wstring(L"a\0b.exe", 7)));
+    EXPECT_FALSE(IsIniSafeTargetKey(L"a\nb.exe"));
 }
 
 // ============================================================

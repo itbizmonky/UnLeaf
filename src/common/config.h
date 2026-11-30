@@ -26,6 +26,14 @@ struct LogColumnOrder {
     int order[3] = { -1, -1, -1 };  // -1 = 未保存 (デフォルト順序を使用)
 };
 
+// Result of UnLeafConfig::AddTarget.
+enum class AddTargetResult {
+    Added,
+    Duplicate,   // already registered (case-insensitive)
+    Protected,   // critical system process (for a path, judged by its file name)
+    Invalid      // not a valid name or absolute path (IsValidTargetEntry)
+};
+
 // Result of reading UnLeaf.ini from disk.
 enum class ConfigLoadResult {
     Ok,        // read and applied (saving may still be blocked by a malformed header)
@@ -57,6 +65,10 @@ public:
     // Becomes true again after the next successful read of a well-formed file.
     bool IsSaveAllowed() const;
 
+    // Why saving is blocked, for logs (e.g. "malformed section header at line 3"); empty
+    // while saving is allowed.
+    std::wstring DescribeSaveBlock() const;
+
     // Rewrites only the LogEnabled line(s) of [Logging] in the file on disk (adding the key
     // or section if missing). Other bytes are kept as-is and in-memory settings are not
     // touched. Fails without writing if the file cannot be read or has a malformed header.
@@ -86,7 +98,7 @@ public:
     bool IsCrashDumpEnabled() const { return crashDumpEnabled_; }
 
     // Target management
-    bool AddTarget(const std::wstring& name);
+    AddTargetResult AddTarget(const std::wstring& name);
     bool RemoveTarget(const std::wstring& name);
     bool IsTargetEnabled(const std::wstring& name) const;
     bool SetTargetEnabled(const std::wstring& name, bool enabled);
@@ -123,6 +135,20 @@ private:
     };
 
     enum class MigrationResult { NoLegacyFile, Migrated, IniAppeared, Failed };
+
+    // Why saving is blocked (None = saving allowed)
+    enum class SaveBlock {
+        None,
+        Unreadable,        // could not be read (saveBlockError_ holds the Win32 error, if any)
+        Busy,              // still being written by another process when initialization gave up
+        NotUtf8Text,       // UTF-16/UTF-32 (BOM or NUL bytes)
+        MalformedHeader,   // "[..." line without ']' (saveBlockLine_)
+        InvalidUtf8Line,   // non-comment line that is not valid UTF-8 (saveBlockLine_)
+        MigrationFailed    // legacy UnLeaf.json could not be migrated
+    };
+    void BlockSaving(SaveBlock reason, int line = 0, DWORD error = 0);
+    void AllowSaving();
+    std::wstring DescribeSaveBlockLocked() const;
 
     // Parse INI content into `out` (no member changes)
     static bool ParseIniInto(const std::string& content, ParsedSettings& out);
@@ -171,7 +197,9 @@ private:
     mutable CriticalSection cs_;
     uint64_t lastModTime_;
     ConfigChangeCallback changeCallback_;
-    bool saveAllowed_;
+    SaveBlock saveBlock_;         // SaveBlock::None = saving allowed
+    int       saveBlockLine_;     // line number for MalformedHeader / InvalidUtf8Line
+    DWORD     saveBlockError_;    // Win32 error for Unreadable (0 if none)
     bool readFailureLogged_;      // suppresses repeated errors while the file stays unreadable
     bool reloadPending_;          // last read was Retry/Failed: re-read even if the timestamp is unchanged
     std::wstring saveMutexName_;  // inter-process save lock (tests substitute their own name)

@@ -251,8 +251,49 @@ inline std::wstring ToLower(const std::wstring& str) {
     return result;
 }
 
-// Enhanced process name validation
-// Allowed: alphanumeric, underscore, dot, hyphen; must end with .exe
+// True if `key` survives a round trip as a [Targets] key of UnLeaf.ini. The parser trims
+// leading/trailing blanks, treats lines starting with ';' or '#' as comments and lines
+// starting with '[' as section headers, and splits key and value at the first '='.
+inline bool IsIniSafeTargetKey(const std::wstring& key) {
+    if (key.empty()) return false;
+    const wchar_t first = key.front();
+    const wchar_t last  = key.back();
+    if (first == L' ' || first == L'\t' || last == L' ' || last == L'\t') return false;
+    if (first == L';' || first == L'#' || first == L'[') return false;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const wchar_t c = key[i];
+        if (c < 0x20) return false;   // control characters (U+007F is a legal file name character)
+        if (c == L'=') return false;
+        // An unpaired UTF-16 surrogate would turn into U+FFFD when written as UTF-8
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= key.size() || key[i + 1] < 0xDC00 || key[i + 1] > 0xDFFF) return false;
+            ++i;   // valid pair
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ASCII symbols that are legal in Windows file names, accepted in all-ASCII process names.
+// (\ / : * ? " < > | are illegal in file names; '=' cannot be stored as an INI key.)
+inline bool IsAllowedAsciiNameSymbol(wchar_t c) {
+    switch (c) {
+        case L' ': case L'!': case L'#': case L'$': case L'%': case L'&': case L'\'':
+        case L'(': case L')': case L'+': case L',': case L';': case L'@': case L'[':
+        case L']': case L'^': case L'`': case L'{': case L'}': case L'~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Process name validation (bare file name, no directory)
+// Allowed: letters and digits (iswalnum, Unicode-aware in MSVC), '_', '.', '-'; and, only when
+//          the whole name is ASCII, the symbols of IsAllowedAsciiNameSymbol (e.g. "notepad++.exe",
+//          "League of Legends.exe"). Must end with .exe and pass IsIniSafeTargetKey.
+// Names that mix non-ASCII characters with those symbols stay invalid for now: the registry
+// manifest cannot yet store every non-ASCII name, so the set of affected names is not widened.
 // Blocked: path traversal, absolute paths, directory separators
 inline bool IsValidProcessName(const std::wstring& name) {
     if (name.empty() || name.length() > UNLEAF_MAX_PROCESS_NAME_LEN) {
@@ -263,21 +304,20 @@ inline bool IsValidProcessName(const std::wstring& name) {
         return false;
     }
 
-    if (name.length() >= 2) {
-        if (name[1] == L':') return false;  // C:\path
-        if (name[0] == L'\\' || name[0] == L'/') return false;  // \\server or /path
-    }
-
-    if (name.find(L'\\') != std::wstring::npos ||
-        name.find(L'/') != std::wstring::npos) {
+    if (!IsIniSafeTargetKey(name)) {
         return false;
     }
 
-    // Check for valid characters only
+    bool allAscii = true;
     for (wchar_t c : name) {
-        if (!iswalnum(c) && c != L'_' && c != L'.' && c != L'-') {
-            return false;
-        }
+        if (c >= 0x80) { allAscii = false; break; }
+    }
+
+    // Check for valid characters only (also rejects \ / : and the other file name symbols)
+    for (wchar_t c : name) {
+        if (iswalnum(c) || c == L'_' || c == L'.' || c == L'-') continue;
+        if (allAscii && IsAllowedAsciiNameSymbol(c)) continue;
+        return false;
     }
 
     // Must end with .exe
@@ -465,8 +505,12 @@ inline std::wstring ExtractFileName(const std::wstring& path) {
 }
 
 // Validate a target entry that may be either a bare process name or an absolute path.
-// Name rules: same as IsValidProcessName (alphanumeric, _, ., - ; must end in .exe)
-// Path rules: must be absolute (drive letter X:\ or UNC \\), no .., ends in .exe, <= MAX_PATH
+// Name rules: see IsValidProcessName
+// Path rules: must be absolute (drive letter X:\ or UNC \\, including the \\?\, \\?\UNC\ and
+//             \\.\ prefixes), no .., ends in .exe, <= MAX_PATH, passes IsIniSafeTargetKey;
+//             after the prefix: no * ? " < > |, and ':' only right after a drive letter
+//             (X:\, or X:/ after a \\?\ or \\.\ prefix, which CanonicalizePath accepts).
+//             Non-ASCII characters are not restricted (unchanged).
 inline bool IsValidTargetEntry(const std::wstring& entry) {
     if (!IsPathEntry(entry)) {
         return IsValidProcessName(entry);
@@ -475,17 +519,53 @@ inline bool IsValidTargetEntry(const std::wstring& entry) {
     // It contains \ or / — must be an absolute path
     if (entry.empty() || entry.length() > MAX_PATH) return false;
 
-    bool isDrive = (entry.size() >= 3 &&
-                    ((entry[0] >= L'A' && entry[0] <= L'Z') ||
-                     (entry[0] >= L'a' && entry[0] <= L'z')) &&
-                    entry[1] == L':' &&
-                    entry[2] == L'\\');
+    auto isDriveAt = [&entry](size_t i) {
+        return entry.size() >= i + 3 &&
+               ((entry[i] >= L'A' && entry[i] <= L'Z') || (entry[i] >= L'a' && entry[i] <= L'z')) &&
+               entry[i + 1] == L':' &&
+               entry[i + 2] == L'\\';
+    };
+    bool isDrive = isDriveAt(0);
     bool isUNC   = (entry.size() >= 2 &&
                     entry[0] == L'\\' && entry[1] == L'\\');
 
     if (!isDrive && !isUNC) {
         // Relative path — explicitly rejected
         return false;
+    }
+
+    if (!IsIniSafeTargetKey(entry)) return false;
+
+    // Where the checked part begins, and whether it may start with a drive ("X:\")
+    size_t start = 0;
+    bool driveAllowed = false;
+    if (isDrive) {
+        driveAllowed = true;
+    } else if (entry.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+        start = 8;
+    } else if (entry.compare(0, 4, L"\\\\?\\") == 0 || entry.compare(0, 4, L"\\\\.\\") == 0) {
+        start = 4;
+        driveAllowed = true;
+    } else {
+        start = 2;   // \\server\share\...
+    }
+
+    // A drive at the start of the checked part: "X:\" or (after a prefix) "X:/"
+    auto isDriveColon = [&](size_t i) {
+        if (!driveAllowed || i != start + 1 || i + 1 >= entry.size()) return false;
+        const wchar_t letter = entry[start];
+        const bool isLetter = (letter >= L'A' && letter <= L'Z') || (letter >= L'a' && letter <= L'z');
+        return isLetter && (entry[i + 1] == L'\\' || (start > 0 && entry[i + 1] == L'/'));
+    };
+
+    for (size_t i = start; i < entry.size(); ++i) {
+        const wchar_t c = entry[i];
+        if (c == L'*' || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
+            return false;
+        }
+        if (c == L':' && !isDriveColon(i)) {
+            return false;
+        }
     }
 
     // Forbid .. traversal

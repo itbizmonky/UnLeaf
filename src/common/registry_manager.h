@@ -50,6 +50,17 @@ struct PolicyEntry {
     std::wstring registryPath;   // original path for registry value name
 };
 
+// Splits a [PowerThrottlePolicies] manifest line "<registry value path>=<exe name>", where
+// the exe name is the (lower-cased) name ApplyPolicy's caller passed. If the text after the
+// last '\' or '/' reads as the same name twice ("<name>=<name>", case-insensitive), the
+// split is at the middle '=' (the usual case: the name is the path's file name; exact even
+// when the folder or the file name contains '='). Otherwise the split is at the last '='
+// (e.g. a symlink target whose file name differs from the name). Lines with a single '='
+// split exactly as before. Returns false if either part would be empty. ApplyPolicy refuses
+// (and does not write) any pair that this function would not give back unchanged.
+bool SplitPowerThrottleManifestLine(const std::wstring& line,
+                                    std::wstring& regPath, std::wstring& exeName);
+
 // Lock-free pending removal node (Treiber stack)
 struct PendingRemovalNode {
     std::wstring exeName;

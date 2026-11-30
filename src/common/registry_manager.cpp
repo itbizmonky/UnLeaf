@@ -54,6 +54,38 @@ bool RegistryPolicyManager::Initialize(const std::wstring& baseDir) {
 // Manifest Persistence
 // ====================================================================
 
+bool SplitPowerThrottleManifestLine(const std::wstring& line,
+                                    std::wstring& regPath, std::wstring& exeName) {
+    // 1. Usually the recorded name is the path's own file name: "<dir>\<file>=<file>". The
+    //    text after the last separator then reads "<file>=<file>", which has exactly one
+    //    split into two equal halves, so this is exact even when the folder or the file name
+    //    contains '='. (The name comes from the caller and can differ, e.g. for a symlink.)
+    const size_t sep = line.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+        const std::wstring tail = line.substr(sep + 1);
+        if (tail.size() >= 3 && tail.size() % 2 == 1) {
+            const size_t half = tail.size() / 2;
+            if (tail[half] == L'=' &&
+                ToLower(tail.substr(0, half)) == ToLower(tail.substr(half + 1))) {
+                regPath = line.substr(0, sep + 1 + half);
+                exeName = tail.substr(half + 1);
+                return true;
+            }
+        }
+    }
+
+    // 2. Anything else (the name is not the path's file name): split at the last '=', which
+    //    is right whenever the name itself has no '='. ApplyPolicy does not write pairs that
+    //    would not come back unchanged.
+    const size_t eq = line.rfind(L'=');
+    if (eq == std::wstring::npos || eq == 0 || eq + 1 >= line.size()) {
+        return false;
+    }
+    regPath = line.substr(0, eq);
+    exeName = line.substr(eq + 1);
+    return true;
+}
+
 bool RegistryPolicyManager::LoadManifest() {
     // ★ Call outside policyCs_ (file I/O).
     //    Caller guarantees exclusivity:
@@ -85,17 +117,14 @@ bool RegistryPolicyManager::LoadManifest() {
             break;
 
         case Section::PT: {
-            size_t eq = line.find(L'=');
-            if (eq != std::wstring::npos) {
-                std::wstring regPath = line.substr(0, eq);
-                std::wstring exeName = line.substr(eq + 1);
-                if (!regPath.empty() && !exeName.empty()) {
-                    std::wstring canonPath = NormalizePath(regPath);
-                    std::wstring lowerName = ToLower(exeName);
-                    if (policyMap_.count(canonPath) == 0) {
-                        policyMap_[canonPath] = { PolicyState::COMMITTED, lowerName, regPath };
-                        ifeoRefCount_[lowerName]++;
-                    }
+            std::wstring regPath;
+            std::wstring exeName;
+            if (SplitPowerThrottleManifestLine(line, regPath, exeName)) {
+                std::wstring canonPath = NormalizePath(regPath);
+                std::wstring lowerName = ToLower(exeName);
+                if (policyMap_.count(canonPath) == 0) {
+                    policyMap_[canonPath] = { PolicyState::COMMITTED, lowerName, regPath };
+                    ifeoRefCount_[lowerName]++;
                 }
             }
             break;
@@ -436,6 +465,20 @@ bool RegistryPolicyManager::ApplyPolicy(
     std::wstring canonPath = CanonicalizePath(exeFullPath);
 
     UNLEAF_ASSERT_CANONICAL(canonPath);
+
+    // The manifest records "<exeFullPath>=<lowerName>" and must give exactly this pair back;
+    // otherwise a crash would leave a PowerThrottle value that no other process can remove
+    // (e.g. a name that differs from the path's file name and contains '='). Do not write it.
+    {
+        std::wstring checkPath;
+        std::wstring checkName;
+        if (!SplitPowerThrottleManifestLine(exeFullPath + L"=" + lowerName, checkPath, checkName) ||
+            checkPath != exeFullPath || checkName != lowerName) {
+            LOG_DEBUG(L"[REGISTRY] ApplyPolicy: skipped, cannot be recorded in the manifest: " +
+                      exeFullPath);
+            return false;
+        }
+    }
 
     bool ifeoNeeded = false;
     bool needInsert = false;

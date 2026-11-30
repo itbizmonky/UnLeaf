@@ -52,7 +52,7 @@ protected:
         cfg.configPath_.clear();
         cfg.lastModTime_ = 0;
         cfg.changeCallback_ = nullptr;
-        cfg.saveAllowed_ = true;
+        cfg.AllowSaving();
         cfg.readFailureLogged_ = false;
         cfg.reloadPending_ = false;
         cfg.saveMutexName_ = L"Local\\UnLeafConfigSaveTest-" + std::to_wstring(GetCurrentProcessId());
@@ -211,17 +211,38 @@ TEST_F(ConfigParserTest, RoundTrip) {
 class ConfigTargetTest : public ConfigParserTest {};
 
 TEST_F(ConfigTargetTest, AddAndQuery) {
-    EXPECT_TRUE(config().AddTarget(L"notepad.exe"));
+    EXPECT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Added);
     EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
 }
 
 TEST_F(ConfigTargetTest, AddDuplicate) {
-    EXPECT_TRUE(config().AddTarget(L"notepad.exe"));
-    EXPECT_FALSE(config().AddTarget(L"notepad.exe"));
+    EXPECT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Added);
+    EXPECT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Duplicate);
+    EXPECT_EQ(config().AddTarget(L"NOTEPAD.EXE"), AddTargetResult::Duplicate);
 }
 
 TEST_F(ConfigTargetTest, AddCritical) {
-    EXPECT_FALSE(config().AddTarget(L"csrss.exe"));
+    EXPECT_EQ(config().AddTarget(L"csrss.exe"), AddTargetResult::Protected);
+    // A path is judged by its file name, as when the INI is read back
+    EXPECT_EQ(config().AddTarget(L"C:\\Windows\\System32\\csrss.exe"), AddTargetResult::Protected);
+    EXPECT_TRUE(config().GetTargets().empty());
+}
+
+TEST_F(ConfigTargetTest, AddInvalid) {
+    EXPECT_EQ(config().AddTarget(L"notepad"), AddTargetResult::Invalid);
+    EXPECT_EQ(config().AddTarget(L"a=b.exe"), AddTargetResult::Invalid);
+    EXPECT_EQ(config().AddTarget(L"[game].exe"), AddTargetResult::Invalid);
+    EXPECT_EQ(config().AddTarget(L"relative\\app.exe"), AddTargetResult::Invalid);
+    EXPECT_EQ(config().AddTarget(L"C:\\" + std::wstring(MAX_PATH, L'a') + L".exe"),
+              AddTargetResult::Invalid);
+    EXPECT_TRUE(config().GetTargets().empty());
+}
+
+TEST_F(ConfigTargetTest, AddLongestValidPath) {
+    // 260 characters: accepted whole (the Manager no longer cuts input at 255)
+    const std::wstring path = L"C:\\" + std::wstring(MAX_PATH - 7, L'a') + L".exe";
+    ASSERT_EQ(path.size(), static_cast<size_t>(MAX_PATH));
+    EXPECT_EQ(config().AddTarget(path), AddTargetResult::Added);
 }
 
 TEST_F(ConfigTargetTest, RemoveExisting) {
@@ -386,7 +407,7 @@ TEST_F(ConfigFileTest, InitializeCreatesDefaultFile) {
 
 TEST_F(ConfigFileTest, SaveReportsResult) {
     ASSERT_TRUE(init());
-    ASSERT_TRUE(config().AddTarget(L"notepad.exe"));
+    ASSERT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Added);
     EXPECT_TRUE(config().Save());
     EXPECT_NE(ReadAll(iniPath()).find("notepad.exe=1"), std::string::npos);
 
@@ -590,7 +611,7 @@ TEST_F(ConfigFileTest, JsonMigrationSucceedsAndKeepsJson) {
     EXPECT_TRUE(config().IsSaveAllowed());
 
     // Later starts use the INI; the JSON is left alone
-    ASSERT_TRUE(config().AddTarget(L"mspaint.exe"));
+    ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
     ASSERT_TRUE(config().Save());
     ASSERT_TRUE(reinit());
     EXPECT_EQ(config().GetTargets().size(), 3u);
@@ -768,6 +789,146 @@ TEST_F(ConfigFileTest, PersistLogEnabledRefusesMalformedHeader) {
     ASSERT_TRUE(init());
     EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_EQ(ReadAll(iniPath()), ini);
+}
+
+// --- Registration names (B5) ---
+
+TEST_F(ConfigFileTest, WidenedNamesSurviveSaveAndReload) {
+    ASSERT_TRUE(init());
+    for (const wchar_t* name : { L"notepad++.exe", L"League of Legends.exe", L"a[1].exe" }) {
+        ASSERT_EQ(config().AddTarget(name), AddTargetResult::Added) << name;
+    }
+    ASSERT_TRUE(config().Save());
+
+    ASSERT_TRUE(reinit());
+    ASSERT_EQ(config().GetTargets().size(), 3u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"notepad++.exe");
+    EXPECT_EQ(config().GetTargets()[1].name, L"League of Legends.exe");
+    EXPECT_EQ(config().GetTargets()[2].name, L"a[1].exe");
+}
+
+TEST_F(ConfigFileTest, ExistingWidenedNamesAndPrefixedPathsAreKept) {
+    WriteRaw(iniPath(),
+        "[Targets]\n"
+        "notepad++.exe=1\n"
+        "\\\\?\\C:\\Apps\\app.exe=1\n"
+        "\\\\?\\UNC\\server\\share\\app.exe=0\n"
+        "\\\\?\\C:/Apps/app2.exe=1\n");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 4u);
+
+    // Changing another target and saving keeps all of them
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    ASSERT_TRUE(config().Save());
+    ASSERT_TRUE(reinit());
+    EXPECT_EQ(config().GetTargets().size(), 5u);
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad++.exe"));
+    EXPECT_TRUE(config().IsTargetEnabled(L"\\\\?\\C:\\Apps\\app.exe"));
+    EXPECT_FALSE(config().IsTargetEnabled(L"\\\\?\\UNC\\server\\share\\app.exe"));
+    EXPECT_TRUE(config().IsTargetEnabled(L"\\\\?\\C:/Apps/app2.exe"));
+    EXPECT_TRUE(config().IsTargetEnabled(L"calc.exe"));
+}
+
+TEST_F(ConfigFileTest, ExistingPathWithDelIsKept) {
+    // U+007F is a legal file name character and was accepted before: keep it on save
+    WriteRaw(iniPath(), "[Targets]\nC:\\Apps\\a\x7F" "b\\app.exe=1\n");
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    ASSERT_TRUE(config().Save());
+    ASSERT_TRUE(reinit());
+    EXPECT_EQ(config().GetTargets().size(), 2u);
+    EXPECT_TRUE(config().IsTargetEnabled(L"C:\\Apps\\a\x7F" L"b\\app.exe"));
+}
+
+TEST_F(ConfigFileTest, SurrogatePairPathSurvivesSaveAndReload) {
+    const std::wstring path = L"C:\\Apps\\\U0001F600\\a.exe";
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().AddTarget(path), AddTargetResult::Added);
+    EXPECT_EQ(config().AddTarget(L"C:\\Apps\\\xD800" L"x\\a.exe"), AddTargetResult::Invalid);
+    ASSERT_TRUE(config().Save());
+    ASSERT_TRUE(reinit());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, path);
+}
+
+TEST_F(ConfigFileTest, InvalidUtf8TargetKeyIsNotApplied) {
+    // Shift_JIS path: not turned into U+FFFD and applied; the other lines still are
+    WriteRaw(iniPath(), "[Targets]\nC:\\\x83\x65\x83\x58\x83\x67\\a.exe=1\nnotepad.exe=1\n");
+    EXPECT_TRUE(init());
+    ASSERT_EQ(config().GetTargets().size(), 1u);
+    EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
+    EXPECT_FALSE(config().IsSaveAllowed());
+}
+
+TEST_F(ConfigFileTest, JsonWithNamesTheIniCannotStoreFails) {
+    for (const std::string json : { std::string(R"({"targets":[{"name":"[game].exe"}]})"),
+                                    std::string(R"({"targets":[{"name":"a=b.exe"}]})"),
+                                    std::string(R"({"targets":[{"name":";app.exe"}]})"),
+                                    std::string(R"({"targets":[{"name":" app.exe"}]})") }) {
+        ResetConfigState();
+        WriteRaw(jsonPath(), json);
+        EXPECT_FALSE(init()) << json;
+        EXPECT_FALSE(fs::exists(iniPath())) << json;
+        EXPECT_EQ(ReadAll(jsonPath()), json);
+        EXPECT_NE(config().DescribeSaveBlock().find(L"could not be migrated"), std::wstring::npos);
+    }
+}
+
+TEST_F(ConfigFileTest, JsonWithWidenedNameMigrates) {
+    WriteRaw(jsonPath(), R"({"targets":[{"name":"notepad++.exe"},{"name":"League of Legends.exe","enabled":false}]})");
+    ASSERT_TRUE(init());
+    ASSERT_TRUE(reinit());   // read back from the INI
+    ASSERT_EQ(config().GetTargets().size(), 2u);
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad++.exe"));
+    EXPECT_EQ(config().GetTargets()[1].name, L"League of Legends.exe");
+    EXPECT_FALSE(config().GetTargets()[1].enabled);
+}
+
+// --- Why saving is blocked (kept specific through Initialize and Reload) ---
+
+TEST_F(ConfigFileTest, SaveBlockReasonIsSpecific) {
+    struct Case { std::string content; const wchar_t* expected; bool initOk; };
+    const Case cases[] = {
+        { "[Targets]\n" + std::string(1100000, ';'), L"could not be read", false },
+        { Utf16LeWithBom(L"[Targets]\r\nnotepad.exe=1\r\n"), L"not UTF-8 text", false },
+        { "[Logging]\nLogLevel=INFO\n[Targets\nnotepad.exe=1\n", L"malformed section header at line 3", true },
+        { "[Targets]\nC:\\\x83\x65\\a.exe=1\n", L"line 2 is not valid UTF-8", true },
+    };
+    for (const auto& c : cases) {
+        ResetConfigState();
+        WriteRaw(iniPath(), c.content);
+        EXPECT_EQ(init(), c.initOk) << c.expected;
+        EXPECT_FALSE(config().IsSaveAllowed()) << c.expected;
+        EXPECT_FALSE(config().Save()) << c.expected;
+        EXPECT_NE(config().DescribeSaveBlock().find(c.expected), std::wstring::npos)
+            << "got: " << config().DescribeSaveBlock();
+
+        // The same reason after a reload of the unchanged file
+        config().Reload();
+        EXPECT_NE(config().DescribeSaveBlock().find(c.expected), std::wstring::npos) << c.expected;
+
+        // Fixed file: saving comes back and the reason is cleared
+        WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+        EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+        EXPECT_TRUE(config().IsSaveAllowed());
+        EXPECT_TRUE(config().DescribeSaveBlock().empty());
+        EXPECT_TRUE(config().Save());
+    }
+}
+
+TEST_F(ConfigFileTest, SaveBlockReasonWhenFileStaysBusyAtStartup) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    HANDLE h = CreateFileW(iniPath().c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    EXPECT_FALSE(init());   // gives up after ~2 s of retries
+    CloseHandle(h);
+    EXPECT_NE(config().DescribeSaveBlock().find(L"being written"), std::wstring::npos);
+    EXPECT_TRUE(config().HasFileChanged());
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsSaveAllowed());
 }
 
 TEST_F(ConfigFileTest, PersistLogEnabledRefusesMissingFile) {
