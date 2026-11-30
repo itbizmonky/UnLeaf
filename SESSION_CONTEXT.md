@@ -1,7 +1,7 @@
 # UnLeaf Project Context (v1.1.9)
 
 > **最終更新**: 2026-11-30
-> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースのコード変更あり: 設定ファイルの保存と読み込みの安全性 (2026-11-30、`68d4e1a`、§2・§7)。改修は 4 つに分けて順に進めており、残り 3 つ。2026-11-29 から開発プロセスに第三者AIレビュー (xreview) を導入 (§10-D)**
+> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースのコード変更あり: ① 設定ファイルの保存と読み込みの安全性 (`68d4e1a`)、② 登録名の検証 (`1aa0eec`) (どちらも 2026-11-30、§2・§7)。改修は 4 つに分けて順に進めており、残り 2 つ。2026-11-29 から開発プロセスに第三者AIレビュー (xreview) を導入 (§10-D)**
 
 ---
 
@@ -24,11 +24,12 @@
 
 | 検証項目 | 結果 |
 |---------|------|
-| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。その後、未リリースのコード変更を 1 件 commit 済み (下の行) |
-| 未リリースの改修 (2026-11-28 の総合レビューの最優先項目) | 4 つに分けて、計画 → Gate1 → 実装 → Gate2 → commit の順に進めている。① **設定ファイルの保存と読み込み: 完了** (`68d4e1a`、2026-11-30。§7)。② 登録名の検証、③ レジストリ、④ サービス登録: 未着手。実装前の状態は `backup/pre-step1a-20261130` ブランチ (`0104c87`) とローカルの `#BACKUP\UnLeaf_src_20261130_pre-step1a.zip` (git 管理外のファイルを含む全体) に保存済み |
-| ① の未確認事項 | 管理者権限の Manager での保存失敗・読み込み失敗の表示、本番の Service (LocalSystem) と Manager の組み合わせでの保存、旧言語ファイルの移行、FAT32/exFAT での保存は、実機で未確認 (ユーザーに手順を依頼済み) |
-| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-11-30、① の変更を含む)。`build\Release` は未リリース版。実機配備は v1.1.9 のまま |
-| ユニットテスト | ✅ 200/200 PASS (2026-11-30。① で 151 → 200) |
+| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。その後、未リリースのコード変更を 2 件 commit 済み (下の行) |
+| 未リリースの改修 (2026-11-28 の総合レビューの最優先項目) | 4 つに分けて、計画 → Gate1 → 実装 → Gate2 → commit の順に進めている。① **設定ファイルの保存と読み込み: 完了** (`68d4e1a`)。② **登録名の検証: 完了** (`1aa0eec`)。どちらも 2026-11-30。§7。③ レジストリ、④ サービス登録: 未着手。③ では、マニフェストの形式 (非 ASCII の名前とパス、注釈や見出しと区別できない子プロセスの名前)、非 ASCII の名前の大文字小文字の同一性、255 文字を超える名前の IFEO キーも扱い、その後に記号の拡張を非 ASCII を含む名前に広げる。実装前の状態は `backup/pre-step1a-20261130` ブランチ (`0104c87`) とローカルの `#BACKUP\UnLeaf_src_20261130_pre-step1a.zip` (git 管理外のファイルを含む全体) に保存済み |
+| ① の実機確認 | ✅ 管理者権限の Manager での対象の追加・削除とログ切り替え、壊した見出しでの保存停止と復帰、旧言語ファイルの移行をユーザーが確認済み (2026-11-30)。FAT32/exFAT での保存は未確認 |
+| ② の未確認事項 | Manager での確認 (空白や括弧を含む名前の追加・削除・切り替え、失敗のメッセージ、256〜260 文字のパス、長いパスの項目の操作、起動時の診断のログ) は、ユーザーに手順を依頼する |
+| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-11-30、① ② の変更を含む)。`build\Release` は未リリース版。実機配備は v1.1.9 のまま |
+| ユニットテスト | ✅ 223/223 PASS (2026-11-30。① で 151 → 200、② で 200 → 223) |
 | 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ v1.1.9 の Manager 修正版を配備済み (2026-10-01 の実機 `UnLeaf.ini` で `[Manager]` の空行区切り・`Language=` の反映を確認) |
 | 配布ページ / 導線 | ✅ neomusha.com の配布ページ (`https://www.neomusha.com/posts/unleaf/`) は v1.1.9 反映済み (neomusha-blog `a1f72d6` / `febc107`)。2026-11-26 に GitHub の Website 欄を同 URL に設定し、README.md / README_EN.md 冒頭にリンクを追加 (`b509ff3`)。neomusha.com 運用セッションからの依頼 (被リンク確保が目的) で対応済み・報告済み |
 | Incident #2/#3 + 2026-08〜09 クラッシュ | ✅ 根本原因確定・v1.1.8 で修正リリース済み (`InitialScan` の親 PID 循環 → 無限再帰)。循環が実機で再発していないため、実機での実証は未了。詳細は §8 |
@@ -42,8 +43,8 @@
 
 | ファイル | 状態 |
 |---------|------|
-| `docs/Engine_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。§9.5・§9.6・§14.2 などと変更履歴の「未リリース」の項に ① を反映済み) |
-| `docs/Manager_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。§4.2・§4.4.1・§12.1 と変更履歴の「未リリース」の項に ① を反映済み。.gitignore 対象) |
+| `docs/Engine_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① を §9.5・§9.6・§14.2 など、② を §9.1・§10.4・§17.3 などに反映し、変更履歴の「未リリース」の項に両方を記載) |
+| `docs/Manager_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① ② を §4.2・§4.4.1・§12.1〜§12.3 と変更履歴の「未リリース」の項に反映済み。.gitignore 対象) |
 | `docs/UI_RULES.md` | ヘッダは v1.1.0・2026-04-06 のまま (v1.1.7 の Manager 多言語化・メニューバーの反映要否は未確認、§10-E) |
 | `docs/GitHub_CI_Operation.md` | §10「リリース手順テンプレート」を 2026-11-26 に追加 (コミット→タグ→push→ZIP→`gh release create`)。最終更新日も 2026-11-26 に更新 (Version は v1.1.0 のまま) |
 | `README.md` / `README_EN.md` | ✅ 最新 (v1.1.9・配布ページリンク追加済み) |
@@ -86,7 +87,7 @@ IPC レート制御: WM_TIMER (1s) → 3 秒ゲート → `PostMessage(WM_IPC_RE
 ```
 src/
 ├── common/                  (公開・Service/Manager 共通)
-│   ├── types.h              VERSION 定数 (L"1.1.9"), ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath
+│   ├── types.h              VERSION 定数 (L"1.1.9"), ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath, 対象の検証 (IsValidProcessName / IsValidTargetEntry / IsIniSafeTargetKey)
 │   ├── logger.h/cpp         LightweightLogger (100KB ローテーション)
 │   ├── config.h/cpp         UnLeafConfig (INI パーサ, [Manager] WindowX/…/Language/LogColumnOrder の永続化。Service/Manager 両プロセスが使用)。保存はアトミック + Global\UnLeafConfigSave で直列化、読めない・壊れたファイルでは保存を停止、Service は PersistLogEnabled で LogEnabled の行だけを書く
 │   ├── file_utils.h/cpp     WriteFileAtomically (一時ファイル + ハンドル経由のリネーム、DACL 維持) / ReadWholeFile (書き込み中は Retry)
@@ -108,7 +109,7 @@ src/
     ├── main_window.h/cpp    Win32 GUI (ダークテーマ固定, GDI+, 仮想 ListView ライブログ)
     ├── menu_bar.h/cpp      メニューバー (File > 終了、設定 > 言語)
     ├── strings.h/cpp        UI 文字列 i18n (日英)。言語設定は UnLeafConfig 経由で UnLeaf.ini に保存
-    ├── generated/strings_data.h  resources/strings/strings_{ja,en}.json から scripts/gen_strings.ps1 で生成 (46 キー)
+    ├── generated/strings_data.h  resources/strings/strings_{ja,en}.json から scripts/gen_strings.ps1 で生成 (48 キー)
     ├── log_engine.h/cpp     LogQueue / LogEngine (logThread_ ドライバ)
     ├── log_display_policy.h ライブログ表示ポリシー (表示のみの絞り込み)
     ├── ipc_client.h/cpp     Named Pipe クライアント (lock 縮小設計)
@@ -246,6 +247,7 @@ ctest --test-dir build -C Release --output-on-failure
 | v1.1.8 | **Service クラッシュ修正 + ETW 孤児セッション除去 + ライブログ表示ポリシー**: ① `InitialScan` の `collectDescendants` に visited 集合を追加し、親 PID 循環による無限再帰 (スタックオーバーフロー `0xC00000FD`) を解消 (Engine_Specification §12.10)。② `ProcessMonitor::Start()` で自 PID 以外の `UnLeafProcessMonitor_*` ETW セッションを停止。③ Manager ライブログの技術的 INFO 非表示 + 既知 ETW 警告の言い換え (`log_display_policy.h`、表示のみ)。詳細は §8・§10-B。151/151 PASS | 2026/09/27 |
 | v1.1.9 | **Manager のみ (Service エンジン無変更)**: ① ライブログで DEBUG が表示されない不具合を修正 (`log_display_policy.h`、DEBUG 常時表示)。② ライブログラベルを言語追従化 (`lbl_live_log`)。③ 言語設定を `manager_language.txt` から `UnLeaf.ini [Manager] Language=` に一本化 (`UnLeafConfig::Get/SetManagerLanguage`、既存ユーザーは初回起動時に自動移行、キー/値は大文字小文字非依存、ウィンドウ位置ブロックとの間に空行)。④ `resources/version.h` 新設で FILEVERSION `1.0.0.0` 固定バグを解消 (§10-C)。151/151 PASS | 2026/10/01 |
 | 未リリース ① | **設定ファイルの保存と読み込みの安全性** (`68d4e1a`。`config.h/cpp`・`file_utils.h/cpp` 新設・`engine_core.h/cpp`・`ipc_server.cpp`・Manager): ① 一時ファイル + ハンドル経由のリネームによるアトミックな保存 (DACL 維持、Manager と Service の保存は `Global\UnLeafConfigSave` で直列化)。② 書き込み中は読まずに再試行、読めなければ前の設定を保つ。③ 読めない (UTF-16 を含む)・見出しが壊れた・コメント以外に不正な UTF-8 がある INI では保存を止める (後の 2 つは従来どおり設定を反映)。更新時刻が変わらない直し方でも自動で再開する。④ `CMD_SET_LOG_ENABLED` は `LogEnabled` の行だけを書く。⑤ 変更監視の失敗で制御ループが止まらない (`configPlaceholderEvent_`)、監視にファイル名の変更を追加。⑥ 旧 JSON は nlohmann/json で厳密に解析し、旧 `UnLeaf.json`・`manager_language.txt` は削除しない。⑦ Manager は保存・読み込みの失敗を表示し、対象の変更は保存できなければ元に戻す (文字列キー 44 → 46)。Gate1・Gate2 とも 3 往復で PASS。Release ビルド警告ゼロ・200/200 PASS | 2026/11/30 |
+| 未リリース ② | **登録名の検証** (`1aa0eec`。`types.h`・`config.h/cpp`・`registry_manager.h/cpp`・Manager): ① ASCII だけの名前に空白と記号を許す (`notepad++.exe` などが Service の読み込みで捨てられていた)。非 ASCII を含む名前は従来どおり。② すべての対象に INI で読み戻せる条件 (`IsIniSafeTargetKey`) を課し、パスは禁止文字を検査 (`\\?\` 系の接頭辞は引き続き有効)。③ `AddTarget` が `AddTargetResult` を返し、読み込みと同じ規則で検査 (パスの重要プロセスはファイル名で判定)。Manager は結果ごとにメッセージ (文字列キー 46 → 48)。④ Manager の入力欄と一覧の固定長配列 (255 文字での切り詰め、長いパスでのあふれ、「(disabled)」の取り違え) を解消。⑤ UTF-8 として正しくない対象を適用しない。旧 JSON に INI で表せない名前があれば移行しない。⑥ 保存を止めた理由をログに残し、Manager はロガーを設定より先に初期化。⑦ マニフェストの PowerThrottle の行を、`=` を含むパスやファイル名でも正しく分け、読み戻せない組はレジストリに書かない。Gate1 は 3 往復で PASS、Gate2 は 3 往復で合意不成立 (残りは公開仕様書の文言 1 件で、Claude も同意) → ユーザーの判断で文言を直して 4 回目で PASS。Release ビルド警告ゼロ・223/223 PASS | 2026/11/30 |
 
 ---
 
@@ -366,7 +368,7 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 
 | 項目 | 現状 |
 |------|------|
-| UI 文字列の外部化 | JSON 原本 → ビルド時に C++ ヘッダへ埋め込み (実行時ファイル I/O なし)。日英 2 言語・46 キー (`strings_{ja,en}.json` → `scripts/gen_strings.ps1` → `generated/strings_data.h`) |
+| UI 文字列の外部化 | JSON 原本 → ビルド時に C++ ヘッダへ埋め込み (実行時ファイル I/O なし)。日英 2 言語・48 キー (`strings_{ja,en}.json` → `scripts/gen_strings.ps1` → `generated/strings_data.h`) |
 | レイアウト完全固定 | 言語切替で座標・サイズが一切変わらない。`ComputeLayoutMetrics`/`MeasureButtons` は言語非依存の固定リファレンスフォントで計測。対象 `LISTBOX` に `LBS_NOINTEGRALHEIGHT` |
 | 言語追従フォント | 5 つのオーナードローボタン (`fonts_.btnFit`) のみ。英語は Bahnschrift → Segoe UI Variable Display → Segoe UI。サイズ上限は元の `fonts_.sm` と同じで、はみ出す場合のみ縮小するセーフティネット方式 (「最大化」はしない)。対象ラベル・ステータス・ライブログ全般は常に Yu Gothic UI 固定 |
 | ライブログ | 表示エリア (列見出し・トグル・コンテキストメニュー・ログ本文・フォント) は翻訳・フォント切替とも対象外 (英語固定)。ただしラベル「ライブログ:」/「Live Log:」は v1.1.9 から言語に追従 |
@@ -395,8 +397,8 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 | 報告 | 計画と完了報告の末尾にレビュー結果を付ける。Codex の指摘に反論・保留したものは、1件ずつ要点と理由を載せる（ユーザーが記録を開かなくても分かるようにする） |
 | 選定理由 | Google の個人向けプランは、他社エージェントから CLI を呼ぶことを規約で認めていない。GitHub 上のレビューBotは push 後のレビューになるため、要件を満たさない |
 | 実装 | `/xreview` スキル (`.claude/skills/xreview/`。.gitignore 対象)。設計書は `.claude/plans/ThirdParty_Review_Design.md`、レビューログは `.claude/reviews/` |
-| 実績 | 2026-11-30 に本番適用を開始。最初の改修を 4 つに分け、1 つ目 (設定ファイル) は Gate1・Gate2 とも 3 往復で PASS。指摘は Gate1 が 6 → 1 → 1 件、Gate2 が 5 → 3 → 1 件と収束し、Gate2 では UTF-16 の INI を上書きする経路など、実際の不具合を見つけた |
-| 今後 | 改修の残り 3 つ → Phase 2 (Stop フックで強制) → Phase 3 (5〜10タスク後に効果を評価)。利用条件が変わったときの扱いは設計書 §8 |
+| 実績 | 2026-11-30 に本番適用を開始。最初の改修を 4 つに分けた。1 つ目 (設定ファイル) は Gate1・Gate2 とも 3 往復で PASS (指摘は Gate1 が 6 → 1 → 1 件、Gate2 が 5 → 3 → 1 件)。Gate2 で、UTF-16 の INI を上書きする経路などの実際の不具合を見つけた。2 つ目 (登録名の検証) は Gate1 が 3 往復で PASS。Gate2 は 3 往復で合意不成立になり、ユーザーの判断で 4 回目に PASS (指摘は 5 → 3 → 2 → 0 件)。既存の `\\?\C:/` 形式のパスを消す経路と、`=` を含むパスでレジストリの設定を解除できない経路を見つけた |
+| 今後 | 改修の残り 2 つ → Phase 2 (Stop フックで強制) → Phase 3 (5〜10タスク後に効果を評価)。利用条件が変わったときの扱いは設計書 §8 |
 
 ### 10-E. バックログ
 
@@ -406,8 +408,6 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 | ThemePalette 構造体への `clr*_` 集約 | 低 | C | RGB 重複解消済み (§8.28)。テーマ切替の要望が出るまで保留 |
 | 内蔵ダンプ機能 (`crash_handler`) の廃止検討 | 低 | C | ダンプが 0 バイトになる問題あり。当面は WER LocalDumps を推奨して維持。別タスク (未着手) |
 | `docs/UI_RULES.md` のヘッダ・内容確認 | 低 | A | v1.1.7 の多言語化・メニューバーの反映要否が未確認 |
-| 保存を止めた理由をログに残す | 低 | A | ① の Gate2 で保留した minor。`Save()` の「Save skipped」のログが理由 (読めない・見出し・文字コード) を区別しない。Manager は設定をロガーより先に初期化するため、起動時の原因のログが残らない。改修の ② (登録名の検証) と合わせて扱う |
-
 フェーズ定義:
 - Phase A: 安全性・保守性強化 (コード変更小・リスク低)
 - Phase B: テスト可能性向上 (関数抽出 + テストコード追加)
