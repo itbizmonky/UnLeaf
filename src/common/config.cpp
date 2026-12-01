@@ -1004,9 +1004,9 @@ AddTargetResult UnLeafConfig::AddTarget(const std::wstring& name) {
     CSLockGuard lock(cs_);
 
     // Check if already exists
-    std::wstring lowerName = ToLower(name);
+    std::wstring lowerName = FoldCase(name);
     for (const auto& target : targets_) {
-        if (ToLower(target.name) == lowerName) {
+        if (FoldCase(target.name) == lowerName) {
             return AddTargetResult::Duplicate;
         }
     }
@@ -1018,10 +1018,10 @@ AddTargetResult UnLeafConfig::AddTarget(const std::wstring& name) {
 bool UnLeafConfig::RemoveTarget(const std::wstring& name) {
     CSLockGuard lock(cs_);
 
-    std::wstring lowerName = ToLower(name);
+    std::wstring lowerName = FoldCase(name);
     auto it = std::remove_if(targets_.begin(), targets_.end(),
         [&lowerName](const TargetProcess& t) {
-            return ToLower(t.name) == lowerName;
+            return FoldCase(t.name) == lowerName;
         });
 
     if (it != targets_.end()) {
@@ -1034,9 +1034,9 @@ bool UnLeafConfig::RemoveTarget(const std::wstring& name) {
 bool UnLeafConfig::IsTargetEnabled(const std::wstring& name) const {
     CSLockGuard lock(cs_);
 
-    std::wstring lowerName = ToLower(name);
+    std::wstring lowerName = FoldCase(name);
     for (const auto& target : targets_) {
-        if (ToLower(target.name) == lowerName) {
+        if (FoldCase(target.name) == lowerName) {
             return target.enabled;
         }
     }
@@ -1046,9 +1046,9 @@ bool UnLeafConfig::IsTargetEnabled(const std::wstring& name) const {
 bool UnLeafConfig::SetTargetEnabled(const std::wstring& name, bool enabled) {
     CSLockGuard lock(cs_);
 
-    std::wstring lowerName = ToLower(name);
+    std::wstring lowerName = FoldCase(name);
     for (auto& target : targets_) {
-        if (ToLower(target.name) == lowerName) {
+        if (FoldCase(target.name) == lowerName) {
             target.enabled = enabled;
             return true;
         }

@@ -1,5 +1,5 @@
 // UnLeaf Unit Tests - types.h utility functions
-// Tests: ToLower, IsValidProcessName, IsCriticalProcess, GetCriticalProcesses
+// Tests: FoldCase, IsValidProcessName, IsCriticalProcess, GetCriticalProcesses
 
 #include <gtest/gtest.h>
 #include "common/types.h"
@@ -8,27 +8,102 @@
 using namespace unleaf;
 
 // ============================================================
-// ToLowerTest
+// FoldCaseTest
 // ============================================================
 
-TEST(ToLowerTest, EmptyString) {
-    EXPECT_EQ(ToLower(L""), L"");
+TEST(FoldCaseTest, EmptyString) {
+    EXPECT_EQ(FoldCase(L""), L"");
 }
 
-TEST(ToLowerTest, AllLowercase) {
-    EXPECT_EQ(ToLower(L"notepad.exe"), L"notepad.exe");
+TEST(FoldCaseTest, AllLowercase) {
+    EXPECT_EQ(FoldCase(L"notepad.exe"), L"notepad.exe");
 }
 
-TEST(ToLowerTest, AllUppercase) {
-    EXPECT_EQ(ToLower(L"NOTEPAD.EXE"), L"notepad.exe");
+TEST(FoldCaseTest, AllUppercase) {
+    EXPECT_EQ(FoldCase(L"NOTEPAD.EXE"), L"notepad.exe");
 }
 
-TEST(ToLowerTest, MixedCase) {
-    EXPECT_EQ(ToLower(L"NotePad.Exe"), L"notepad.exe");
+TEST(FoldCaseTest, MixedCase) {
+    EXPECT_EQ(FoldCase(L"NotePad.Exe"), L"notepad.exe");
 }
 
-TEST(ToLowerTest, NonAlphabetic) {
-    EXPECT_EQ(ToLower(L"app_123-v2.exe"), L"app_123-v2.exe");
+TEST(FoldCaseTest, NonAlphabetic) {
+    EXPECT_EQ(FoldCase(L"app_123-v2.exe"), L"app_123-v2.exe");
+}
+
+// Names are the same exactly when the registry treats them as the same key (the exhaustive
+// comparison with the real registry is in test_registry_manager.cpp).
+TEST(FoldCaseTest, NonAsciiLettersFoldTogether) {
+    EXPECT_EQ(FoldCase(L"\u00C4pp.exe"), FoldCase(L"\u00E4pp.exe"));            // Ä / ä
+    EXPECT_EQ(FoldCase(L"\u0416.exe"), FoldCase(L"\u0436.exe"));                // Ж / ж
+    EXPECT_EQ(FoldCase(L"\u00C9.exe"), FoldCase(L"\u00E9.exe"));                // É / é
+    EXPECT_EQ(FoldCase(L"\u03A3.exe"), FoldCase(L"\u03C3.exe"));                // Σ / σ
+}
+
+TEST(FoldCaseTest, AsciiStaysLowerCaseAndOthersAreNotMixedIn) {
+    EXPECT_EQ(FoldCase(L"ABC.EXE"), L"abc.exe");
+    // The OS table (the one the registry uses) keeps these apart, so FoldCase does too
+    EXPECT_NE(FoldCase(L"\u017F.exe"), FoldCase(L"s.exe"));                     // LONG S / s
+    EXPECT_NE(FoldCase(L"\u03C2.exe"), FoldCase(L"\u03C3.exe"));                // final sigma / sigma
+    EXPECT_NE(FoldCase(L"\u212A.exe"), FoldCase(L"k.exe"));                     // KELVIN SIGN is its own letter
+    EXPECT_EQ(FoldCase(L"\u30C6\u30B9\u30C8.exe"), L"\u30C6\u30B9\u30C8.exe");  // no case: unchanged
+}
+
+TEST(FoldCaseTest, SurrogatePairsAreLeftAlone) {
+    // The registry compares UTF-16 code units: the two halves of a pair are not case folded
+    const std::wstring upper = L"\xD801\xDC00.exe";   // U+10400 DESERET CAPITAL LETTER LONG I
+    const std::wstring lower = L"\xD801\xDC28.exe";   // U+10428 DESERET SMALL LETTER LONG I
+    EXPECT_EQ(FoldCase(upper), upper);
+    EXPECT_NE(FoldCase(upper), FoldCase(lower));
+}
+
+// The engine looks up a path target by its file name (from CanonicalizePath) with the folded
+// process name: both sides must give the same spelling.
+TEST(FoldCaseTest, CanonicalPathFileNameMatchesTheFoldedProcessName) {
+    const std::wstring canon = CanonicalizePath(L"C:\\Apps\\\u00C4pp.exe");
+    EXPECT_EQ(ExtractFileName(canon), FoldCase(L"\u00E4pp.exe"));
+    EXPECT_EQ(ExtractFileName(canon), FoldCase(L"\u00C4PP.EXE"));
+}
+
+TEST(FoldCaseTest, PathsDifferingOnlyByNonAsciiCaseCanonicalizeEqual) {
+    EXPECT_EQ(CanonicalizePath(L"C:\\\u00C4rger\\app.exe"), CanonicalizePath(L"c:\\\u00E4rger\\APP.exe"));
+    EXPECT_EQ(NormalizePath(L"C:\\\u00C4rger\\app.exe"), NormalizePath(L"c:\\\u00E4rger\\APP.exe"));
+}
+
+// ============================================================
+// ResolveFinalPathTest
+// ============================================================
+
+// A registered path that goes through a junction: a process reports the real path
+TEST(ResolveFinalPathTest, ResolvesAJunctionToTheRealFile) {
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring base = std::wstring(tmp) + L"UnLeafFinalPathTest_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring real = base + L"\\real";
+    const std::wstring link = base + L"\\link";
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(real.c_str(), nullptr);
+    HANDLE f = CreateFileW((real + L"\\app.exe").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(f, INVALID_HANDLE_VALUE);
+    CloseHandle(f);
+
+    const std::wstring cmd = L"cmd /c mklink /J \"" + link + L"\" \"" + real + L"\" >nul 2>&1";
+    const int rc = _wsystem(cmd.c_str());
+
+    if (rc == 0) {
+        const std::wstring viaLink = ResolveFinalPath(link + L"\\app.exe");
+        const std::wstring direct = ResolveFinalPath(real + L"\\app.exe");
+        EXPECT_FALSE(direct.empty());
+        EXPECT_EQ(viaLink, direct);                                       // same real path
+        EXPECT_NE(CanonicalizePath(link + L"\\app.exe"), viaLink);         // the registered spelling differs
+        RemoveDirectoryW(link.c_str());                                    // only the junction itself
+    }
+    EXPECT_EQ(ResolveFinalPath(base + L"\\missing.exe"), L"");
+    DeleteFileW((real + L"\\app.exe").c_str());
+    RemoveDirectoryW(real.c_str());
+    RemoveDirectoryW(base.c_str());
+    if (rc != 0) GTEST_SKIP() << "mklink /J is not available here";
 }
 
 // ============================================================
@@ -109,9 +184,19 @@ TEST(IsValidProcessNameTest, NonAsciiLettersStillAccepted) {
 }
 
 // Symbols are not widened for names that contain non-ASCII characters (yet)
-TEST(IsValidProcessNameTest, NonAsciiWithNewSymbolsRejected) {
-    EXPECT_FALSE(IsValidProcessName(L"テスト (x64).exe"));  // テスト (x64).exe
-    EXPECT_FALSE(IsValidProcessName(L"Ä+app.exe"));                // Ä+app.exe
+// The ASCII symbols are accepted in names with non-ASCII letters too (the registry manifest
+// stores any name now)
+TEST(IsValidProcessNameTest, NonAsciiWithNewSymbolsAccepted) {
+    EXPECT_TRUE(IsValidProcessName(L"テスト (x64).exe"));  // テスト (x64).exe
+    EXPECT_TRUE(IsValidProcessName(L"Ä+app.exe"));                // Ä+app.exe
+    EXPECT_TRUE(IsValidProcessName(L"Ä[1].exe"));                 // Ä[1].exe
+}
+
+TEST(IsValidProcessNameTest, NonAsciiWithBlockedCharsStillRejected) {
+    EXPECT_FALSE(IsValidProcessName(L"[テスト].exe"));    // leading '[' (INI header)
+    EXPECT_FALSE(IsValidProcessName(L"テ=スト.exe"));          // '='
+    EXPECT_FALSE(IsValidProcessName(L"テ:スト.exe"));          // ':'
+    EXPECT_FALSE(IsValidProcessName(L"テスト \x01.exe"));     // control character (literal)
 }
 
 TEST(IsValidProcessNameTest, FileNameIllegalCharsRejected) {
@@ -417,7 +502,7 @@ TEST(PowerThrottleManifestLineTest, WrittenPairsReadBackUnchanged) {
                               L"c:\\a=b\\c=d\\x=y=z.exe",
                               L"\\\\server\\share=1\\app.exe" }) {
         const std::wstring fullPath = p;
-        const std::wstring lowerName = ToLower(fullPath.substr(fullPath.find_last_of(L'\\') + 1));
+        const std::wstring lowerName = FoldCase(fullPath.substr(fullPath.find_last_of(L'\\') + 1));
         std::wstring path;
         std::wstring name;
         ASSERT_TRUE(SplitPowerThrottleManifestLine(fullPath + L"=" + lowerName, path, name)) << p;

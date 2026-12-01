@@ -1211,7 +1211,7 @@ void EngineCore::HandleSafetyNetCheck() {
         if (resolved.empty()) continue;  // retry on next SafetyNet cycle (10s)
 
         if (!RegistryPolicyManager::Instance().HasPolicy(resolved)) {
-            std::wstring lowerName = ToLower(info.name);
+            std::wstring lowerName = FoldCase(info.name);
             RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolved);
             LOG_INFO(L"[REGISTRY] SafetyNet policy recovery: " + lowerName + L" path=" + resolved);
         }
@@ -1222,6 +1222,33 @@ void EngineCore::HandleSafetyNetCheck() {
             if (it != trackedProcesses_.end()) {
                 it->second->fullPath = resolved;
                 it->second->needsPolicyRetry = false;
+            }
+        }
+    }
+
+    // The registry checks below run whether or not any process is tracked: they also retry
+    // removals that failed after the last target was taken out of the config.
+    // §9.14-B: PendingRemoval overflow → immediate VerifyAndRepair
+    // overflow flag は EnqueuePendingRemoval がセット → SafetyNet 10秒以内に即発火
+    if (RegistryPolicyManager::Instance().ConsumePendingOverflowFlag()) {
+        if (verifyRunning_.exchange(1, std::memory_order_acquire) == 0) {
+            ULONGLONG now = GetTickCount64();
+            lastPolicyVerifyTime_ = now;
+            LOG_INFO(L"[SAFETY] PendingRemoval overflow — VerifyAndRepair immediate");
+            RegistryPolicyManager::Instance().VerifyAndRepair();
+            verifyRunning_.store(0, std::memory_order_release);
+        }
+    }
+
+    // Registry policy integrity verification (30min periodic)
+    {
+        constexpr ULONGLONG POLICY_VERIFY_INTERVAL_MS = 30ULL * 60 * 1000;
+        ULONGLONG now = GetTickCount64();
+        if (now - lastPolicyVerifyTime_ >= POLICY_VERIFY_INTERVAL_MS) {
+            if (verifyRunning_.exchange(1, std::memory_order_acquire) == 0) {
+                lastPolicyVerifyTime_ = now;
+                RegistryPolicyManager::Instance().VerifyAndRepair();
+                verifyRunning_.store(0, std::memory_order_release);
             }
         }
     }
@@ -1248,31 +1275,6 @@ void EngineCore::HandleSafetyNetCheck() {
             LOG_INFO(L"[PMR] HandleSafetyNetCheck fallback detected");
         }
 #endif
-    }
-
-    // §9.14-B: PendingRemoval overflow → immediate VerifyAndRepair
-    // overflow flag は EnqueuePendingRemoval がセット → SafetyNet 10秒以内に即発火
-    if (RegistryPolicyManager::Instance().ConsumePendingOverflowFlag()) {
-        if (verifyRunning_.exchange(1, std::memory_order_acquire) == 0) {
-            ULONGLONG now = GetTickCount64();
-            lastPolicyVerifyTime_ = now;
-            LOG_INFO(L"[SAFETY] PendingRemoval overflow — VerifyAndRepair immediate");
-            RegistryPolicyManager::Instance().VerifyAndRepair();
-            verifyRunning_.store(0, std::memory_order_release);
-        }
-    }
-
-    // Registry policy integrity verification (30min periodic)
-    {
-        constexpr ULONGLONG POLICY_VERIFY_INTERVAL_MS = 30ULL * 60 * 1000;
-        ULONGLONG now = GetTickCount64();
-        if (now - lastPolicyVerifyTime_ >= POLICY_VERIFY_INTERVAL_MS) {
-            if (verifyRunning_.exchange(1, std::memory_order_acquire) == 0) {
-                lastPolicyVerifyTime_ = now;
-                RegistryPolicyManager::Instance().VerifyAndRepair();
-                verifyRunning_.store(0, std::memory_order_release);
-            }
-        }
     }
 
     // §9.14-E: SafetyNet missed-target scan trigger
@@ -1391,7 +1393,7 @@ bool EngineCore::HasAnyTargetRunning() const {
 
     do {
         if (IsCriticalProcess(pe.szExeFile)) continue;
-        std::wstring lowerName = ToLower(pe.szExeFile);
+        std::wstring lowerName = FoldCase(pe.szExeFile);
         if (localNames.count(lowerName) > 0 ||
             localPathFileNames.count(lowerName) > 0) {
             return true;
@@ -1406,7 +1408,7 @@ bool EngineCore::TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName) {
     if (!exeName || !*exeName) return false;
     if (IsCriticalProcess(exeName)) return false;
 
-    std::wstring lowerName = ToLower(exeName);
+    std::wstring lowerName = FoldCase(exeName);
     bool isNameTarget   = false;
     bool maybePathTarget = false;
     {
@@ -2754,7 +2756,7 @@ void EngineCore::InitialScanForDegradedMode() {
             if (IsTracked(pid)) continue;
             if (IsCriticalProcess(name)) continue;
 
-            std::wstring lowerName = ToLower(name);
+            std::wstring lowerName = FoldCase(name);
             bool isNameTarget = (localNameTargets.count(lowerName) > 0);
             bool isChild = IsTrackedParent(parentPid);
 
@@ -2839,7 +2841,7 @@ void EngineCore::InitialScan() {
 
     // Phase A: name-based scan (unchanged behavior)
     for (const auto& [pid, info] : processMap) {
-        std::wstring lowerName = ToLower(info.name);
+        std::wstring lowerName = FoldCase(info.name);
 
         if (localNameTargets.find(lowerName) != localNameTargets.end()) {
             if (!IsCriticalProcess(info.name) && !IsTracked(pid)) {
@@ -2864,9 +2866,9 @@ void EngineCore::InitialScan() {
             if (IsTracked(pid)) continue;
             if (IsCriticalProcess(info.name)) continue;
             // Skip processes already matched by name
-            if (localNameTargets.count(ToLower(info.name))) continue;
+            if (localNameTargets.count(FoldCase(info.name))) continue;
             // Pre-filter: skip if exe name not in any path target
-            if (localPathFileNames.count(ToLower(info.name)) == 0) continue;
+            if (localPathFileNames.count(FoldCase(info.name)) == 0) continue;
 
             // Open with full permissions needed for optimization
             DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
@@ -2977,7 +2979,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
     //   unconditionally on first detection — HasPolicy would always be false but we make intent explicit.
     // - path-based target: proactive applied full policy when file existed; fallback via HasPolicy check.
     {
-        std::wstring lowerName = ToLower(name);
+        std::wstring lowerName = FoldCase(name);
         bool isNameOnlyTarget = false;
         {
             CSLockGuard lock(targetCs_);
@@ -3353,7 +3355,7 @@ bool EngineCore::IsTracked(DWORD pid) const {
 
 bool EngineCore::IsTargetName(const std::wstring& name) const {
     CSLockGuard lock(targetCs_);
-    return engine_logic::IsTargetProcess(ToLower(name), targetNameSet_);
+    return engine_logic::IsTargetProcess(FoldCase(name), targetNameSet_);
 }
 
 bool EngineCore::IsTargetPath(const std::wstring& fullPathLower) const {
@@ -3433,10 +3435,8 @@ std::wstring EngineCore::ResolveProcessPath(HANDLE hProcess) const {
         result = result.substr(4);
     }
 
-    // Lowercase
-    for (auto& ch : result) ch = towlower(ch);
-
-    return result;
+    // Fold case the way the registry compares names (see FoldCase)
+    return FoldCase(result);
 }
 
 void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {
@@ -3465,7 +3465,7 @@ void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {
         // 異なるパスを返す場合のフォールバック。
         // ファイル名が pathTargetFileNames_ に含まれていれば続行。
         // HasPolicy fallback in ApplyOptimizationWithHandle が正しいパスで PT を作成する。
-        std::wstring lowerName = ToLower(name);
+        std::wstring lowerName = FoldCase(name);
         bool fileNameMatch = false;
         {
             CSLockGuard lock(targetCs_);
@@ -3514,7 +3514,7 @@ void EngineCore::RefreshTargetSet() {
                     pathEntries.push_back(std::move(e));
                 }
             } else {
-                nameEntries.push_back(ToLower(target.name));
+                nameEntries.push_back(FoldCase(target.name));
             }
         }
     }
@@ -3541,6 +3541,7 @@ void EngineCore::ApplyProactivePolicies() {
 
     std::set<std::wstring> desiredNames;
     std::set<std::wstring> desiredPaths;
+    std::set<std::wstring> desiredNameTargets;   // name-only targets (they cover every path of that name)
 
     for (const auto& target : targets) {
         if (!target.enabled) continue;
@@ -3554,7 +3555,7 @@ void EngineCore::ApplyProactivePolicies() {
             }
 
             std::wstring exeName = ExtractFileName(resolved);
-            std::wstring lowerName = ToLower(exeName);
+            std::wstring lowerName = FoldCase(exeName);
 
             if (FileExistsW(resolved)) {
                 // File exists: apply full policy (IFEO + PowerThrottle)
@@ -3563,24 +3564,33 @@ void EngineCore::ApplyProactivePolicies() {
                 // per executable name. Path-specific differentiation is handled by PowerThrottle only.
                 RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolved);
                 desiredPaths.insert(resolved);
+                // When the registered path goes through a junction or a symbolic link, a process
+                // of this target reports the real path, and its PowerThrottling record (applied
+                // when the process is detected) belongs to the target too.
+                const std::wstring realPath = ResolveFinalPath(resolved);
+                if (!realPath.empty() && realPath != resolved) {
+                    desiredPaths.insert(realPath);
+                }
             } else {
                 // File does not exist (not yet installed, portable app not plugged in, etc.)
                 // Apply IFEO only — PowerThrottle requires a valid path in registry.
                 // Full policy will be applied via ETW fallback (修正③) when the process starts.
                 RegistryPolicyManager::Instance().ApplyIFEOOnly(lowerName);
                 LOG_ALERT(L"[REGISTRY] Proactive: file not found, IFEO only: " + resolved);
+                desiredPaths.insert(resolved);   // still configured: keep an earlier PowerThrottle record
             }
             desiredNames.insert(lowerName);
         } else {
             // Name-only target: apply IFEO only (no path for PowerThrottle)
-            std::wstring lowerName = ToLower(target.name);
+            std::wstring lowerName = FoldCase(target.name);
             RegistryPolicyManager::Instance().ApplyIFEOOnly(lowerName);
             desiredNames.insert(lowerName);
+            desiredNameTargets.insert(lowerName);
         }
     }
 
     // Reconcile: remove policies no longer in config
-    RegistryPolicyManager::Instance().ReconcileWithConfig(desiredNames, desiredPaths);
+    RegistryPolicyManager::Instance().ReconcileWithConfig(desiredNames, desiredPaths, desiredNameTargets);
 
     wchar_t buf[128];
     swprintf_s(buf, L"[REGISTRY] Proactive policies applied: %zu names + %zu paths",
@@ -3627,7 +3637,7 @@ void EngineCore::CleanupRemovedTargets() {
                     if (!pathMatch) shouldRemove = true;
                 } else {
                     // No resolved path or no path targets: fall back to name match
-                    std::wstring lowerName = ToLower(tp->name);
+                    std::wstring lowerName = FoldCase(tp->name);
                     if (localNameTargets.find(lowerName) == localNameTargets.end()) {
                         shouldRemove = true;
                     }

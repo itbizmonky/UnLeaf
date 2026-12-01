@@ -336,3 +336,88 @@ TEST_F(FileUtilsTest, ReadTooLargeFails) {
     EXPECT_EQ(err, static_cast<DWORD>(ERROR_FILE_TOO_LARGE));
     EXPECT_TRUE(out.empty());
 }
+
+// --- Protected DACL option, security info of a read file, volume ACL support ---
+
+TEST_F(FileUtilsTest, WriteWithProtectedDaclSetsExactlyThatDacl) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+    const std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")";
+
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "secret", false, nullptr, sddl.c_str()),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "secret");
+    const std::wstring dacl = DaclSddl(file_);
+    EXPECT_NE(dacl.find(L"D:P"), std::wstring::npos) << dacl;
+    EXPECT_NE(dacl.find(L"(A;;FA;;;SY)"), std::wstring::npos) << dacl;
+    EXPECT_NE(dacl.find(L"(A;;FA;;;BA)"), std::wstring::npos) << dacl;
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, ProtectedDaclReplacesALooseDaclOfTheOldFile) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+    WriteRaw(file_, "old");
+    ASSERT_TRUE(SetProtectedDacl(file_, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")(A;;FRFW;;;WD)"));
+    ASSERT_NE(DaclSddl(file_).find(L";;;WD)"), std::wstring::npos);
+
+    const std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")";
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "new", false, nullptr, sddl.c_str()),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "new");
+    EXPECT_EQ(DaclSddl(file_).find(L";;;WD)"), std::wstring::npos);   // Everyone is gone
+}
+
+TEST_F(FileUtilsTest, ProtectedDaclThatCannotBeAppliedFailsAndKeepsTheOldFile) {
+    WriteRaw(file_, "keep");
+    // Not a valid SDDL string
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "x", false, nullptr, L"not sddl"),
+              AtomicWriteResult::Failed);
+    EXPECT_EQ(ReadAll(file_), "keep");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, ReadReportsOwnerAndDaclOfTheFileRead) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    const std::wstring user = CurrentUserSid();
+    const std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")";
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "data", false, nullptr, sddl.c_str()),
+              AtomicWriteResult::Ok);
+
+    std::string out;
+    FileSecurityInfo sec;
+    ASSERT_EQ(ReadWholeFile(file_.wstring(), 1024, out, nullptr, &sec), ReadFileResult::Ok);
+    EXPECT_EQ(out, "data");
+    EXPECT_TRUE(sec.aclsSupported);
+    ASSERT_TRUE(sec.valid);
+    EXPECT_FALSE(sec.ownerSid.empty());
+    EXPECT_TRUE(sec.daclPresent);
+    EXPECT_TRUE(sec.daclProtected);
+    ASSERT_EQ(sec.aces.size(), 3u);
+    for (const FileAceInfo& ace : sec.aces) {
+        EXPECT_EQ(ace.type, ACCESS_ALLOWED_ACE_TYPE);
+        EXPECT_EQ(ace.flags, 0);
+        EXPECT_EQ(ace.mask & FILE_ALL_ACCESS, static_cast<DWORD>(FILE_ALL_ACCESS));
+    }
+}
+
+TEST_F(FileUtilsTest, VolumeOfTheTempFolderKeepsAclsOrIsUnknown) {
+    const AclSupport support = VolumeAclSupport(dir_.wstring());
+    EXPECT_NE(support, AclSupport::Unknown);
+    EXPECT_EQ(VolumeAclSupport((dir_ / L"missing").wstring()), AclSupport::Unknown);
+}
+
+TEST_F(FileUtilsTest, FlushRenameOptionStillWritesTheFileAndLeavesNoTempFile) {
+    ASSERT_TRUE(UseKnownFolderDacl(dir_));
+    const std::wstring user = CurrentUserSid();
+    const std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user + L")";
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "durable", false, nullptr, sddl.c_str(), true),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "durable");
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "again", false, nullptr, nullptr, true),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "again");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}

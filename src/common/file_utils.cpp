@@ -2,6 +2,7 @@
 
 #include "file_utils.h"
 #include <aclapi.h>
+#include <sddl.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -198,6 +199,104 @@ DWORD ReadDacl(const std::wstring& path, DaclCopy& copy, bool& noAcls) {
     return ReadHandleDacl(h.get(), copy);
 }
 
+// Gives the open temp file exactly the DACL described by `sddl`, protected (not inheriting from
+// the folder), and checks the result by reading it back.
+DWORD ApplyProtectedSddl(HANDLE temp, const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR psd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, nullptr)) {
+        return GetLastError();
+    }
+    struct LocalFreeGuard {
+        PSECURITY_DESCRIPTOR p;
+        ~LocalFreeGuard() { if (p) LocalFree(p); }
+    } guard{psd};
+
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(psd, &present, &dacl, &defaulted) || !present || dacl == nullptr) {
+        return ERROR_INVALID_ACL;
+    }
+    const DWORD err = SetSecurityInfo(temp, SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+
+    DaclCopy result;
+    const DWORD readErr = ReadHandleDacl(temp, result);
+    if (readErr != ERROR_SUCCESS) {
+        return readErr;
+    }
+    return (result.isProtected && result.dacl != nullptr &&
+            result.dacl->AceCount == dacl->AceCount) ? ERROR_SUCCESS : ERROR_INVALID_ACL;
+}
+
+// Owner, DACL and volume capability of an open file (needs READ_CONTROL).
+void ReadFileSecurity(HANDLE h, FileSecurityInfo& info) {
+    info = FileSecurityInfo{};
+
+    DWORD fsFlags = 0;
+    info.aclsSupported =
+        !GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &fsFlags, nullptr, 0) ||
+        (fsFlags & FILE_PERSISTENT_ACLS) != 0;
+    if (!info.aclsSupported) {
+        return;
+    }
+
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return;
+    }
+    struct LocalFreeGuard {
+        PSECURITY_DESCRIPTOR p;
+        ~LocalFreeGuard() { if (p) LocalFree(p); }
+    } guard{sd};
+
+    auto sidToString = [](PSID sid, std::wstring& out) {
+        LPWSTR text = nullptr;
+        if (sid == nullptr || !ConvertSidToStringSidW(sid, &text)) return false;
+        out = text;
+        LocalFree(text);
+        return true;
+    };
+
+    if (owner == nullptr || !sidToString(owner, info.ownerSid)) {
+        return;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!GetSecurityDescriptorControl(sd, &control, &revision)) {
+        return;
+    }
+    info.daclProtected = (control & SE_DACL_PROTECTED) != 0;
+    info.daclPresent = (dacl != nullptr);
+    if (dacl != nullptr) {
+        for (DWORD i = 0; i < dacl->AceCount; ++i) {
+            void* ace = nullptr;
+            if (!GetAce(dacl, i, &ace)) return;
+            const auto* header = static_cast<const ACE_HEADER*>(ace);
+            FileAceInfo item;
+            item.type = header->AceType;
+            item.flags = header->AceFlags;
+            if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace);
+                item.mask = allowed->Mask;
+                if (!sidToString(reinterpret_cast<PSID>(const_cast<DWORD*>(&allowed->SidStart)),
+                                 item.sid)) {
+                    return;
+                }
+            }
+            info.aces.push_back(std::move(item));
+        }
+    }
+    info.valid = true;
+}
+
 std::wstring MakeTempPath(const std::wstring& path) {
     static std::atomic<unsigned> counter{0};
     wchar_t suffix[64];
@@ -262,7 +361,8 @@ BOOL RenameByHandle(HANDLE h, const std::wstring& target, bool replace) {
 } // anonymous namespace
 
 AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::string& bytes,
-                                      bool createOnly, DWORD* lastError) {
+                                      bool createOnly, DWORD* lastError,
+                                      const wchar_t* protectedDaclSddl, bool flushRename) {
     auto fail = [lastError](DWORD err) {
         if (lastError) *lastError = (err != ERROR_SUCCESS) ? err : ERROR_GEN_FAILURE;
         return AtomicWriteResult::Failed;
@@ -272,10 +372,11 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
         return fail(ERROR_INVALID_NAME);
     }
 
-    // Keep the existing file's DACL so that a replace never loosens its permissions.
+    // Keep the existing file's DACL so that a replace never loosens its permissions
+    // (unless the caller asks for a specific protected DACL).
     DaclCopy dacl;
     bool haveDacl = false;
-    if (!createOnly) {
+    if (!createOnly && protectedDaclSddl == nullptr) {
         bool noAcls = false;
         const DWORD err = ReadDacl(path, dacl, noAcls);
         if (err == ERROR_SUCCESS) {
@@ -315,6 +416,12 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
             return abandon(err);
         }
     }
+    if (protectedDaclSddl != nullptr) {
+        const DWORD err = ApplyProtectedSddl(temp.get(), protectedDaclSddl);
+        if (err != ERROR_SUCCESS) {
+            return abandon(err);
+        }
+    }
 
     size_t offset = 0;
     while (offset < bytes.size()) {
@@ -334,7 +441,11 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
 
     for (int attempt = 1; ; ++attempt) {
         if (RenameByHandle(temp.get(), path, !createOnly)) {
-            return AtomicWriteResult::Ok;   // `temp` now refers to `path`; closed on return
+            // `temp` now refers to `path`
+            if (flushRename && !FlushFileBuffers(temp.get())) {
+                return fail(GetLastError());   // replaced, but not known to be on disk
+            }
+            return AtomicWriteResult::Ok;   // closed on return
         }
         const DWORD err = GetLastError();
         if (createOnly && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
@@ -349,8 +460,55 @@ AtomicWriteResult WriteFileAtomically(const std::wstring& path, const std::strin
     }
 }
 
+std::set<std::wstring> WriterSidsOf(const FileSecurityInfo& security) {
+    // FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER |
+    // GENERIC_WRITE | GENERIC_ALL: what changes the content, or lets the holder get to it.
+    // (Extended attributes and attributes alone do not change the content.)
+    constexpr DWORD kWriteRights = 0x2 | 0x4 | 0x10000 | 0x40000 | 0x80000 | 0x40000000 | 0x10000000;
+    std::set<std::wstring> sids;
+    if (!security.daclPresent) {
+        sids.insert(L"S-1-1-0");
+        return sids;
+    }
+    for (const FileAceInfo& ace : security.aces) {
+        if (ace.type == ACCESS_ALLOWED_ACE_TYPE && (ace.mask & kWriteRights) != 0) {
+            sids.insert(ace.sid);
+        }
+    }
+    return sids;
+}
+
+bool WriterSids(const std::wstring& path, std::set<std::wstring>& sids) {
+    sids.clear();
+    ScopedHandle h = MakeScopedHandle(CreateFileW(
+        path.c_str(), READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h) return false;
+    FileSecurityInfo info;
+    ReadFileSecurity(h.get(), info);
+    if (!info.valid) return false;
+    sids = WriterSidsOf(info);
+    return true;
+}
+
+AclSupport VolumeAclSupport(const std::wstring& dirPath) {
+    ScopedHandle h = MakeScopedHandle(CreateFileW(
+        dirPath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (!h) {
+        return AclSupport::Unknown;
+    }
+    DWORD fsFlags = 0;
+    if (!GetVolumeInformationByHandleW(h.get(), nullptr, 0, nullptr, nullptr, &fsFlags, nullptr, 0)) {
+        return AclSupport::Unknown;
+    }
+    return (fsFlags & FILE_PERSISTENT_ACLS) != 0 ? AclSupport::Yes : AclSupport::No;
+}
+
 ReadFileResult ReadWholeFile(const std::wstring& path, size_t maxBytes, std::string& out,
-                             DWORD* lastError) {
+                             DWORD* lastError, FileSecurityInfo* security) {
     auto finish = [lastError](ReadFileResult r, DWORD err) {
         if (lastError) *lastError = err;
         return r;
@@ -402,6 +560,9 @@ ReadFileResult ReadWholeFile(const std::wstring& path, size_t maxBytes, std::str
         offset += got;
     }
 
+    if (security != nullptr) {
+        ReadFileSecurity(h.get(), *security);
+    }
     out.swap(buf);
     return finish(ReadFileResult::Ok, ERROR_SUCCESS);
 }

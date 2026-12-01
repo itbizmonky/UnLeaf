@@ -1171,18 +1171,18 @@ Service が INI を書くのは、新規作成と JSON の移行 (どちらも�
 
 ---
 
-## 10. RegistryPolicyManager (v5)
+## 10. RegistryPolicyManager (v6)
 
 ### 10.1 設計概要
 
-RegistryPolicyManager v5 は IFEO (exe 名単位) と PowerThrottle (パス単位) を分離管理する。同一 exe 名の複数パス (Chrome Stable + Canary 等) を独立管理可能。
+RegistryPolicyManager は IFEO (exe 名単位) と PowerThrottle (パス単位) を分離管理する。同一 exe 名の複数パス (Chrome Stable + Canary 等) を独立管理可能。レジストリを変える前に、変える場所と元の値をマニフェストに記録し (先行記録)、戻すのは UnLeaf が書いた値だけにする (§10.3、§10.7)。
 
 **設計契約**:
 - EngineCore が `CanonicalizePath()` で完全正規化済みパスを生成する責務を持つ
 - RegistryPolicyManager は canonical 入力を前提とする
 - `NormalizePath()` は防御的処理（不正入力対策）としてのみ残す
 
-**ロック設計**: `policyCs_` → `manifestCs_` (この順序、逆転禁止、同時保持禁止)。`policyCs_` 保持中の I/O はゼロ。
+**ロック設計**: `policyCs_` の中の I/O はゼロ。`policyCs_` の中のコードは `manifestCs_` を取らない。`SaveManifest()` だけが、`manifestCs_` を持ったまま `policyCs_` を短く取り (スナップショット)、最後に書いた保存が常に最新の状態になるようにする (§14.3)。
 
 ### 10.2 レジストリパス
 
@@ -1207,42 +1207,86 @@ HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\
   値:   3 (HIGH)
 ```
 
+> UnLeaf が書く値は、この 2 つ (`CpuPriorityClass` と PowerThrottling のパス名の値) だけである。名前とパスの大文字小文字は、レジストリと同じ規則 (`FoldCase()`、§17.3) で同一視する。
+
 > **IFEO グローバルスコープ**: IFEO は exe 名ベースで OS レベルでグローバルに適用される。path target の IFEO は同名の別インストール先にも影響する。パス固有の差別化は PowerThrottle のみで行う。
 
-### 10.3 Per-Entry State Machine
+### 10.3 エントリの状態と所有の記録
 
-各ポリシーエントリは状態遷移を持つ:
+エントリは、IFEO (`ifeoMap_`: 名前 → エントリ) と PowerThrottle (`policyMap_`: 正規化したパス → エントリ) に分かれて、それぞれ次を持つ。
+
+| 項目 | 内容 |
+|------|------|
+| 状態 | `APPLYING` (適用の途中) / `UNCONFIRMED` (記録はあるが、この起動ではまだ値を確かめていない。マニフェストから読んだものを含む) / `COMMITTED` (値を読み戻して確認済み) |
+| 元の値 | UnLeaf が書く前にあった値 (DWORD)。なければ「なし」 |
+| 作ったキー | IFEO のみ。UnLeaf が作った `PerfOptions` (ビット 1) と親の `<exe名>` (ビット 2) |
+| removeFailed | メモリ上のみ。解除に失敗した印 (30 分ごとの `VerifyAndRepair()` が再試行する) |
 
 ```
-APPLYING → (registry write + verify) → COMMITTED
-APPLYING → (write/verify failed) → rollback (entry 削除)
+APPLYING    → (書き込みと値の確認) → COMMITTED
+APPLYING    → (失敗) → §10.7 の手順で戻す → 戻せればエントリを削除 / 戻せなければ UNCONFIRMED
+UNCONFIRMED → (適用) 現在の値が UnLeaf の値なら、記録を引き継いで COMMITTED
+                       そうでなければ、現在の値を新しい元の値にして書き込む → COMMITTED
+COMMITTED   → (設定から外れた) → §10.7 の手順 → 削除
 ```
 
-- `APPLYING`: 他スレッドからの同一パス Apply を exponential backoff で排他
-- `COMMITTED`: registry 実体が検証済み。policyMap_ に永続
+- **先行記録**: 記録の内容が変わるとき (新規、または元の値・作ったキーが変わるとき) は、レジストリを変える前にマニフェストを保存し、永続化する。保存できなければ、その場所には触れずに `false` を返す。PT と IFEO を同時に適用するときも、保存は 1 回である。記録が変わらず、現在の値が UnLeaf の値なら、保存も書き込みもせずに `COMMITTED` にする (起動時の確認の多くがこれに当たる)。
+- **元の値**: 記録がないときは、書く直前の値を元の値とする (UnLeaf が書く値と同じ値でも記録する)。`UNCONFIRMED` のときは、現在の値が UnLeaf の値なら記録を引き継ぎ (前回の書き込みが残っている)、そうでなければ現在の値を新しい元の値にする (書き込まれなかった、または、その後に他者が変えた)。現在の値が DWORD でない、または読めないときは、その側を適用しない (ALERT)。
+- **作ったキー**: IFEO の書き込みの直前に `PerfOptions` と親キーが存在しなければ、そのビットを記録する。記録のビットは消さない。
+- `ApplyPolicy()` は PT 側と IFEO 側を別々のエントリとして扱う。片方だけ成功したとき、成功した側は記録に残り (解除の対象から漏れない)、`false` を返す。失敗した側は、次の機会 (起動時の `ApplyProactivePolicies()`、同じ実行ファイルの次のプロセス検出、設定変更) に改めて適用される。IFEO 側は、PT が `COMMITTED` のとき、30 分ごとの `VerifyAndRepair()` でも再試行される。SafetyNet の再試行には乗らない。
+- 名前が 255 文字を超える (キー名の上限)、またはキー名に使えない文字を含むときは、IFEO を使わず (INFO ログ)、PT だけで成功とする。
+- `HasPolicy()`: PT が `COMMITTED` で、IFEO も `COMMITTED` (または IFEO を使わない) のときだけ `true`。`IsPolicyValid()`: 上に加えて、レジストリの値 (3 と 1) を読み戻して確かめる。`UNCONFIRMED` を `COMMITTED` と見なさない。
 
 ### 10.4 マニフェスト永続化
 
-レジストリポリシーの適用状態は `UnLeaf_policies.ini` ファイルに v5 形式で永続化する。
+マニフェスト `UnLeaf_policies.ini` は、「UnLeaf が変更したかもしれない場所と、元の値」を記録する。適用済みかどうかは書かない (起動のたびに現在の値を読んで確かめる)。
 
-```ini
-; UnLeaf Registry Policy Manifest - Auto-managed
-[IFEOPolicies]
-chrome.exe
-msedge.exe
+#### 形式 (UTF-8、先頭に BOM)
 
-[PowerThrottlePolicies]
-c:\program files\google\chrome\application\chrome.exe=chrome.exe
+```
+<BOM>; UnLeaf Registry Policy Manifest - Auto-managed. Do not edit.
+[Format]
+Version=2
+I<TAB>chrome.exe<TAB>-<TAB>3
+T<TAB>chrome.exe<TAB>2<TAB>c:\program files\google\chrome\application\chrome.exe
 ```
 
-- **クラッシュ安全性**: `SaveManifestAtomic()` — temp file 書き込み → `FlushFileBuffers` → `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` で原子的に更新
-- `stateVersion_` (monotonic atomic counter) による snapshot 整合性チェック付き
-- `[PowerThrottlePolicies]` の行 (`<パス>=<実行ファイル名>`) には、PowerThrottle の値名に使ったパスと、`ApplyPolicy()` の呼び出し元から渡された実行ファイル名 (小文字) を記録する。名前だけの対象や追跡中の子プロセスでも、実行時に解決したフルパスを書く。そのため、フォルダー名にもファイル名にも `=` が入りうる (例: `C:\Apps=Portable\helper=worker.exe=helper=worker.exe`)。
-- 読むとき (`SplitPowerThrottleManifestLine()`) は、行の末尾 (最後の `\` または `/` の後ろ) が同じ名前の繰り返し (`<名前>=<名前>`。大文字小文字は区別しない) に見えれば、中央の `=` で分ける。それ以外は最後の `=` で分ける。
-  - 通常は、名前がパスのファイル名と同じなので前者になる。この場合は、`=` を含んでいても正確に分かれる。
-  - シンボリックリンクの参照先のパスを解決した場合などは、名前とファイル名が異なりうる。その場合は後者になる。
-  - `=` が 1 つの行は、以前と同じに分かれる。
-- `ApplyPolicy()` は、書こうとする組を同じ関数で読み戻して元の組と一致する場合だけ、レジストリに書く。一致しない場合 (名前がファイル名と異なり、かつ名前に `=` を含むなど) は、何も書かずに `false` を返す。異常終了のあとに、どのプロセスも解除できない PowerThrottle の値を残さないため
+- `I` 行 (IFEO): 名前 (`FoldCase()` で畳んだもの)、元の `CpuPriorityClass` (`-` は値なし)、UnLeaf が作ったキーのビット (1 = `PerfOptions`、2 = 親キー)。
+- `T` 行 (PowerThrottle): 名前、元の値 (`-` または 10 進数)、レジストリに書く値名 (パス)。
+- 行は種類の 1 文字で始まり、区切りは TAB だけで、フィールドは切り詰めない。名前が `;` や `[` で始まっても、`=` を含んでいても、日本語でも、そのまま往復する。
+
+#### 書き込み
+
+- 保存は `WriteFileAtomically()` (§9.6.2) で、SYSTEM と Administrators だけにフルコントロールを与える、継承しない (保護された) DACL を付けて丸ごと置き換える。置き換えのあと、ハンドルのまま、名前が付いた状態でもう一度フラッシュする (`WriteFileAtomically()` の `flushRename`。リネームを永続化する)。INI の保存は、この追加のフラッシュを行わない。保存できなければ、呼び出し元はレジストリに進まない。
+- TAB・CR・LF などの制御文字や、UTF-8 に変換できない文字を含むエントリ、絶対パスでない PT の値名は、保存せず、適用しない。
+- 保存できるサイズは 4 MiB まで (読み込みと同じ上限)。超える保存は、ファイルの置き換えにも、レジストリの変更にも進まずに失敗する。
+- 保存のスナップショットは `manifestCs_` の中で取る。最後に書いた保存が常に最新になる。エントリが 1 つもなければ、ファイルを削除する。
+
+#### 読み込み
+
+- `ReadWholeFile()` (§9.6.3) で読む (書き込み中は 100 ms 間隔で最大 3 回やり直す)。ファイルがなければ空 (正常)。読み込んだエントリは `UNCONFIRMED` になる。
+- **BOM あり (新形式)**: 厳密な UTF-8 で、`[Format]` と `Version=2` があり、すべての行が解釈できて、最後の行まで改行で終わり (途中で切れていない)、フィールドに制御文字がなく、PT の値名が絶対パスのときだけ読む。
+- **BOM なし (旧形式)**: 旧版 (v1.1.9 以前) の形式 (1 バイト = 1 文字。`[IFEOPolicies]`、`[PowerThrottlePolicies]`、`[AppliedPolicies]`) を読む。旧版が出力する構造だけを受け付ける。旧形式のエントリは、「元の値なし、作ったキーなし」として扱う (今までと同じ動き。旧版が作ったキーは、解除後に空のまま残りうる)。
+  - 旧版は、`[IFEOPolicies]` と `[PowerThrottlePolicies]` の見出しを必ず両方書き (v1 の `[AppliedPolicies]` だけのファイルもある)、どの行も改行で終える。見出しがそろわない内容 (空、コメントだけ)、最後の行が改行で終わらないもの (途中で切れたもの)、名前やパスに制御文字を含むものは読まない。
+  - 旧形式のファイルには DACL の取り決めがないので、次の 2 つを調べ、満たさなければ信頼できない扱いにする。ACL のないボリュームは、所有者も DACL もないので除く。
+    - 所有者が SYSTEM か Administrators であること (一般ユーザーが作ったファイルに置き換えられていない)。
+    - 内容を書き換えられる主体 (データの書き込み、追加、削除、アクセス権の変更、所有者の取得。属性だけは含めない) が、SYSTEM・Administrators と、同じフォルダーの Service の実行ファイル (`UnLeaf_Service.exe`) の内容を書き換えられる主体の範囲に収まること。マニフェストだけが、読み込むプログラムより弱いつなぎ目にならないようにする。旧版が継承した DACL は、実行ファイルと同じ権限であることが多い (フォルダーから継承するため)。
+  - 読み込んだ旧形式は、起動の `Initialize()` で、保護された新形式に書き換える (できなければそのまま。以後は、所有者と DACL を確認できる)。
+  - 旧版は、パス指定の対象のファイル名 (`[helper].exe` など) を、名前の行としてそのまま書いた。`[IFEOPolicies]` の中の、`[` か `;` で始まり `.exe` で終わる行は、名前として読む。
+  - `[PowerThrottlePolicies]` の行の分け方 (`SplitPowerThrottleManifestLine()`) は、旧版と同じ比較規則 (ASCII だけを小文字にする) のまま。行の末尾が `<名前>=<名前>` に見えれば中央の `=` で、それ以外は最後の `=` で分ける。
+- **IFEO の名前**は、空でない、255 文字以内、`\` と制御文字を含まないこと。
+
+#### 解釈できない、または信頼できないマニフェスト
+
+次のときは、ファイルを上書きも削除もせず、記録を根拠にしたレジストリの変更を行わない (ERROR ログに理由と行番号を出す。ファイルを確認して、不要なら削除すると、次の起動で通常に戻る)。エンジン本体の EcoQoS の解除 (プロセス単位) は、今までどおり動く。
+
+- 読めない、版が違う、UTF-8 や構造が不正、旧形式が途中で切れている (見出しがそろわない、空を含む)、見出しの外に行がある、知らない見出しがある、新形式が最後の行まで改行で終わっていない、BOM を失った新形式、所有者が SYSTEM / Administrators でない旧形式、または、実行ファイルより多くの主体が内容を書き換えられる旧形式。
+- 新形式で、**信頼の判定**に通らない。判定は、読んだのと同じハンドルで所有者と DACL を調べて行う。所有者が SYSTEM か Administrators で、DACL が保護されていて、SYSTEM と Administrators にだけフルコントロールを許すときだけ信頼する。
+- ACL を保持できないボリューム (FAT32・exFAT) に置いた新形式。そのボリュームでは、新形式の記録を作らず、レジストリの適用 (IFEO / PowerThrottle) を行わない (ALERT を出して、NTFS を勧める)。旧形式の記録は読めるので、その解除 (現在の値が UnLeaf の値のときの値の削除) だけは行い、済めば削除する。
+
+#### 旧版に戻すとき
+
+新形式のマニフェストは、旧版 (v1.1.9 以前) では読めず、適用済みの設定を解除できない。旧版に戻す前に、新版でサービスを登録解除し、マニフェストが削除されている (解除が済んでいる) ことを確かめる。
 
 ### 10.5 プロアクティブポリシー生成
 
@@ -1269,16 +1313,45 @@ ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
 | 操作 | メソッド | 呼び出し元 | 説明 |
 |------|---------|-----------|------|
 | プロアクティブ適用 | `ApplyProactivePolicies()` | EngineCore::Initialize / HandleConfigChange | config 全エントリへポリシー適用 |
-| フルポリシー適用 | `ApplyPolicy()` | ApplyProactivePolicies / ETW fallback | IFEO + PowerThrottle (5 phase) |
+| フルポリシー適用 | `ApplyPolicy()` | ApplyProactivePolicies / ETW fallback | PT + IFEO (先行記録 → 書き込み → 値の確認) |
 | IFEO のみ適用 | `ApplyIFEOOnly()` | ApplyProactivePolicies | name-only target 用 |
-| config 整合 | `ReconcileWithConfig()` | ApplyProactivePolicies | stale エントリ削除 (stateVersion_ race 防止) |
-| ポリシー存在確認 | `HasPolicy()` | ApplyOptimizationWithHandle | ETW fallback 判定 |
-| 正常停止 | `CleanupAllPolicies()` | EngineCore::Stop | インメモリ map ベース |
-| 登録解除 | `RemoveAllPolicies()` | Manager (サービス登録解除時) | マニフェストベース |
+| config 整合 | `ReconcileWithConfig()` | ApplyProactivePolicies | 設定にないエントリを解除 (stateVersion_ race 防止)。設定から外れたパスの PT の記録は、同じ exe 名の別のパスが残っていても解除する。名前だけの対象は、その名前のすべてのパスの PT を残す。IFEO の記録は、その名前を使う対象が残っている間は残す |
+| ポリシー存在確認 | `HasPolicy()` | ApplyOptimizationWithHandle | ETW fallback 判定 (PT と IFEO の両方が `COMMITTED`) |
+| 正常停止 | `CleanupAllPolicies()` | EngineCore::Stop | すべてのエントリを解除 |
+| 登録解除 | `RemoveAllPolicies()` | Manager (サービス登録解除時) | マニフェストを読み直して解除。レジストリの解除と、マニフェストの削除・書き直しがすべてできたかを `bool` で返す |
 | 初期化 | `Initialize()` | EngineCore::Initialize | マニフェストロード (クラッシュ復旧) |
-| 整合性検証 | `VerifyAndRepair()` | SafetyNet (30分間隔) | registry/memory 不整合を自動修復 |
+| 整合性検証 | `VerifyAndRepair()` | SafetyNet (30分間隔。追跡中のプロセスがなくても実行する) | 値がなくなったものを、記録し直してから (元の値と作ったキーを取り直す) 書き直す。IFEO 側の欠けの再適用、解除に失敗したものの再試行 |
 
-全操作は **冪等** である。`ifeoRefCount_` で同一 exe 名の複数パスエントリを参照カウント管理し、最後の参照が消えた時点で IFEO キーを削除する。
+全操作は **冪等** である。`ifeoMap_` と `policyMap_` は別々の記録で、同じ exe 名の IFEO は、設定から外れたとき、その名前を使うパスが設定に残っていなければ解除する。
+
+### 10.7 解除と永続化の手順
+
+すべての解除 (`ReconcileWithConfig()`、`CleanupAllPolicies()`、`RemoveAllPolicies()`、`VerifyAndRepair()` の再試行、適用に失敗した側の取り消し) は、同じ手順を通る。
+
+1. **値を戻す** (`RevertEntry()`): 現在の値が UnLeaf の値 (IFEO は 3、PT は 1) のままのときだけ、元の値があれば書き戻し、なければ値を削除する。値がない、別の値、別の型のときは、他者の状態とみなして触らない。値を読めなければ失敗。
+2. **キーを消す** (IFEO のみ): UnLeaf が作ったと記録したキーを、値もサブキーもないときだけ消す (`PerfOptions` → 親キーの順)。値に触らなかったときも行う (途中で止まったあとの掃除になる)。PowerThrottling のキーは消さない。
+3. **フラッシュ**: 解除した側のハイブのルート (IFEO は `HKLM\SOFTWARE`、PT は `HKLM\SYSTEM`) を `RegFlushKey()` でフラッシュする。値がすでに戻っている再試行 (書き込みをしなかった場合) でも、必ず行う。キーを消すので、消したキー自身は使えない。
+4. **記録を間引く**: フラッシュに成功した側の「解除済み」のエントリだけを消し、マニフェストを保存する (エントリが 1 つもなければ削除する)。失敗したエントリは、`UNCONFIRMED` と `removeFailed` で残す。メモリ上の `removeFailed` が引き継がれない別のプロセス (Manager) でも、残った記録から同じ手順をやり直す。
+
+解除の前の保存は要らない。解除に必要な情報 (元の値と作ったキー) は、適用の前にマニフェストにある。解除の途中で止まっても、次の起動で収束する。
+
+- 値を戻したあと、記録を消す前に止まった場合: 設定にあれば、適用が現在の値を新しい元の値として取り直す。設定になければ、解除が値に触れずに、空の作ったキーを掃除して記録を消す。
+- 値を書き戻す前に止まった場合: 現在の値はまだ UnLeaf の値なので、同じ解除がやり直される。
+
+### 10.8 保証する範囲
+
+保証する:
+
+- UnLeaf が作っていない値やキーを変更・削除しない (§10.7)。元の値は記録して書き戻す。
+- 停電や異常終了のあと、先行記録のおかげで、UnLeaf の値が追跡されないまま残ることがない。記録を消すのは、解除を `RegFlushKey()` で永続化したあとだけ。
+- 解釈できない、信頼できないマニフェストを、上書きも削除もしない (§10.4)。
+- 名前とパスの同一性は、レジストリと同じ規則 (`FoldCase()`、§17.3) で、IFEO のキー名と PT の値名の二重の記録を作らない。
+
+保証しない (範囲外):
+
+- UnLeaf が元の値を読んでから書くまでの短い間に、他のプログラムが同じ値を書き換える競合。レジストリ API に条件付きの書き込みがないため防げない。
+- 管理者による意図的な改ざん。
+- ディレクトリ単位で大文字小文字を区別する設定のディレクトリ上のファイルの存在確認 (正規化したパスは ASCII の英字を小文字にするため、今も未対応)。
 
 ---
 
@@ -1540,11 +1613,10 @@ ApplyOptimization(pid, name, isChild, parentPid)
   │   ├── resolvedPath 非空の場合:
   │   │   ├── HasPolicy(resolvedPath) → true → skip (proactive 適用済み)
   │   │   └── HasPolicy(resolvedPath) → false → ApplyPolicy(name, resolvedPath)
-  │   │       ├── APPLYING state 挿入 (policyCs_ — ZERO I/O)
-  │   │       ├── DisablePowerThrottling(path) + SetIFEOPerfOptions(name, 3)
-  │   │       ├── registry 実体検証 (IFEOKeyExists + PowerThrottleValueExists)
-  │   │       ├── COMMITTED state 遷移 (policyCs_ — ZERO I/O)
-  │   │       └── SaveManifestAtomic() (temp + FlushFileBuffers + MoveFileExW)
+  │   │       ├── 現在の値を読み、元の値と作るキーを決める (§10.3)
+  │   │       ├── APPLYING で記録 (policyCs_ — ZERO I/O) → SaveManifest() (先行記録、1 回)
+  │   │       ├── PT の値 (1) と IFEO の値 (3) を書き、値を読み戻して確認
+  │   │       └── COMMITTED state 遷移 (policyCs_ — ZERO I/O)
   │   └── LOG_DEBUG "[REGISTRY] Fallback policy applied"
   │
   ├── PulseEnforceV6(hProcess, pid, isIntensive=true)
@@ -1756,7 +1828,7 @@ Thread Start イベントは非常に頻繁に発火するため、`trackedProce
   │           → jobObjects_.clear() (デストラクタで CloseHandle)
   │
   ├── Step 8: RegistryPolicyManager::CleanupAllPolicies()
-  │           → 全レジストリエントリ削除 (policyMap_ ベース)
+  │           → 全レジストリエントリを解除 (policyMap_ / ifeoMap_ ベース。§10.7)
   │           → マニフェストファイル削除
   │
   └── Step 9: CleanupHandles()
@@ -1992,7 +2064,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `handlerCs_` | IPCServer | `handlers_` |
 | `cs_` | UnLeafConfig | `targets_`, `configPath_`, `logLevel_` 等 |
 | `cs_` | LightweightLogger | `fileHandle_`, `initialized_`, `rotationEnabled_`, `rotating_` 等 |
-| `policyCs_` | RegistryPolicyManager | `policyMap_`, `ifeoAppliedSet_`, `ifeoRefCount_` (ZERO I/O) |
+| `policyCs_` | RegistryPolicyManager | `policyMap_`, `ifeoMap_` (ZERO I/O) |
 | `manifestCs_` | RegistryPolicyManager | マニフェストファイル I/O |
 
 ### 14.1.1 std::mutex 一覧
@@ -2018,7 +2090,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 
 ```
 jobCs_ → trackedCs_ (RefreshJobObjectPids で使用)
-policyCs_ → manifestCs_ (RegistryPolicyManager — 逆転禁止、同時保持禁止)
+manifestCs_ → policyCs_ (RegistryPolicyManager の SaveManifest() だけ。policyCs_ の中のコードは manifestCs_ を取らない)
 ```
 
 その他のロックは同時取得されないか、単独で使用される。
@@ -2365,7 +2437,7 @@ IsValidProcessName(name)   ← 名前
   ├── IsIniSafeTargetKey → false (不合格時)
   ├── 文字種チェック:
   │     iswalnum (MSVC では Unicode の文字・数字を含む), '_', '.', '-'
-  │     名前全体が ASCII のときだけ、さらに  space ! # $ % & ' ( ) + , ; @ [ ] ^ ` { } ~
+  │     さらに  space ! # $ % & ' ( ) + , ; @ [ ] ^ ` { } ~
   │     それ以外 (\ / : * ? " < > | = と、非 ASCII の記号) → false
   └── ".exe" 末尾チェック → false (不一致時)
 
@@ -2381,7 +2453,8 @@ IsValidTargetEntry(entry)  ← パス
   └── ".exe" 末尾チェック → false (不一致時)
 ```
 
-- 名前で記号を許すのは、名前全体が ASCII のときだけである (`notepad++.exe`、`League of Legends.exe` など)。非 ASCII の文字を含む名前は、文字・数字と `_ . -` だけ (従来どおり。`テスト.exe` は有効)。記号を混ぜた非 ASCII の名前 (`テスト (x64).exe` など) は、レジストリのマニフェストがすべての非 ASCII の名前を保存できるようになるまで、無効のままにする。
+- 名前で記号を許す (`notepad++.exe`、`League of Legends.exe`、`テスト (x64).exe` など)。非 ASCII の文字を含む名前にも許す。マニフェストが、どの名前もそのまま保存できる形式になったため。
+- **名前とパスの同一性** (`FoldCase()`、`types.h`): 2 つの名前・パスが同じであるのは、レジストリが同じキー・値名として扱うときに限る。UTF-16 の 1 文字ずつ、レジストリの比較と同じ OS の大文字化表で大文字化し、結果が同じなら同じとする (サロゲートは変えない)。表現は、ASCII を小文字、非 ASCII を大文字化した文字にする。重複の判定 (`AddTarget`)、エンジンの照合 (`IsTargetProcess`、`targetNameSet_`、`pathTargetFileNames_`)、IFEO のキー名、PT の値名 (`NormalizePath` / `CanonicalizePath`)、マニフェストのキーが、すべて同じ関数を通る。`Äpp.exe` と `äpp.exe` は同じ名前、`K` (ケルビン記号) と `k` は別の名前である。
 - パスの非 ASCII の文字は、従来どおり制限しない。
 - `UnLeafConfig::AddTarget()` は、追加の前に同じ検査を行う。検査の順は、`IsValidTargetEntry` (`Invalid`)、重要プロセスの判定 (パスはファイル名の部分で判定する、`Protected`)、重複 (大文字小文字を区別しない、`Duplicate`) である。追加した対象が、次の読み込みで捨てられることはない。
 
@@ -2711,8 +2784,8 @@ IsValidTargetEntry(entry)  ← パス
 | 値名 | exe のフルパス (例: `C:\Program Files\App\app.exe`) |
 | 値型 | `REG_DWORD` |
 | 値 | `1` |
-| 作成 | `ApplyPolicy()` → `DisablePowerThrottling()` |
-| 削除 | `CleanupAllPolicies()` / `RemoveAllPolicies()` → `EnablePowerThrottling()` |
+| 作成 | `ApplyPolicy()` (先行記録のあとに書く。元の値を記録する) |
+| 削除 | 解除 (§10.7)。現在の値が `1` のときだけ、元の値を書き戻すか、値を削除する。PowerThrottling のキーは消さない |
 
 ### C.2 IFEO PerfOptions (プロセス優先度)
 
@@ -2723,10 +2796,10 @@ IsValidTargetEntry(entry)  ← パス
 | 値名 | `CpuPriorityClass` |
 | 値型 | `REG_DWORD` |
 | 値 | `3` (HIGH) |
-| 作成 | `ApplyPolicy()` → `SetIFEOPerfOptions()` |
-| 削除 | `CleanupAllPolicies()` / `RemoveAllPolicies()` → `RemoveIFEOPerfOptions()` |
+| 作成 | `ApplyPolicy()` / `ApplyIFEOOnly()` (先行記録のあとに書く。元の値と、作ったキーを記録する) |
+| 削除 | 解除 (§10.7)。現在の値が `3` のときだけ、元の値を書き戻すか、値を削除する |
 
-IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後、親の `<exe名>` キーが空なら同様に削除を試みる (他の IFEO 設定が無い場合のクリーンアップ)。
+解除で消すのは `CpuPriorityClass` の値だけである。`PerfOptions` と親の `<exe名>` のキーは、UnLeaf が作ったと記録したもので、値もサブキーもないときだけ消す (`PerfOptions` → 親キーの順)。他のツールが書いた値 (`Debugger`、`MitigationOptions`、`PerfOptions` の `IoPriority` など) やキーは、消さない。
 
 ---
 
@@ -2755,7 +2828,7 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 | 17 | `securityhealthservice.exe` | Windows セキュリティ |
 | 18 | `msmpeng.exe` | Windows Defender |
 
-照合は小文字変換後に行う (`ToLower()`)。
+照合は `FoldCase()` で畳んだ名前で行う (§17.3)。
 
 ---
 
@@ -2774,6 +2847,24 @@ IFEO PerfOptions の削除時は、`PerfOptions` サブキーを削除した後�
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**レジストリポリシーの所有の記録 (Engine / 共通)**
+
+- **解除が他の設定を巻き込まない**: IFEO の解除は、`PerfOptions` キーを丸ごと消し、続けて親の `<exe名>` キーも (他のツールが書いた `Debugger` などごと) 消していた。今は、UnLeaf が書いた `CpuPriorityClass` (現在の値が UnLeaf の値のときだけ) の値を戻すか消すだけにした。キーは、UnLeaf が作ったと記録したものだけを、空のときに消す (§10.7)。
+- **元の値を記録して戻す**: 書く前の値を記録し、解除のときに書き戻す。以前は、既存の `CpuPriorityClass` や PowerThrottling の値を記録せずに上書きしていた (§10.3)。
+- **先行記録**: レジストリを変える前に、マニフェストに記録して永続化する。記録できなければレジストリに触れない。IFEO と PT の片方だけ書けた場合も、書けた側は記録に残り、解除の対象から漏れない (§10.3)。
+- **解除の成否を確かめる**: 解除に失敗したものは、メモリにもマニフェストにも残して、やり直す。解除を `RegFlushKey()` で永続化してから、記録を消す。停止時や登録解除のときに、解除の成否によらずマニフェストを削除することはなくなった (§10.7)。`RemoveAllPolicies()` は、すべて解除できたかを返す。
+- **マニフェストを UTF-8 の新形式に**: 日本語などの非 ASCII の名前・パス (日本語のフォルダーから起動した場合のフルパスを含む) を保存できる。先頭が `;` や `[` の名前もそのまま保存できる。旧形式は、厳密に検査して読み続ける。解釈できない、信頼できないマニフェストは、上書きも削除もせず、レジストリを変更しない。新形式には、SYSTEM と Administrators だけが変更できる DACL を付ける (§10.4)。
+- **名前とパスの大文字小文字をレジストリと同じに**: `Äpp.exe` と `äpp.exe` は同じ名前になった (§17.3)。
+- **255 文字を超える名前**: IFEO のキーを作れないので、IFEO を使わず、PT だけで適用する。
+- **名前の記号を、非 ASCII を含む名前にも許す** (`テスト (x64).exe` など。§17.3)。
+- **ACL を保持できないボリューム (FAT32・exFAT)**: 保護を確認できないので、レジストリの適用 (IFEO / PowerThrottling) を行わない (ALERT で知らせる)。
+- **旧形式のマニフェストの扱い**: 見出しがそろわない旧形式 (空や途中で切れたもの) は読まない。所有者が SYSTEM / Administrators でない旧形式は信頼しない。読み込んだ旧形式は、起動のときに、保護された新形式に書き換える (§10.4)。
+- **定期修復も先行記録を通す**: 値がなくなったものを書き直す前に、元の値と作ったキーを取り直して記録する。他のツールが削除した値を、あとの解除で復活させない。記録を保存できなかったときは、そのエントリは適用済みと見なさず (`HasPolicy()` は偽。対象のプロセスを検出したときにエンジンが適用し直す)、次の定期修復でも再び試される (§10.6)。
+- **リンク経由のパス指定**: ジャンクションやシンボリックリンクを通るパスを登録した対象は、実際に動くプロセスが報告する実体のパスの PowerThrottling の記録も、設定の再読み込みで解除されない (`ResolveFinalPath()`)。
+- **定期修復は追跡中のプロセスがなくても動く**: SafetyNet の定期検証 (30 分) と、保留キューのあふれによる即時の検証が、追跡中のプロセスがないときも動く (以前は早期に抜けていた)。解除に失敗した記録の再試行もこれに乗る (§10.6)。
+- **同名の複数パス**: 設定から外したパスの PowerThrottling の記録は、同じ exe 名の別のパスが残っていても解除する (以前は残っていた)。
+- **旧版に戻すとき**: 新版でサービスを登録解除し、マニフェストが消えていることを確かめる (§10.4)。
 
 **設定ファイルの保存と読み込みの安全性 (Engine / 共通)**
 

@@ -242,11 +242,49 @@ static const std::set<std::wstring> critical = {
     return critical;
 }
 
-// Utility: Convert string to lowercase
-inline std::wstring ToLower(const std::wstring& str) {
+namespace detail {
+
+using RtlUpcaseUnicodeCharFn = WCHAR (NTAPI*)(WCHAR);
+
+inline RtlUpcaseUnicodeCharFn GetRtlUpcaseUnicodeChar() {
+    static const RtlUpcaseUnicodeCharFn fn = []() -> RtlUpcaseUnicodeCharFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) return nullptr;
+        return reinterpret_cast<RtlUpcaseUnicodeCharFn>(
+            reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlUpcaseUnicodeChar")));
+    }();
+    return fn;
+}
+
+// Upper-case of one UTF-16 code unit by the table the registry uses to compare key and value
+// names. Surrogates are left alone (the registry compares code unit by code unit).
+inline wchar_t UpcaseUnit(wchar_t c) {
+    if (c >= 0xD800 && c <= 0xDFFF) return c;
+    if (const auto fn = GetRtlUpcaseUnicodeChar()) return static_cast<wchar_t>(fn(c));
+    wchar_t out = c;
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, &c, 1, &out, 1,
+                      nullptr, nullptr, 0) != 1) {
+        return c;
+    }
+    return out;
+}
+
+} // namespace detail
+
+// Identity of names and paths: two strings are the same name exactly when the registry treats
+// them as the same key / value name (it compares code unit by code unit with an OS upper-case
+// table). The result is a canonical spelling of that name, not text for display: ASCII letters
+// become lower case (as before), other letters their upper case.
+inline std::wstring FoldCase(const std::wstring& str) {
     std::wstring result = str;
     for (auto& ch : result) {
-        ch = towlower(ch);
+        if (ch < 0x80) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch + 32);
+            continue;
+        }
+        wchar_t up = detail::UpcaseUnit(ch);
+        if (up >= L'A' && up <= L'Z') up = static_cast<wchar_t>(up + 32);   // e.g. U+017F -> 's'
+        ch = up;
     }
     return result;
 }
@@ -275,7 +313,7 @@ inline bool IsIniSafeTargetKey(const std::wstring& key) {
     return true;
 }
 
-// ASCII symbols that are legal in Windows file names, accepted in all-ASCII process names.
+// ASCII symbols that are legal in Windows file names, accepted in process names.
 // (\ / : * ? " < > | are illegal in file names; '=' cannot be stored as an INI key.)
 inline bool IsAllowedAsciiNameSymbol(wchar_t c) {
     switch (c) {
@@ -289,11 +327,9 @@ inline bool IsAllowedAsciiNameSymbol(wchar_t c) {
 }
 
 // Process name validation (bare file name, no directory)
-// Allowed: letters and digits (iswalnum, Unicode-aware in MSVC), '_', '.', '-'; and, only when
-//          the whole name is ASCII, the symbols of IsAllowedAsciiNameSymbol (e.g. "notepad++.exe",
-//          "League of Legends.exe"). Must end with .exe and pass IsIniSafeTargetKey.
-// Names that mix non-ASCII characters with those symbols stay invalid for now: the registry
-// manifest cannot yet store every non-ASCII name, so the set of affected names is not widened.
+// Allowed: letters and digits (iswalnum, Unicode-aware in MSVC), '_', '.', '-', and the symbols
+//          of IsAllowedAsciiNameSymbol (e.g. "notepad++.exe", "League of Legends.exe",
+//          "テスト (x64).exe"). Must end with .exe and pass IsIniSafeTargetKey.
 // Blocked: path traversal, absolute paths, directory separators
 inline bool IsValidProcessName(const std::wstring& name) {
     if (name.empty() || name.length() > UNLEAF_MAX_PROCESS_NAME_LEN) {
@@ -308,15 +344,10 @@ inline bool IsValidProcessName(const std::wstring& name) {
         return false;
     }
 
-    bool allAscii = true;
-    for (wchar_t c : name) {
-        if (c >= 0x80) { allAscii = false; break; }
-    }
-
     // Check for valid characters only (also rejects \ / : and the other file name symbols)
     for (wchar_t c : name) {
         if (iswalnum(c) || c == L'_' || c == L'.' || c == L'-') continue;
-        if (allAscii && IsAllowedAsciiNameSymbol(c)) continue;
+        if (IsAllowedAsciiNameSymbol(c)) continue;
         return false;
     }
 
@@ -329,7 +360,7 @@ inline bool IsValidProcessName(const std::wstring& name) {
 
 // Utility: Check if process is critical
 inline bool IsCriticalProcess(const std::wstring& name) {
-    return GetCriticalProcesses().count(ToLower(name)) > 0;
+    return GetCriticalProcesses().count(FoldCase(name)) > 0;
 }
 
 // Utility: Lightweight path normalization (for display/hints only — NOT for matching comparisons)
@@ -370,12 +401,8 @@ inline std::wstring NormalizePath(const std::wstring& path) {
         result.pop_back();
     }
 
-    // Lowercase
-    for (auto& ch : result) {
-        ch = towlower(ch);
-    }
-
-    return result;
+    // Fold case the way the registry compares names (see FoldCase)
+    return FoldCase(result);
 }
 
 // POLICY KEY RULE:
@@ -434,10 +461,24 @@ inline std::wstring CanonicalizePath(const std::wstring& rawPath) {
         result.pop_back();
     }
 
-    // Lowercase
-    for (auto& ch : result) ch = towlower(ch);
+    // Fold case the way the registry compares names (see FoldCase)
+    return FoldCase(result);
+}
 
-    return result;
+// The path an existing file really has once every symbolic link and junction on the way is
+// resolved, in the CanonicalizePath() form: the path a running process of that file reports.
+// Empty if the file cannot be opened or the path is too long for the buffer.
+inline std::wstring ResolveFinalPath(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    wchar_t buf[MAX_PATH + 4] = {};
+    const DWORD len = GetFinalPathNameByHandleW(h, buf, MAX_PATH + 4,
+                                                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (len == 0 || len > MAX_PATH) return L"";
+    return CanonicalizePath(std::wstring(buf, len));   // also drops the \\?\ prefix
 }
 
 /// CanonicalizePath() / ResolveProcessPath() が返す canonical 形式かを厳密チェック。

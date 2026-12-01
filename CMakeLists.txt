@@ -268,6 +268,7 @@ if(UNLEAF_BUILD_TESTS)
         tests/test_types.cpp
         tests/test_config.cpp
         tests/test_file_utils.cpp
+        tests/test_registry_manager.cpp
         tests/test_logger.cpp
         tests/test_engine_logic.cpp
         tests/test_engine_policy.cpp
