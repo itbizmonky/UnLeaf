@@ -28,7 +28,7 @@ static constexpr USHORT EVENT_ID_PROCESS_START = 1;
 static constexpr USHORT EVENT_ID_PROCESS_STOP = 2;
 static constexpr USHORT EVENT_ID_THREAD_START = 3;
 
-ProcessMonitor::ProcessMonitor()
+ProcessMonitor::ProcessMonitor(const std::wstring& sessionPrefix)
     : sessionHandle_(0)
     , traceHandle_(INVALID_PROCESSTRACE_HANDLE)
     , running_(false)
@@ -41,10 +41,11 @@ ProcessMonitor::ProcessMonitor()
     , sessionHealthy_(false)
     , lastCheckedLost_(0)
     , lastTraceCheckTime_(0)
-    , cachedTraceAlive_(true) {
+    , cachedTraceAlive_(true)
+    , sessionPrefix_(sessionPrefix) {
 
     // Generate unique session name
-    sessionName_ = kSessionNamePrefix + std::to_wstring(GetCurrentProcessId());
+    sessionName_ = sessionPrefix_ + std::to_wstring(GetCurrentProcessId());
 }
 
 // UnLeaf is a single-instance service, so any "UnLeafProcessMonitor_<pid>" ETW
@@ -66,7 +67,13 @@ ProcessMonitor::ProcessMonitor()
 // privilege (e.g. RunAsConsole under a normal account) QueryAllTracesW returns 0
 // sessions rather than failing, so this degrades to a no-op rather than blocking
 // startup.
-void ProcessMonitor::CleanupOrphanedSessions(const std::wstring& selfSessionName) {
+//
+// `prefix` is the instance's own prefix (kSessionNamePrefix for the service). A unit
+// test passes a prefix of its own, so its cleanup never touches the service's sessions
+// (and the service's cleanup never touches a test's).
+void ProcessMonitor::CleanupOrphanedSessions(const std::wstring& selfSessionName,
+                                             const std::wstring& prefix) {
+    if (prefix.empty()) return;  // an empty prefix would match every session
     constexpr ULONG kMaxSessions = 256;  // generous headroom over typical system session counts (~50)
     const size_t each = sizeof(EVENT_TRACE_PROPERTIES) + (MAX_PATH + 1) * sizeof(wchar_t);
     std::vector<BYTE> buf(each * kMaxSessions, 0);
@@ -87,7 +94,7 @@ void ProcessMonitor::CleanupOrphanedSessions(const std::wstring& selfSessionName
             reinterpret_cast<const BYTE*>(props[i]) + props[i]->LoggerNameOffset);
         std::wstring sessionName(name);
         if (sessionName == selfSessionName) continue;
-        if (sessionName.compare(0, wcslen(kSessionNamePrefix), kSessionNamePrefix) != 0) continue;
+        if (sessionName.compare(0, prefix.size(), prefix) != 0) continue;
 
         std::vector<BYTE> stopBuf(PROPERTIES_BUFFER_SIZE, 0);
         auto* stopProps = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(stopBuf.data());
@@ -108,9 +115,15 @@ ProcessMonitor::~ProcessMonitor() {
 }
 
 bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback) {
+    std::lock_guard<std::mutex> life(lifecycleMtx_);
     if (running_.load()) {
         return true;  // Already running
     }
+
+    // A consumer that ended by itself (OpenTraceW failure, ProcessTrace returning) leaves a
+    // joinable thread, and possibly the trace handle and the session: assigning a new
+    // std::thread to a joinable one would call std::terminate.
+    ReclaimLocked();
 
     processCallback_ = processCallback;
     threadCallback_ = threadCallback;
@@ -123,9 +136,13 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     lastLostLogTime_ = 0;
     lastEventTime_ = 0;
     startTime_ = GetTickCount64();
-    lastCheckedLost_ = 0;
-    lastTraceCheckTime_ = 0;
-    cachedTraceAlive_ = true;
+    {
+        // The health-check state is read by IsHealthy() (IPC thread) under stopMtx_
+        std::lock_guard<std::mutex> lk(stopMtx_);
+        lastCheckedLost_ = 0;
+        lastTraceCheckTime_ = 0;
+        cachedTraceAlive_ = true;
+    }
 
     // Allocate properties buffer
     std::vector<BYTE> propertiesBuffer(PROPERTIES_BUFFER_SIZE, 0);
@@ -148,16 +165,22 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
 
     // Stop orphaned sessions left by a previous instance that never reached Stop()
     // (see CleanupOrphanedSessions for why this matters).
-    CleanupOrphanedSessions(sessionName_);
+    CleanupOrphanedSessions(sessionName_, sessionPrefix_);
 
     // Start new trace session
-    ULONG status = StartTraceW(&sessionHandle_, sessionName_.c_str(), properties);
+    TRACEHANDLE newSession = 0;
+    ULONG status = StartTraceW(&newSession, sessionName_.c_str(), properties);
     if (status != ERROR_SUCCESS) {
         // status=5: ERROR_ACCESS_DENIED (insufficient privilege — typically not LocalSystem)
         // status=183: ERROR_ALREADY_EXISTS (orphan session owned by another SID)
         LOG_ALERT(L"[ETW] StartTraceW failed (status=" + std::to_wstring(status) +
                   L") — likely insufficient privilege or session conflict");
         return false;
+    }
+    {
+        // IsHealthy() reads sessionHandle_ under stopMtx_
+        std::lock_guard<std::mutex> lk(stopMtx_);
+        sessionHandle_ = newSession;
     }
 
     // Enable the Kernel-Process provider.
@@ -169,7 +192,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     // Accepted trade-off: non-matching EventIDs return from the callback immediately.
     // Buffer overflow persists (~1 lost/sec), but functional impact has not been observed so far.
     status = EnableTraceEx2(
-        sessionHandle_,
+        newSession,
         &KernelProcessProviderGuid,
         EVENT_CONTROL_CODE_ENABLE_PROVIDER,
         TRACE_LEVEL_INFORMATION,
@@ -186,6 +209,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
                   L") — provider attach rejected, session will not deliver events");
 
         // Cleanup session
+        std::lock_guard<std::mutex> lk(stopMtx_);
         ControlTraceW(sessionHandle_, nullptr, properties, EVENT_TRACE_CONTROL_STOP);
         sessionHandle_ = 0;
         return false;
@@ -208,6 +232,11 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
 }
 
 void ProcessMonitor::Stop() {
+    std::lock_guard<std::mutex> life(lifecycleMtx_);
+    ReclaimLocked();
+}
+
+void ProcessMonitor::ReclaimLocked() {
     // === ETW shutdown contract — DO NOT REORDER ===
     // ProcessTrace() in the consumer thread only returns after CloseTrace()
     // (or ControlTrace(STOP)) is called. Joining the consumer thread BEFORE
@@ -218,8 +247,18 @@ void ProcessMonitor::Stop() {
     //   4. consumerThread_.join()          (wait for callback drain & exit)
     //   5. clear instance_ / running_      (only safe after join)
     // After step 4 the ETW runtime guarantees no further callback invocations.
-    if (!running_.load()) {
-        return;
+    //
+    // What is left decides whether there is anything to do, not running_: a consumer that
+    // ended by itself has cleared running_ but leaves a joinable thread (and possibly the
+    // trace handle and the session).
+    {
+        std::lock_guard<std::mutex> lk(stopMtx_);
+        const bool anythingLeft = running_.load() || consumerThread_.joinable() ||
+                                  sessionHandle_ != 0 ||
+                                  traceHandle_ != INVALID_PROCESSTRACE_HANDLE;
+        if (!anythingLeft) {
+            return;
+        }
     }
 
     {
@@ -284,24 +323,38 @@ void ProcessMonitor::ConsumerThread() {
     logfile.EventRecordCallback = EventRecordCallback;
 
     // Open trace
-    traceHandle_ = OpenTraceW(&logfile);
+    TRACEHANDLE handle = OpenTraceW(&logfile);
+    const DWORD openError = (handle == INVALID_PROCESSTRACE_HANDLE) ? GetLastError() : ERROR_SUCCESS;
     // 戻り値を常に記録 — INVALID_PROCESSTRACE_HANDLE (64bit: 0xFFFFFFFFFFFFFFFF) か即判定可能にする
-    LOG_INFO(L"[ETW] OpenTraceW handle=" + std::to_wstring((uintptr_t)traceHandle_));
-    if (traceHandle_ == INVALID_PROCESSTRACE_HANDLE) {
-        DWORD error = GetLastError();
-        LOG_ALERT(L"[ETW] OpenTraceW failed (error=" + std::to_wstring(error)
+    LOG_INFO(L"[ETW] OpenTraceW handle=" + std::to_wstring((uintptr_t)handle));
+    if (handle == INVALID_PROCESSTRACE_HANDLE) {
+        LOG_ALERT(L"[ETW] OpenTraceW failed (error=" + std::to_wstring(openError)
                   + L") — ConsumerThread cannot deliver events");
         sessionHealthy_ = false;
         running_ = false;
         return;
     }
 
+    {
+        // Publish the handle under stopMtx_, so that a Stop() running at the same time either
+        // sees it (and closes it, which makes ProcessTrace return) or has already asked to stop
+        // (and then the handle is closed here, never published).
+        std::lock_guard<std::mutex> lk(stopMtx_);
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            CloseTrace(handle);
+            running_ = false;
+            return;
+        }
+        traceHandle_ = handle;
+    }
+
     sessionHealthy_ = true;
 
-    // Process events (blocks until trace is closed)
+    // Process events (blocks until trace is closed). A local copy is passed: traceHandle_ is
+    // reset by the stopping thread.
     ULONGLONG enterMs = GetTickCount64();
     LOG_INFO(L"[ETW] ProcessTrace enter");
-    ULONG status = ProcessTrace(&traceHandle_, 1, nullptr, nullptr);
+    ULONG status = ProcessTrace(&handle, 1, nullptr, nullptr);
     ULONGLONG elapsedMs = GetTickCount64() - enterMs;
     // elapsed で「即 return」(consumer loop 問題) か「長時間ブロック後停止」(provider 側) かを切り分ける
     LOG_INFO(L"[ETW] ProcessTrace exited status=" + std::to_wstring(status)

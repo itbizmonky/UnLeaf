@@ -443,6 +443,11 @@ void EngineCore::Stop() {
         LOG_DEBUG(b);
     }
 
+    // Reclaim the ETW monitor once more: the control thread may have been restarting it
+    // (RestartETW) while Step 2 ran. Stop() is serialized with Start() and does nothing
+    // when nothing is left, so this always ends with no consumer and no session.
+    processMonitor_.Stop();
+
     // Collect timer contexts before destroying timer queue
     std::vector<DeferredVerifyContext*> timerContextsToDelete;
     size_t deferredCount = 0, persistentCount = 0;
@@ -1628,8 +1633,14 @@ void CALLBACK EngineCore::PersistentEnforceTimerCallback(PVOID lpParameter, BOOL
 // §9.18: ETW restart helper — Stop / Sleep(50ms) / Start / state update.
 // ★ etwState_ と operationMode_ は常に同時更新する。
 bool EngineCore::RestartETW() {
+    // The engine is stopping: EngineCore::Stop() stops the monitor and reclaims it again after
+    // the control thread has ended. Starting a new session here would race with that.
+    if (stopRequested_.load()) return false;
+
     processMonitor_.Stop();
     Sleep(50);  // ETW セッション teardown race 対策（30s ループ内で無視可能）
+
+    if (stopRequested_.load()) return false;
 
     bool ok = processMonitor_.Start(
         [this](DWORD pid, DWORD parentPid, const std::wstring& imageName,

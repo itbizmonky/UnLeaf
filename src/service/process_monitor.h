@@ -28,19 +28,28 @@ using ThreadStartCallback = std::function<void(DWORD threadId, DWORD ownerPid)>;
 // ETW-based process creation monitor
 class ProcessMonitor {
 public:
-    ProcessMonitor();
+    // sessionPrefix: the ETW session is named "<prefix><PID>", and Start() stops the other
+    // sessions with the same prefix (orphans of a previous instance). The service uses the
+    // default; unit tests pass a prefix of their own so they never touch the service's session.
+    explicit ProcessMonitor(const std::wstring& sessionPrefix = kSessionNamePrefix);
     ~ProcessMonitor();
 
     // Start monitoring with callbacks
     // processCallback: Called on process creation events
     // threadCallback: Optional, called on thread creation events for tracked processes
+    // Start() and Stop() are serialized with each other. A consumer that ended by itself
+    // (OpenTraceW failure, ProcessTrace returning) is reclaimed before a new one is started.
     bool Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback = nullptr);
 
-    // Stop monitoring
+    // Stop monitoring. Safe to call any number of times and in any state: whatever is
+    // left (consumer thread, trace handle, session) is reclaimed.
     void Stop();
 
     // Is monitoring active?
     bool IsRunning() const { return running_.load(); }
+
+    // Name of this monitor's ETW session ("<prefix><PID>")
+    const std::wstring& SessionName() const { return sessionName_; }
 
     // Health check - returns true if ETW session is healthy
     bool IsHealthy() const;
@@ -69,21 +78,30 @@ private:
                                         std::wstring& imageName,
                                         std::wstring& imagePath);
 
-    // Stops any pre-existing "UnLeafProcessMonitor_*" ETW session other than
-    // `selfSessionName` (a stale session from a previous instance that exited
-    // without calling Stop(), e.g. a crash). See process_monitor.cpp for details.
+    // Stops any pre-existing "<prefix>*" ETW session other than `selfSessionName`
+    // (a stale session from a previous instance that exited without calling Stop(),
+    // e.g. a crash). See process_monitor.cpp for details.
     // Never throws/blocks Start(): failures are logged at DEBUG and ignored.
-    static void CleanupOrphanedSessions(const std::wstring& selfSessionName);
+    static void CleanupOrphanedSessions(const std::wstring& selfSessionName,
+                                        const std::wstring& prefix);
 
-    // ETW handles
-    // Protected by stopMtx_ for writes. Reads on the Consumer thread are safe
-    // because Start() publishes both handles before the thread is launched, and
-    // Stop() joins the thread before the object can be destroyed.
+    // Reclaims whatever a previous session left: the consumer thread (joined), the trace
+    // handle and the session. Does nothing when nothing is left. Caller MUST hold lifecycleMtx_.
+    void ReclaimLocked();
+
+    // ETW handles. Written under stopMtx_ (sessionHandle_ by Start()/ReclaimLocked(),
+    // traceHandle_ by the consumer thread when it publishes the handle OpenTraceW returned,
+    // and by ReclaimLocked()). Read under stopMtx_ by IsHealthy() and ReclaimLocked().
     TRACEHANDLE sessionHandle_;
     TRACEHANDLE traceHandle_;
 
-    // Serializes Stop() teardown vs. IsHealthy()/IsTraceSessionAlive() from the
-    // IPC thread. Also protects mutable health-check state below.
+    // Serializes Start() and Stop() as a whole (including the consumer join). Never taken by
+    // IsHealthy(). Lock order: lifecycleMtx_ -> stopMtx_. The consumer thread never takes it,
+    // so joining the consumer while holding it cannot deadlock.
+    std::mutex lifecycleMtx_;
+
+    // Serializes teardown vs. IsHealthy()/IsTraceSessionAlive() from the IPC thread, and the
+    // consumer's publication of traceHandle_. Also protects mutable health-check state below.
     mutable std::mutex stopMtx_;
 
     // Consumer thread
@@ -112,6 +130,9 @@ private:
     ProcessStartCallback processCallback_;
     ThreadStartCallback threadCallback_;
 
+    // Session name prefix of this instance (kSessionNamePrefix for the service)
+    std::wstring sessionPrefix_;
+
     // Session name (unique per instance)
     std::wstring sessionName_;
 
@@ -132,7 +153,7 @@ private:
 
     // Session name prefix shared by every UnLeaf_Service instance (see sessionName_).
     // Used by CleanupOrphanedSessions() to recognize this service's own sessions
-    // regardless of which PID created them.
+    // regardless of which PID created them. Test prefixes must not start with it.
     static constexpr const wchar_t* kSessionNamePrefix = L"UnLeafProcessMonitor_";
 
     // ETW session buffer configuration

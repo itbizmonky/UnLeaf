@@ -790,7 +790,7 @@ ETW コールバックは C API であり、`this` ポインタを受け取れ�
 
 ### 7.5 ETW シャットダウン契約 (§9.15-D)
 
-`Stop()` は以下の順序を厳守する。順序逆転はデッドロックを引き起こす (`ProcessTrace()` は `CloseTrace()` 前に返らないため)。
+後始末 (`ReclaimLocked()`。`Stop()` と `Start()` の両方が呼ぶ) は以下の順序を厳守する。順序逆転はデッドロックを引き起こす (`ProcessTrace()` は `CloseTrace()` 前に返らないため)。
 
 ```
 1. stopRequested_ = true          (コールバック早期リターンガード)
@@ -800,9 +800,19 @@ ETW コールバックは C API であり、`this` ポインタを受け取れ�
 5. instance_ = nullptr / running_ = false  (join 後のみ安全)
 ```
 
-ステップ 1〜3 は `stopMtx_` ロック下で実行し、IPC スレッドの `IsHealthy()` との race を排除する。ステップ 4 (join) はロック外で実行し、IPC スレッドの不必要なブロックを回避する。
+ステップ 1〜3 は `stopMtx_` ロック下で実行し、IPC スレッドの `IsHealthy()` との race を排除する。ステップ 4 (join) は `stopMtx_` の外で実行し、IPC スレッドの不必要なブロックを回避する。
 
 `ControlTraceW(STOP)` の戻り値は `ERROR_SUCCESS`, `ERROR_MORE_DATA`, `ERROR_WMI_INSTANCE_NOT_FOUND` を正常系として扱い、それ以外は `LOG_DEBUG` で記録する。
+
+**開始・停止の直列化と、どの状態からでもできる後始末**:
+
+- `Start()` と `Stop()` は、`lifecycleMtx_` で全体 (join を含む) を直列化する。`IsHealthy()` は取らない。取る順序は `lifecycleMtx_` → `stopMtx_` だけ。コンシューマーのスレッドは `lifecycleMtx_` を取らないので、取ったまま join してもデッドロックしない。エンジンの停止 (`EngineCore::Stop()`) と、制御スレッドの再起動 (`RestartETW()`) が重なっても、2 つの `Stop()` が同じスレッドを join することはない。
+- 後始末をするかどうかは、`running_` ではなく、残っているもの (`running_`、join できるコンシューマーのスレッド、`sessionHandle_`、有効な `traceHandle_`) で決める。どれも残っていなければ何もしない。`Stop()` は何度呼んでも安全。
+- コンシューマーが自分で終わった場合 (`OpenTraceW` の失敗、`ProcessTrace` が返った場合) は、`running_` が偽になる一方、join できるスレッドが残る。以前は `Stop()` が `running_` を見て何もせずに戻り、次の `Start()` が join できるスレッドへ `std::thread` を代入して `std::terminate` になっていた。今は `Stop()` も `Start()` (最初に後始末を呼ぶ) も、残ったものを回収する。
+- コンシューマーは、`OpenTraceW` が返したハンドルを `stopMtx_` の下で `traceHandle_` に公開する。そのときに `stopRequested_` が立っていれば、公開せずに `CloseTrace` して終わる (`OpenTraceW` の途中で停止が来ても、ハンドルが残らない)。`ProcessTrace` にはローカルのコピーを渡す。
+- `Start()` は、ヘルスの状態 (`lastCheckedLost_`、`lastTraceCheckTime_`、`cachedTraceAlive_`) の初期化と、`sessionHandle_` の公開を、`stopMtx_` の下で行う (`IsHealthy()` が再起動の途中の状態を読まない)。
+
+**セッション名の接頭辞**: セッション名は `<接頭辞><PID>`。接頭辞はコンストラクターで渡し、既定は `UnLeafProcessMonitor_` (サービス)。`Start()` の孤児セッションの掃除 (§12.11) は、自分の接頭辞で始まる他のセッションだけを止める。ユニットテストは、本番と前方一致しない一意の接頭辞 (`UnLeafTest_<PID>_<名前>_<時刻>_`) を使うので、稼働中のサービスのセッションにも、並列に動く他のテストのセッションにも触れない。`SessionName()` で名前を取れる。
 
 ### 7.6 ETW 信頼性強化 (v1.0.2)
 
@@ -1806,6 +1816,10 @@ Thread Start イベントは非常に頻繁に発火するため、`trackedProce
   │
   ├── Step 3: engineControlThread_.join()
   │           → EngineControlLoop が WAIT_STOP で break 済み
+  │           → processMonitor_.Stop() (ETW の最終回収)
+  │             制御スレッドが Step 2 と同時に RestartETW() で開始し直していても、
+  │             ここで残ったコンシューマーとセッションを回収する (§7.5。何も残って
+  │             いなければ何もしない)。RestartETW() は、停止の要求があれば Start() をしない
   │
   ├── Step 4: Timer contexts 収集
   │           CSLockGuard(trackedCs_)
@@ -2071,7 +2085,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 
 | 変数名 | 所属クラス | 保護対象 |
 |--------|-----------|---------|
-| `stopMtx_` | ProcessMonitor | Stop() ティアダウン (`sessionHandle_`, `traceHandle_`) vs IPC スレッドの `IsHealthy()` / `IsTraceSessionAliveLocked()` を直列化。mutable ヘルスチェック状態 (`lastCheckedLost_`, `lastTraceCheckTime_`, `cachedTraceAlive_`) の排他も兼ねる (§9.15-D) |
+| `lifecycleMtx_` | ProcessMonitor | `Start()` と `Stop()` の全体 (後始末 `ReclaimLocked()` とコンシューマーの join を含む) を直列化する。`IsHealthy()` とコンシューマーのスレッドは取らない (§7.5) |
+| `stopMtx_` | ProcessMonitor | ティアダウン (`sessionHandle_`, `traceHandle_`) vs IPC スレッドの `IsHealthy()` / `IsTraceSessionAliveLocked()` を直列化。コンシューマーによる `traceHandle_` の公開、`Start()` による `sessionHandle_` の公開とヘルスチェック状態の初期化もこの下で行う。mutable ヘルスチェック状態 (`lastCheckedLost_`, `lastTraceCheckTime_`, `cachedTraceAlive_`) の排他も兼ねる (§9.15-D, §7.5) |
 
 ### 14.2 プロセス間 Mutex
 
@@ -2091,6 +2106,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 ```
 jobCs_ → trackedCs_ (RefreshJobObjectPids で使用)
 manifestCs_ → policyCs_ (RegistryPolicyManager の SaveManifest() だけ。policyCs_ の中のコードは manifestCs_ を取らない)
+lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の中のコードは lifecycleMtx_ を取らない。§7.5)
 ```
 
 その他のロックは同時取得されないか、単独で使用される。
@@ -2847,6 +2863,10 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**ETW の開始・停止の後始末 (Engine)**
+
+- **ETW の開始・停止の後始末**: コンシューマーが自分で終わったあと (`OpenTraceW` の失敗、`ProcessTrace` が返った場合) に ETW を再起動すると、`std::terminate` でサービスが終了していた。`Start()` と `Stop()` を直列化し、残っているもの (コンシューマーのスレッド、トレースハンドル、セッション) の有無で後始末するようにした。エンジンの停止と ETW の再起動が重なっても、停止の最後に必ずコンシューマーとセッションを回収する。セッション名の接頭辞をコンストラクターで渡せるようにした (ユニットテスト用。サービスは変わらない) (§7.5, §12.8)
 
 **レジストリポリシーの所有の記録 (Engine / 共通)**
 

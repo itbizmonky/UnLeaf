@@ -274,7 +274,9 @@ if(UNLEAF_BUILD_TESTS)
         tests/test_logger.cpp
         tests/test_engine_logic.cpp
         tests/test_engine_policy.cpp
+        tests/test_process_monitor.cpp
         src/engine/engine_logic.cpp
+        src/service/process_monitor.cpp
         ${COMMON_SOURCES}
         ${COMMON_HEADERS}
     )
@@ -288,6 +290,7 @@ if(UNLEAF_BUILD_TESTS)
         advapi32
         kernel32
         user32
+        tdh                            # process_monitor.cpp (ETW event parsing)
         nlohmann_json::nlohmann_json   # config.cpp (legacy JSON migration)
     )
 
