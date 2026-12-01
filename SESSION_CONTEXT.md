@@ -1,7 +1,7 @@
 # UnLeaf Project Context (v1.1.9)
 
-> **最終更新**: 2026-11-30
-> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースのコード変更あり: ① 設定ファイルの保存と読み込みの安全性 (`68d4e1a`)、② 登録名の検証 (`1aa0eec`)、ログ出力で Service が落ちる不具合の修正 (`25b3683`)、置き換えたファイルの DACL の修正 (`975aa08`、CI の失敗を解消) (いずれも 2026-11-30、§2・§7)。改修は 4 つに分けて順に進めており、残り 2 つ。2026-11-29 から開発プロセスに第三者AIレビュー (xreview) を導入 (§10-D)**
+> **最終更新**: 2026-12-01
+> **ステータス**: **v1.1.9 リリース済み (2026-10-01)・純 Release 運用中。未リリースのコード変更あり: ① 設定ファイルの保存と読み込みの安全性 (`68d4e1a`)、② 登録名の検証 (`1aa0eec`)、ログ出力で Service が落ちる不具合の修正 (`25b3683`)、置き換えたファイルの DACL の修正 (`975aa08`、CI の失敗を解消) (いずれも 2026-11-30)、③ レジストリポリシーの所有の記録 (`8d0ac41`、2026-12-01) (§2・§7)。改修は 4 つに分けて順に進めており、残り 1 つ (サービス登録)。2026-11-29 から開発プロセスに第三者AIレビュー (xreview) を導入 (§10-D)**
 
 ---
 
@@ -24,13 +24,14 @@
 
 | 検証項目 | 結果 |
 |---------|------|
-| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。その後、未リリースのコード変更を 2 件 commit 済み (下の行) |
-| 未リリースの改修 (2026-11-28 の総合レビューの最優先項目) | 4 つに分けて、計画 → Gate1 → 実装 → Gate2 → commit の順に進めている。① **設定ファイルの保存と読み込み: 完了** (`68d4e1a`)。② **登録名の検証: 完了** (`1aa0eec`)。どちらも 2026-11-30。§7。③ レジストリ、④ サービス登録: 未着手。③ では、マニフェストの形式 (非 ASCII の名前とパス、注釈や見出しと区別できない子プロセスの名前)、非 ASCII の名前の大文字小文字の同一性、255 文字を超える名前の IFEO キーも扱い、その後に記号の拡張を非 ASCII を含む名前に広げる。実装前の状態は `backup/pre-step1a-20261130` ブランチ (`0104c87`) とローカルの `#BACKUP\UnLeaf_src_20261130_pre-step1a.zip` (git 管理外のファイルを含む全体) に保存済み |
+| リリース | ✅ **v1.1.9** (2026-10-01) を GitHub Release 公開済み (`UnLeaf_v1.1.9.zip`・SHA-256 `541FE83C…70773F`)。その後、未リリースのコード変更を commit 済み (下の行) |
+| 未リリースの改修 (2026-11-28 の総合レビューの最優先項目) | 4 つに分けて、計画 → Gate1 → 実装 → Gate2 → commit の順に進めている。① **設定ファイルの保存と読み込み: 完了** (`68d4e1a`)。② **登録名の検証: 完了** (`1aa0eec`)。どちらも 2026-11-30。③ **レジストリポリシーの所有の記録: 完了** (`8d0ac41`、2026-12-01。マニフェストの形式 (非 ASCII の名前とパス、注釈や見出しと区別できない子プロセスの名前)、非 ASCII の名前の大文字小文字の同一性、255 文字を超える名前の IFEO キー、記号の拡張を非 ASCII を含む名前へ広げる件も含む)。§7。④ サービス登録: 未着手 (Manager が、登録された Service の実行ファイルを基準に判断すること、登録解除の順序 (解除に失敗したら登録を残す) を扱う)。実装前の状態は `backup/pre-step1a-20261130` ブランチ (`0104c87`) とローカルの `#BACKUP\UnLeaf_src_20261130_pre-step1a.zip` (git 管理外のファイルを含む全体) に保存済み |
 | ① の実機確認 | ✅ 管理者権限の Manager での対象の追加・削除とログ切り替え、壊した見出しでの保存停止と復帰、旧言語ファイルの移行をユーザーが確認済み (2026-11-30)。FAT32/exFAT での保存は未確認 |
+| ③ の未確認事項 | 管理者権限の実機 (HKLM、LocalSystem の Service と昇格した Manager) での確認は、ユーザーに手順を依頼する。確認する内容: 旧形式のマニフェストが、Service の起動で新形式に変換されること / IFEO・PowerThrottling の値が付き、Service の停止で UnLeaf の値だけが消え、他のツールの値が残ること / 日本語の名前・フォルダーの対象の適用と解除 / 「サービス登録解除」のあとのライブログ。FAT32/exFAT での動作 (ACL がないボリュームでは、レジストリの適用を行わない) も未確認 |
 | ② の未確認事項 | Manager での確認 (空白や括弧を含む名前の追加・削除・切り替え、失敗のメッセージ、256〜260 文字のパス、長いパスの項目の操作、起動時の診断のログ) は、ユーザーに手順を依頼中。2026-11-30 の 1 回目は、配備先の exe が ① の版のままだったため無効 (差し替えの手順の書き忘れ)。その確認で、259 文字の名前で Service が起動のたびに落ちる既存の不具合が見つかり、`25b3683` で修正した |
 | 改修の合間の修正 (2026-11-30) | `25b3683`: 名前やパスを固定長のバッファに書くログ出力 (`swprintf_s`) が、長い名前やパスで Service を強制終了させていた (`0xC0000409`)。`_snwprintf_s(_TRUNCATE)` に統一し、統計の PERSISTENT の一覧は `engine_logic::FormatPersistentList` で長さを抑えて作る。`975aa08`: 置き換えたファイルの DACL から、Windows のバージョンによって自動継承のフラグが落ちていた (① 以降、main の CI がこのテストで失敗していた)。保護のない DACL は明示的な ACE だけを名前で付けて OS に継承を計算させ、元と一致した場合だけ使う。一致しなければ元の ACE をそのまま書く。どちらも Gate1・Gate2 を 2 往復ずつで PASS。CI は `975aa08` で成功に戻った |
-| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-11-30、`975aa08` まで)。`build\Release` は未リリース版。実機配備は ① の版 (2026-11-30 19:28 のビルド) |
-| ユニットテスト | ✅ 233/233 PASS (2026-11-30。① で 151 → 200、② で 200 → 223、合間の修正で 223 → 233)。CI (GitHub Actions) も成功 |
+| ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-12-01、`8d0ac41`)。`build\Release` は未リリース版。実機配備は ① の版 (2026-11-30 19:28 のビルド)。③ の実機確認では、最新の `build\Release` に差し替える |
+| ユニットテスト | ✅ 299 件中 298 件 PASS・1 件 SKIP (2026-12-01。SKIP は別プロセスで動かす補助テスト。① で 151 → 200、② で 200 → 223、合間の修正で 223 → 233、③ で 233 → 299)。CI (GitHub Actions) は ③ の push の結果を確認する |
 | 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ v1.1.9 の Manager 修正版を配備済み (2026-10-01 の実機 `UnLeaf.ini` で `[Manager]` の空行区切り・`Language=` の反映を確認) |
 | 配布ページ / 導線 | ✅ neomusha.com の配布ページ (`https://www.neomusha.com/posts/unleaf/`) は v1.1.9 反映済み (neomusha-blog `a1f72d6` / `febc107`)。2026-11-26 に GitHub の Website 欄を同 URL に設定し、README.md / README_EN.md 冒頭にリンクを追加 (`b509ff3`)。neomusha.com 運用セッションからの依頼 (被リンク確保が目的) で対応済み・報告済み |
 | Incident #2/#3 + 2026-08〜09 クラッシュ | ✅ 根本原因確定・v1.1.8 で修正リリース済み (`InitialScan` の親 PID 循環 → 無限再帰)。循環が実機で再発していないため、実機での実証は未了。詳細は §8 |
@@ -40,12 +41,12 @@
 
 > 実装履歴は §7、リリース履歴・手順は §9 を参照。
 
-### ドキュメント状態 (2026-11-30 更新)
+### ドキュメント状態 (2026-12-01 更新)
 
 | ファイル | 状態 |
 |---------|------|
-| `docs/Engine_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① を §9.5・§9.6・§14.2 など、② を §9.1・§10.4・§17.3 などに反映し、変更履歴の「未リリース」の項に両方を記載) |
-| `docs/Manager_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① ② を §4.2・§4.4.1・§12.1〜§12.3 と変更履歴の「未リリース」の項に反映済み。.gitignore 対象) |
+| `docs/Engine_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① を §9.5・§9.6・§14.2 など、② を §9.1・§10.4・§17.3 などに反映、③ を §10 (v6)・§12.4・§14・§17.3・付録 C/D に反映し、変更履歴の「未リリース」の項に 3 つを記載) |
+| `docs/Manager_Specification.md` | ✅ 最新 (ヘッダは v1.1.9・2026-10-01 のまま。① ② ③ を §4.2・§4.4.1・§12.1〜§12.3 と変更履歴の「未リリース」の項に反映済み。.gitignore 対象) |
 | `docs/UI_RULES.md` | ヘッダは v1.1.0・2026-04-06 のまま (v1.1.7 の Manager 多言語化・メニューバーの反映要否は未確認、§10-E) |
 | `docs/GitHub_CI_Operation.md` | §10「リリース手順テンプレート」を 2026-11-26 に追加 (コミット→タグ→push→ZIP→`gh release create`)。最終更新日も 2026-11-26 に更新 (Version は v1.1.0 のまま) |
 | `README.md` / `README_EN.md` | ✅ 最新 (v1.1.9・配布ページリンク追加済み) |
@@ -88,12 +89,12 @@ IPC レート制御: WM_TIMER (1s) → 3 秒ゲート → `PostMessage(WM_IPC_RE
 ```
 src/
 ├── common/                  (公開・Service/Manager 共通)
-│   ├── types.h              VERSION 定数 (L"1.1.9"), ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath, 対象の検証 (IsValidProcessName / IsValidTargetEntry / IsIniSafeTargetKey)
+│   ├── types.h              VERSION 定数 (L"1.1.9"), ServiceState enum, CriticalSection, CanonicalizePath, NormalizePath, FoldCase (名前とパスの大文字小文字をレジストリと同じ規則で比べる), ResolveFinalPath, 対象の検証 (IsValidProcessName / IsValidTargetEntry / IsIniSafeTargetKey)
 │   ├── logger.h/cpp         LightweightLogger (100KB ローテーション)
 │   ├── config.h/cpp         UnLeafConfig (INI パーサ, [Manager] WindowX/…/Language/LogColumnOrder の永続化。Service/Manager 両プロセスが使用)。保存はアトミック + Global\UnLeafConfigSave で直列化、読めない・壊れたファイルでは保存を停止、Service は PersistLogEnabled で LogEnabled の行だけを書く
-│   ├── file_utils.h/cpp     WriteFileAtomically (一時ファイル + ハンドル経由のリネーム、DACL 維持) / ReadWholeFile (書き込み中は Retry)
+│   ├── file_utils.h/cpp     WriteFileAtomically (一時ファイル + ハンドル経由のリネーム、DACL 維持または指定、任意でリネーム後のフラッシュ) / ReadWholeFile (書き込み中は Retry) / ボリュームの ACL 対応の判定、書き込める主体の取得
 │   ├── crash_handler.h/cpp  SetUnhandledExceptionFilter + MiniDumpWriteDump ([Logging] CrashDump=1 時のみ)
-│   ├── registry_manager.h/cpp RegistryPolicyManager v5 (IFEO/PT split, per-entry state machine, lock-free pending queue, proactive reconciliation)
+│   ├── registry_manager.h/cpp RegistryPolicyManager v6 (IFEO/PT split, 所有の記録 (元の値・作ったキー) の先行記録と値だけの復元, UTF-8 の新形式マニフェスト + 保護された DACL, per-entry state machine, lock-free pending queue, proactive reconciliation)
 │   ├── scoped_handle.h      ScopedHandle / ScopedSCMHandle / WaitHandle RAII
 │   ├── security.h
 │   └── win_string_utils.h/cpp unleaf::Utf8ToWide / WideToUtf8
@@ -251,6 +252,7 @@ ctest --test-dir build -C Release --output-on-failure
 | 未リリース ② | **登録名の検証** (`1aa0eec`。`types.h`・`config.h/cpp`・`registry_manager.h/cpp`・Manager): ① ASCII だけの名前に空白と記号を許す (`notepad++.exe` などが Service の読み込みで捨てられていた)。非 ASCII を含む名前は従来どおり。② すべての対象に INI で読み戻せる条件 (`IsIniSafeTargetKey`) を課し、パスは禁止文字を検査 (`\\?\` 系の接頭辞は引き続き有効)。③ `AddTarget` が `AddTargetResult` を返し、読み込みと同じ規則で検査 (パスの重要プロセスはファイル名で判定)。Manager は結果ごとにメッセージ (文字列キー 46 → 48)。④ Manager の入力欄と一覧の固定長配列 (255 文字での切り詰め、長いパスでのあふれ、「(disabled)」の取り違え) を解消。⑤ UTF-8 として正しくない対象を適用しない。旧 JSON に INI で表せない名前があれば移行しない。⑥ 保存を止めた理由をログに残し、Manager はロガーを設定より先に初期化。⑦ マニフェストの PowerThrottle の行を、`=` を含むパスやファイル名でも正しく分け、読み戻せない組はレジストリに書かない。Gate1 は 3 往復で PASS、Gate2 は 3 往復で合意不成立 (残りは公開仕様書の文言 1 件で、Claude も同意) → ユーザーの判断で文言を直して 4 回目で PASS。Release ビルド警告ゼロ・223/223 PASS | 2026/11/30 |
 | 未リリース (修正) | **ログ出力で Service が落ちる不具合** (`25b3683`。`engine_core.cpp`・`registry_manager.cpp`・`engine_logic.h/cpp`): 名前やパスを固定長のバッファに書くログ 18 か所を `_snwprintf_s(_TRUNCATE)` に。統計の PERSISTENT の一覧は `FormatPersistentList` (長さの上限、打ち切ったら `...`、DEBUG のときだけ作る)。名前の上限 (260) は変えない。231/231 PASS | 2026/11/30 |
 | 未リリース (修正) | **置き換えたファイルの DACL** (`975aa08`。`file_utils.cpp`): 保護のない DACL は明示的な ACE だけを `SetNamedSecurityInfoW` で付け、ACE の並びと保護の有無が元と一致したら使う。一致しなければ元の ACE を `SetKernelObjectSecurity` でそのまま書く (自動継承のフラグは落ちる)。それでも一致しなければ保存を失敗にする。CI の失敗を解消。233/233 PASS | 2026/11/30 |
+| 未リリース ③ | **レジストリポリシーの所有の記録** (`8d0ac41`。`registry_manager.h/cpp`・`file_utils.h/cpp`・`types.h`・`config.cpp`・`engine_core.cpp`・Manager の 1 か所): ① 解除が他の設定を巻き込まない。IFEO は UnLeaf が書いた `CpuPriorityClass` (現在の値が UnLeaf の値のときだけ) の値を戻すか消し、キーは UnLeaf が作ったと記録した空のものだけを消す (以前は `PerfOptions` と親キーを丸ごと消していた)。② 書く前の元の値と作ったキーを、レジストリを変える前にマニフェストへ記録して永続化する (先行記録)。記録できなければレジストリに触れない。③ 解除に失敗したものは、メモリにもマニフェストにも残してやり直す。ハイブを `RegFlushKey` で永続化してから記録を消す。`RemoveAllPolicies()` はすべて解除できたかを返し、Manager は残りがあることをログに出す。④ マニフェストを UTF-8 の新形式 (version 2) にして、日本語などの名前・パスと、先頭が `;`・`[` の名前も保存できる。旧形式は厳密に読み、起動時に新形式へ変換する。解釈できない・信頼できないマニフェストは、上書きも削除もせず、レジストリを変えない。新形式は SYSTEM と Administrators だけが変更できる DACL を付ける。⑤ `FoldCase`: 名前とパスの大文字小文字をレジストリと同じ規則 (UTF-16 の 1 単位ごとの OS の大文字化) で比べる。⑥ 255 文字を超える名前は IFEO を使わず PT だけで適用。名前の記号を非 ASCII を含む名前にも許す。⑦ ACL を保持できないボリューム (FAT32・exFAT) ではレジストリの適用をしない。⑧ 定期検証 (SafetyNet) は、追跡中のプロセスがなくても動く。ジャンクション・シンボリックリンクを解決した実体のパスも設定にあるものとして扱う。Gate1 は 3 往復 + ユーザー指示の 1 往復でも合意不成立 (すべて計画に反映してユーザーが実装を指示)。Gate2 は 3 往復で合意不成立: 残りは旧形式のマニフェストを信頼する範囲 1 件で、ユーザーの判断で現在の実装のまま commit。Release ビルド警告ゼロ・298/299 PASS (1 件 SKIP) | 2026/12/01 |
 
 ---
 
@@ -400,8 +402,8 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 | 報告 | 計画と完了報告の末尾にレビュー結果を付ける。Codex の指摘に反論・保留したものは、1件ずつ要点と理由を載せる（ユーザーが記録を開かなくても分かるようにする） |
 | 選定理由 | Google の個人向けプランは、他社エージェントから CLI を呼ぶことを規約で認めていない。GitHub 上のレビューBotは push 後のレビューになるため、要件を満たさない |
 | 実装 | `/xreview` スキル (`.claude/skills/xreview/`。.gitignore 対象)。設計書は `.claude/plans/ThirdParty_Review_Design.md`、レビューログは `.claude/reviews/` |
-| 実績 | 2026-11-30 に本番適用を開始。最初の改修を 4 つに分けた。1 つ目 (設定ファイル) は Gate1・Gate2 とも 3 往復で PASS (指摘は Gate1 が 6 → 1 → 1 件、Gate2 が 5 → 3 → 1 件)。Gate2 で、UTF-16 の INI を上書きする経路などの実際の不具合を見つけた。2 つ目 (登録名の検証) は Gate1 が 3 往復で PASS。Gate2 は 3 往復で合意不成立になり、ユーザーの判断で 4 回目に PASS (指摘は 5 → 3 → 2 → 0 件)。既存の `\\?\C:/` 形式のパスを消す経路と、`=` を含むパスでレジストリの設定を解除できない経路を見つけた |
-| 今後 | 改修の残り 2 つ → Phase 2 (Stop フックで強制) → Phase 3 (5〜10タスク後に効果を評価)。利用条件が変わったときの扱いは設計書 §8 |
+| 実績 | 2026-11-30 に本番適用を開始。最初の改修を 4 つに分けた。1 つ目 (設定ファイル) は Gate1・Gate2 とも 3 往復で PASS (指摘は Gate1 が 6 → 1 → 1 件、Gate2 が 5 → 3 → 1 件)。Gate2 で、UTF-16 の INI を上書きする経路などの実際の不具合を見つけた。2 つ目 (登録名の検証) は Gate1 が 3 往復で PASS。Gate2 は 3 往復で合意不成立になり、ユーザーの判断で 4 回目に PASS (指摘は 5 → 3 → 2 → 0 件)。既存の `\\?\C:/` 形式のパスを消す経路と、`=` を含むパスでレジストリの設定を解除できない経路を見つけた。3 つ目 (レジストリ) は Gate1 が 3 往復 + 1 往復、Gate2 が 3 往復でどちらも合意不成立。Gate2 では、定期検証が追跡対象なしで止まる、修復が先行記録を通らない、同名の別パスを残すと外したパスの記録が残る、といった実際の不具合を見つけた |
+| 今後 | 改修の残り 1 つ → Phase 2 (Stop フックで強制) → Phase 3 (5〜10タスク後に効果を評価)。利用条件が変わったときの扱いは設計書 §8 |
 
 ### 10-E. バックログ
 
