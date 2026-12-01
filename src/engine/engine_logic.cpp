@@ -117,4 +117,20 @@ std::string FormatStatusJson(const std::string& version) {
     return "{\"running\": true, \"version\": \"" + escaped + "\"}";
 }
 
+bool ShouldRetryEtwFromDegraded(uint64_t nowMs, uint64_t baseMs, uint64_t intervalMs,
+                                bool permanentFailure) noexcept {
+    if (permanentFailure) return false;
+    if (nowMs < baseMs) return false;  // compared before subtracting: no unsigned wrap-around
+    return nowMs - baseMs >= intervalMs;
+}
+
+EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept {
+    if (in.eventsIncreased) return EtwRecoveryStep::Confirmed;
+    if (!in.deadlinePassed) return EtwRecoveryStep::Wait;
+    if (in.fromDegraded) return EtwRecoveryStep::FallBackToDegraded;
+    if (!in.targetRunning) return EtwRecoveryStep::AssumeHealthy;
+    return (in.retryCount + 1 >= 2) ? EtwRecoveryStep::FallBackToDegraded
+                                    : EtwRecoveryStep::RestartAgain;
+}
+
 } // namespace engine_logic

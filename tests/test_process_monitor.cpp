@@ -249,3 +249,33 @@ TEST_F(ProcessMonitorTest, ConcurrentStartAndStopEndWithNoSessionLeft) {
     EXPECT_EQ(ControlSessionByName(monitor.SessionName(), EVENT_TRACE_CONTROL_QUERY),
               static_cast<ULONG>(ERROR_WMI_INSTANCE_NOT_FOUND));
 }
+
+TEST_F(ProcessMonitorTest, LastStartStatusIsZeroAfterASuccessfulStart) {
+    SeenPids seen;  // declared first: it must outlive the monitor (and its consumer)
+    ProcessMonitor monitor(UniquePrefix(L"StartStatus"));
+
+    EXPECT_EQ(monitor.LastStartStatus(), 0u);
+    ASSERT_TRUE(monitor.Start(seen.Callback()));
+    EXPECT_EQ(monitor.LastStartStatus(), 0u);
+    monitor.Stop();
+}
+
+// The recovery check counts Kernel-Process events only: they grow when a process starts,
+// and never exceed the count of all events (which also includes headers and the like).
+// (Whether events of another provider are left out is not tested here: that needs feeding
+// the private callback a synthetic event.)
+TEST_F(ProcessMonitorTest, ProviderEventCountGrowsWithKernelProcessEvents) {
+    SeenPids seen;  // declared first: it must outlive the monitor (and its consumer)
+    ProcessMonitor monitor(UniquePrefix(L"ProviderCount"));
+
+    ASSERT_TRUE(monitor.Start(seen.Callback()));
+    ASSERT_TRUE(WaitUntil([&] { return monitor.GetProviderEventCount() > 0; }, 10000,
+                          [] { RunShortProcess(); }))
+        << "no Kernel-Process event was counted";
+    monitor.Stop();
+
+    // Compared once the consumer has been joined: while it runs, the two counters are read
+    // at different moments.
+    EXPECT_GT(monitor.GetProviderEventCount(), 0u);
+    EXPECT_LE(monitor.GetProviderEventCount(), monitor.GetEventCount());
+}

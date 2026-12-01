@@ -780,7 +780,7 @@ sessionHealthy_ == false? ──→ false (ロック不要: atomic fast path)
 
 `IsHealthy()` は `const` メンバ関数だが、mutable なヘルスチェック状態 (`lastCheckedLost_`, `lastTraceCheckTime_`, `cachedTraceAlive_`) を更新する。これらは `stopMtx_` で保護される。
 
-EngineCore は 30 秒ごとに `IsHealthy()` を呼び出し、不健全な場合は ETW セッションの再起動を試みる。再起動に失敗した場合、`DEGRADED_ETW` モードに遷移する。
+EngineCore は 30 秒ごとに `IsHealthy()` を呼び出し、不健全な場合は `RestartETW()` で ETW セッションの再起動を試みる (復帰確認中は試みない)。再起動に失敗した場合、`DEGRADED_ETW` モードに遷移する。`DEGRADED_ETW` からは、10 分ごとに再起動を試み、イベントの受信を確認したら `NORMAL` に戻る (アクセス拒否のときは試みない。§15.3)。アクセス拒否かどうかは `ProcessMonitor::LastStartStatus()` で判断する (`Start()` の、最後に失敗した `StartTraceW`・`EnableTraceEx2` の status。`Start()` がそれらを越えれば 0)。
 
 > **ETW 再起動時のイベント空白について**: ETW セッションの `Stop()` → `Start()` 中に極短時間のイベント空白が生じる可能性があるが、実害なし (確認済み)。Safety Net (10 秒間隔) が常時稼働しており、空白中に EcoQoS が再適用されても次回 Safety Net チェックで検出・解除される。ETW ヘルスチェック (30 秒インターバル) + 自動再起動機能の組み合わせで対処している。
 
@@ -1867,14 +1867,24 @@ Thread Start イベントは非常に頻繁に発火するため、`trackedProce
 PerformPeriodicMaintenance(now)
   │
   ├── ETW ヘルスチェック (30s ごと)
-  │   ├── operationMode_ == NORMAL && !processMonitor_.IsHealthy()
-  │   │   ├── processMonitor_.Stop()
-  │   │   ├── processMonitor_.Start(callbacks)
-  │   │   │   成功 → LOG "Session restarted successfully"
-  │   │   │   失敗 → operationMode_ = DEGRADED_ETW
-  │   │   │          LOG "Restart failed - switching to DEGRADED mode"
-  │   │   └── 成功しても失敗しても lastEtwHealthCheck_ = now
-  │   └── NORMAL && healthy → skip
+  │   ├── operationMode_ == NORMAL && etwState_ != VERIFYING_RECOVERY
+  │   │   && !processMonitor_.IsHealthy()
+  │   │   └── RestartETW() (§15.3。etwState_ と operationMode_ を同時に更新する)
+  │   │       成功 → etwState_ = VERIFYING_RECOVERY (Phase A が受信を確認する)
+  │   │       失敗 → etwState_ = DEGRADED, operationMode_ = DEGRADED_ETW
+  │   │              LOG "Restart failed - transitioning to DEGRADED_ETW"
+  │   ├── 復帰確認中 (VERIFYING_RECOVERY) は再起動しない
+  │   └── lastEtwHealthCheck_ = now
+  │
+  ├── ETW 障害検知と復帰確認 (30s ごと。Phase A / Phase B。§15.3)
+  │
+  ├── DEGRADED_ETW からの再試行 (§15.3)
+  │   ├── operationMode_ == DEGRADED_ETW && etwState_ != VERIFYING_RECOVERY
+  │   ├── ShouldRetryEtwFromDegraded(now, 前回の試行 (なければ起動時刻),
+  │   │                              ETW_DEGRADED_RETRY_INTERVAL_MS = 10 分,
+  │   │                              LastStartStatus() == ERROR_ACCESS_DENIED)
+  │   └── 真 → LOG "Retrying from DEGRADED_ETW" → RestartETW()
+  │           (モードは DEGRADED_ETW のまま。受信の確認で NORMAL)
   │
   ├── Job Object PID リフレッシュ (5s ごと)
   │   ├── jobObjects_.empty() → skip (ロック取得のみで判定)
@@ -2132,6 +2142,7 @@ lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の�
 | `persistentEnforceSkipped_` | `atomic<uint32_t>` | PERSISTENT enforce スキップ数 |
 | `error5Count_` | `atomic<uint32_t>` | ERROR_ACCESS_DENIED 累計 |
 | `error87Count_` | `atomic<uint32_t>` | ERROR_INVALID_PARAMETER 累計 |
+| `operationMode_` | `atomic<OperationMode>` | 縮退運転のモード。制御スレッドが書き、IPC スレッドの `GetHealthInfo()` が読む |
 | `shutdownWarnings_` | `atomic<uint32_t>` | シャットダウン時の警告数 |
 | `ntApiSuccessCount_` | `atomic<uint32_t>` | NT API 成功数 |
 | `ntApiFailCount_` | `atomic<uint32_t>` | NT API 失敗数 |
@@ -2230,28 +2241,60 @@ ReopenProcessHandle(pid)
 ### 15.3 ETW 復旧
 
 ```
-PerformPeriodicMaintenance() (30s ごと)
+PerformPeriodicMaintenance()
   │
-  ├── operationMode_ == NORMAL && !processMonitor_.IsHealthy()
-  │   │
-  │   ├── processMonitor_.Stop()
-  │   ├── processMonitor_.Start(callbacks)
-  │   │   成功 → LOG "Session restarted successfully"
-  │   │   失敗 → operationMode_ = DEGRADED_ETW
-  │   │           LOG "Restart failed - switching to DEGRADED mode"
+  ├── (30s ごと) operationMode_ == NORMAL && etwState_ != VERIFYING_RECOVERY
+  │   && !processMonitor_.IsHealthy()
+  │   └── RestartETW()
+  │
+  ├── (30s ごと) Phase B: hot stall / cold dead (NORMAL のみ) → RestartETW()
+  │
+  ├── (30s ごと) Phase A: etwState_ == VERIFYING_RECOVERY のとき
+  │   engine_logic::DecideEtwRecoveryStep(Kernel-Process のイベントが増えたか,
+  │                                       期限 (再起動から 30s) を過ぎたか,
+  │                                       対象が動いているか, 縮退からの試行か, 再起動の回数)
+  │   「増えたか」は GetProviderEventCount() (Kernel-Process のイベントだけを数える) を、
+  │   再起動の直後の値と比べる。GetEventCount() はヘッダーなども数えるので、
+  │   ヘッダーだけが届くセッションを復帰と見なしてしまう
+  │   ├── Confirmed          → etwState_ = HEALTHY
+  │   │                        縮退からの試行なら operationMode_ = NORMAL
+  │   │                        (LOG "Recovered from DEGRADED_ETW")
+  │   ├── Wait               → 待つ
+  │   ├── RestartAgain       → (NORMAL からの復帰の 1 回目の失敗) RestartETW()
+  │   ├── FallBackToDegraded → etwState_ = DEGRADED, operationMode_ = DEGRADED_ETW
+  │   │                        (NORMAL からの 2 回目の失敗、または縮退からの試行の失敗。
+  │   │                         縮退からの試行は、対象の有無によらず、2 回目の再起動をしない)
+  │   └── AssumeHealthy      → (NORMAL からの復帰で、対象が動いていない) etwState_ = HEALTHY
+  │
+  ├── operationMode_ == DEGRADED_ETW && etwState_ != VERIFYING_RECOVERY
+  │   └── 前回の試行 (なければ起動時刻) から 10 分 (ETW_DEGRADED_RETRY_INTERVAL_MS) で
+  │       RestartETW()。LastStartStatus() == ERROR_ACCESS_DENIED (権限不足。再試行で
+  │       直らない) のときは試みない
   │
   └── operationMode_ == DEGRADED_ETW
       │
       └── 20s ごとに InitialScanForDegradedMode()
-          (Toolhelp32 でプロセス一覧スキャン)
+          (Toolhelp32 でプロセス一覧スキャン。縮退からの試行の受信確認の間も続ける)
+
+RestartETW()
+  ├── 停止の要求があれば何もしない (EngineCore::Stop() が最後に回収する。§12.8)
+  ├── processMonitor_.Stop() → Sleep(50) → (停止の要求の再確認) → processMonitor_.Start()
+  ├── lastEtwRestartTime_ = 今 (成功・失敗とも)
+  ├── 成功 → etwState_ = VERIFYING_RECOVERY (期限 = 今 + ETW_RECOVERY_VERIFY_MS)
+  │          (operationMode_ は変えない)
+  └── 失敗 → etwState_ = DEGRADED, operationMode_ = DEGRADED_ETW
 ```
+
+縮退からの再試行で、`NORMAL` に戻すのは、イベントの受信を確認してから。`Start()` の成功は、コンシューマーが起動したことだけで、受信を意味しない。確認の間は、`DEGRADED_ETW` のフォールバックのスキャンを続け、IPC の応答 (`engine.mode`) も `DEGRADED_ETW`、全体の `status` も `degraded` のまま (`VERIFYING_RECOVERY` は内部状態で、IPC には出さない)。
+
+アクセス拒否 (`StartTraceW` の status=5。ETW のセッションを開始する権限がない。非昇格での `debug` 起動など) は永続的な権限不足で、再試行では直らないので、試みない。再試行で直る見込みがあるのは、一時的な失敗 (ETW のセッション数の上限など) や、「開始はできたがイベントが届かない」状態。
 
 ### 15.4 縮退運転 (OperationMode)
 
 | モード | 条件 | 動作 |
 |--------|------|------|
 | `NORMAL` | ETW 正常 | ETW イベント駆動 + Safety Net |
-| `DEGRADED_ETW` | ETW 障害 | 20s ごとの Toolhelp32 フォールバックスキャン |
+| `DEGRADED_ETW` | ETW 障害 | 20s ごとの Toolhelp32 フォールバックスキャン。10 分ごとに ETW の再起動を試み、受信を確認したら `NORMAL` に戻る (アクセス拒否では試みない。§15.3) |
 | `DEGRADED_CONFIG` | 設定読み込み失敗 | 限定機能 (未使用) |
 
 ### 15.5 エラーログ抑制
@@ -2587,6 +2630,7 @@ IsValidTargetEntry(entry)  ← パス
 | `ETW_RESTART_COOLDOWN_MS` | 180,000 | ETW 障害検知 → 再起動の最短間隔 ms。Phase B (障害検知) にのみ適用 (§9.18) |
 | `ETW_COLD_DEAD_THRESHOLD_MS` | 240,000 | 起動/再起動後 eventCount=0 が続く cold dead 判定猶予 ms。COOLDOWN+60s の余裕で設計 (§9.18) |
 | `ETW_RECOVERY_VERIFY_MS` | 30,000 | 再起動後に eventCount 増加を確認する猶予 ms。超過で retry/DEGRADED 遷移 (§9.18) |
+| `ETW_DEGRADED_RETRY_INTERVAL_MS` | 600,000 | `DEGRADED_ETW` 中に ETW の再起動を試みる間隔 ms (前回の試行、または起動から)。アクセス拒否では試みない (§15.3) |
 | `ETW_MIN_EVENTS_FOR_CHECK` | 100 | hot stall パス専用の誤検知防止閾値。cold dead パスには不要 (§9.18) |
 
 容量制限定数 (`size_t` 型):
@@ -2884,6 +2928,10 @@ IsValidTargetEntry(entry)  ← パス
 - **`CMD_GET_STATUS` の version**: 固定の `"1.00"` ではなく、`VERSION` 定数を返す (応答の形は変わらない。§付録 B)。
 - **登録解除の順序**: Manager は、停止した Service のあとで、登録されている Service の実行ファイルのフォルダーのマニフェストから解除し、すべて解除できたときだけ登録を削除する。解除できなかったときは、登録を残して再試行できるようにする (§10)。
 - **旧版 (v1.1.9 以前) の Service**: 停止時に、解除の成否によらずマニフェストを削除する。Manager は、旧形式のマニフェストを、停止の間だけ削除を共有しない形で開いておき、削除を失敗させて記録を残す。新版の Service は、解除に失敗した記録を残すので、この保持は要らない。旧版の Service を停止すると、旧版自身の動作 (上の「解除が他の設定を巻き込まない」を参照) で、他のツールが作った値が消えることがある (新版の Service では起きない)。Manager は、解除できていない記録が残っている間は、サービスを開始させない。手動で有効に戻して旧版を使い続けると、現行形式に変換された記録を旧版が読めず、失うことがある (旧版には戻さない、という §10.4 の注意と同じ)。
+
+**縮退した ETW の再試行 (Engine)**
+
+- **縮退した ETW の再試行**: `DEGRADED_ETW` に入ると、サービスを再起動するまで ETW に戻らなかった。10 分ごとに再起動を試み、Kernel-Process のイベントの受信を確認したら `NORMAL` に戻る (復帰の確認は、ヘッダーなどを除いた `GetProviderEventCount()` で行う。NORMAL からの復帰の確認も同じ)。確認の間は縮退のまま (フォールバックのスキャンを続ける)。`operationMode_` を atomic にした (IPC スレッドが読む)。アクセス拒否 (権限不足) のときは試みない。30 秒ごとの旧ヘルスチェックの再起動は `RestartETW()` に一本化し、`etwState_` と `operationMode_` を同時に更新する (失敗時のログは `Restart failed - transitioning to DEGRADED_ETW` に変わる)。判断は `engine_logic::ShouldRetryEtwFromDegraded`・`DecideEtwRecoveryStep` (§7.3, §12.9, §15.3, §15.4)。この項目は、「ETW の開始・停止の後始末」の項を前提にする
 
 **設定ファイルの保存と読み込みの安全性 (Engine / 共通)**
 

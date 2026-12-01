@@ -73,4 +73,35 @@ std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint
 // result is valid JSON.
 std::string FormatStatusJson(const std::string& version);
 
+// A DEGRADED_ETW engine tries ETW again once `intervalMs` has passed since `baseMs` (the
+// last attempt, or the engine start). A permanent failure (no privilege to start an ETW
+// session) is never retried. A `nowMs` older than `baseMs` (taken before a restart in the
+// same maintenance pass) means "not yet".
+bool ShouldRetryEtwFromDegraded(uint64_t nowMs, uint64_t baseMs, uint64_t intervalMs,
+                                bool permanentFailure) noexcept;
+
+// What the ETW recovery check (after a restart, state VERIFYING_RECOVERY) does next.
+enum class EtwRecoveryStep {
+    Wait,                // not confirmed yet, deadline not reached
+    Confirmed,           // events increased: the session delivers
+    RestartAgain,        // deadline passed with targets running: restart once more
+    FallBackToDegraded,  // give up: ETW state DEGRADED, mode DEGRADED_ETW
+    AssumeHealthy        // deadline passed with no target running (nothing to tell by)
+};
+
+struct EtwRecoveryInput {
+    bool     eventsIncreased;  // the event count grew since the restart
+    bool     deadlinePassed;   // the verification window ended
+    bool     targetRunning;    // a target process is running
+    bool     fromDegraded;     // the restart was a retry from DEGRADED_ETW
+    uint32_t retryCount;       // restarts already done in this recovery, before this decision
+};
+
+// Rules: events increased -> Confirmed. Otherwise before the deadline -> Wait. After it:
+// a retry from DEGRADED_ETW -> FallBackToDegraded (no second restart, whether a target runs
+// or not; the mode stays DEGRADED_ETW until events are confirmed); a NORMAL-mode recovery
+// with no target running -> AssumeHealthy; with a target running -> FallBackToDegraded on
+// the second failure (retryCount + 1 >= 2), RestartAgain on the first.
+EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept;
+
 } // namespace engine_logic

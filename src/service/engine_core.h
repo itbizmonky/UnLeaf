@@ -559,7 +559,8 @@ private:
     bool configReloadWarned_;             // a failed reload was reported; cleared on the next success
 
     // Operation mode and health tracking
-    OperationMode operationMode_;
+    // Written by the control thread, read by the IPC thread (GetHealthInfo): atomic.
+    std::atomic<OperationMode> operationMode_;
     ULONGLONG lastEtwHealthCheck_;
 
     // §9.18: periodic InitialScan + ETW stall detection state
@@ -574,7 +575,7 @@ private:
     EtwState  etwState_                       = EtwState::HEALTHY;
     uint32_t  etwRecoveryRetryCount_          = 0;    // 復帰失敗回数（2回でDEGRADED）
     ULONGLONG etwRestartVerificationDeadline_ = 0;    // 0=検証待ちなし, >0=確認デッドライン
-    uint32_t  etwVerificationBaseCount_       = 0;    // Start() 直後の eventCount 固定ベース
+    uint32_t  etwVerificationBaseCount_       = 0;    // Start() 直後の Kernel-Process イベント数の固定ベース
 
     // Last degraded mode scan time
     ULONGLONG lastDegradedScanTime_;
@@ -770,6 +771,9 @@ private:
     static constexpr ULONGLONG ETW_COLD_DEAD_THRESHOLD_MS  = 240000;  // 4 分（COOLDOWN+60s余裕）
     static constexpr ULONGLONG ETW_RECOVERY_VERIFY_MS      =  30000;  // 30s
     static constexpr uint32_t  ETW_MIN_EVENTS_FOR_CHECK    = 100;
+    // ETW_DEGRADED_RETRY_INTERVAL_MS: DEGRADED_ETW 中に ETW の再起動を試みる間隔 (前回の試行、
+    //   または起動から)。アクセス拒否 (権限不足) のときは試みない。
+    static constexpr ULONGLONG ETW_DEGRADED_RETRY_INTERVAL_MS = 600000;  // 10 分
     static_assert(ETW_COLD_DEAD_THRESHOLD_MS > ETW_RESTART_COOLDOWN_MS,
         "ETW_COLD_DEAD_THRESHOLD_MS must exceed COOLDOWN to avoid race at cold-dead detection");
 

@@ -332,3 +332,115 @@ TEST(FormatStatusJsonTest, EscapesQuotesBackslashesAndControlCharacters) {
     EXPECT_EQ(engine_logic::FormatStatusJson(std::string("a\nb\x01", 4)),
               "{\"running\": true, \"version\": \"a\\u000ab\\u0001\"}");
 }
+
+// ============================================================
+// ShouldRetryEtwFromDegraded
+// ============================================================
+
+namespace {
+constexpr uint64_t kRetryInterval = 600000;  // ETW_DEGRADED_RETRY_INTERVAL_MS
+}
+
+TEST(ShouldRetryEtwFromDegradedTest, NotBeforeTheInterval) {
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(1000 + kRetryInterval - 1, 1000, kRetryInterval, false));
+}
+
+TEST(ShouldRetryEtwFromDegradedTest, ExactlyAtTheInterval) {
+    EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(1000 + kRetryInterval, 1000, kRetryInterval, false));
+    EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(1000 + kRetryInterval + 1, 1000, kRetryInterval, false));
+}
+
+TEST(ShouldRetryEtwFromDegradedTest, PermanentFailureIsNeverRetried) {
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(1000 + kRetryInterval, 1000, kRetryInterval, true));
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(UINT64_MAX, 0, kRetryInterval, true));
+}
+
+TEST(ShouldRetryEtwFromDegradedTest, NowOlderThanBaseIsNotYet) {
+    // `now` was taken before a restart in the same maintenance pass recorded a newer base:
+    // an unsigned subtraction would wrap to a huge value and look overdue.
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(5000, 5050, kRetryInterval, false));
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(0, 1, kRetryInterval, false));
+}
+
+TEST(ShouldRetryEtwFromDegradedTest, FromTheEngineStart) {
+    // ETW never started: the base is the engine start
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(kRetryInterval - 1, 0, kRetryInterval, false));
+    EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(kRetryInterval, 0, kRetryInterval, false));
+    EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(UINT64_MAX, UINT64_MAX - kRetryInterval, kRetryInterval, false));
+}
+
+// ============================================================
+// DecideEtwRecoveryStep
+// ============================================================
+
+using engine_logic::DecideEtwRecoveryStep;
+using engine_logic::EtwRecoveryInput;
+using engine_logic::EtwRecoveryStep;
+
+namespace {
+EtwRecoveryInput Recovery(bool eventsIncreased, bool deadlinePassed, bool targetRunning,
+                          bool fromDegraded, uint32_t retryCount) {
+    EtwRecoveryInput in{};
+    in.eventsIncreased = eventsIncreased;
+    in.deadlinePassed  = deadlinePassed;
+    in.targetRunning   = targetRunning;
+    in.fromDegraded    = fromDegraded;
+    in.retryCount      = retryCount;
+    return in;
+}
+}  // namespace
+
+TEST(DecideEtwRecoveryStepTest, EventsIncreasedIsAlwaysConfirmed) {
+    for (bool deadline : {false, true})
+        for (bool target : {false, true})
+            for (bool degraded : {false, true})
+                for (uint32_t retries : {0u, 1u, 5u})
+                    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(true, deadline, target, degraded, retries)),
+                              EtwRecoveryStep::Confirmed);
+}
+
+TEST(DecideEtwRecoveryStepTest, BeforeTheDeadlineWaits) {
+    for (bool target : {false, true})
+        for (bool degraded : {false, true})
+            EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, false, target, degraded, 0)),
+                      EtwRecoveryStep::Wait);
+}
+
+TEST(DecideEtwRecoveryStepTest, NormalModeRecoveryKeepsTheExistingRules) {
+    // No target running: nothing to tell by, assumed healthy (no false downgrade)
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, false, false, 0)), EtwRecoveryStep::AssumeHealthy);
+    // Target running: first failure restarts once more, the second falls back
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, true, false, 0)), EtwRecoveryStep::RestartAgain);
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, true, false, 1)), EtwRecoveryStep::FallBackToDegraded);
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, true, false, 3)), EtwRecoveryStep::FallBackToDegraded);
+}
+
+TEST(DecideEtwRecoveryStepTest, RetryFromDegradedThatReceivesNothingKeepsTheFallback) {
+    // No second restart, whether a target runs or not, whatever the count
+    for (bool target : {false, true})
+        for (uint32_t retries : {0u, 1u, 5u})
+            EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, target, true, retries)),
+                      EtwRecoveryStep::FallBackToDegraded);
+}
+
+// The whole retry from DEGRADED_ETW, with the clock passed in: degraded -> interval reached
+// -> waiting for events -> confirmed (back to NORMAL), and the variant that receives nothing
+// (stays degraded, next try one interval after the attempt).
+TEST(DecideEtwRecoveryStepTest, DegradedRetrySequence) {
+    const uint64_t degradedAt = 100000;  // last attempt (base)
+    // Degraded, interval not reached
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(degradedAt + 300000, degradedAt, kRetryInterval, false));
+    // Interval reached: the engine restarts ETW (attempt at t1); the mode stays DEGRADED_ETW
+    const uint64_t t1 = degradedAt + kRetryInterval;
+    ASSERT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(t1, degradedAt, kRetryInterval, false));
+    // Within the verification window, nothing yet
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, false, true, true, 0)), EtwRecoveryStep::Wait);
+    // Events arrive: confirmed -> the engine switches to NORMAL
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(true, false, true, true, 0)), EtwRecoveryStep::Confirmed);
+
+    // Variant: the window ends without events -> back to DEGRADED
+    EXPECT_EQ(DecideEtwRecoveryStep(Recovery(false, true, true, true, 0)), EtwRecoveryStep::FallBackToDegraded);
+    // The next attempt is one interval after t1 (the attempt), not earlier
+    EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval - 1, t1, kRetryInterval, false));
+    EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval, t1, kRetryInterval, false));
+}

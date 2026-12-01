@@ -1674,10 +1674,12 @@ bool EngineCore::RestartETW() {
     lastEtwRestartTime_ = GetTickCount64();  // ★ unsigned 差分は wrap-safe
 
     if (ok) {
-        // ★ Start() はカウンタをリセットするため、直後の GetEventCount() を
+        // ★ Start() はカウンタをリセットするため、直後の GetProviderEventCount() を
         //   verification ベースラインとして固定する（lastEtwEventCount_ 汚染回避）。
         //   通常は 0 が返るが、実値取得で race 時の部分カウントも正確に扱う。
-        etwVerificationBaseCount_       = processMonitor_.GetEventCount();
+        //   Kernel-Process のイベントだけを数える: ヘッダーなどだけが届くセッションを、
+        //   復帰と見なさない。
+        etwVerificationBaseCount_       = processMonitor_.GetProviderEventCount();
         etwState_                       = EtwState::VERIFYING_RECOVERY;
         etwRestartVerificationDeadline_ = lastEtwRestartTime_ + ETW_RECOVERY_VERIFY_MS;
         LOG_INFO(L"ETW: Restart attempted - monitoring recovery for " +
@@ -1693,29 +1695,15 @@ bool EngineCore::RestartETW() {
 
 // Periodic maintenance (piggybacks on wakeups)
 void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
-    // ETW health check (every 30s)
+    // ETW health check (every 30s). The restart goes through RestartETW(), so etwState_ and
+    // operationMode_ change together and the recovery check (Phase A) follows; no restart
+    // while a recovery check is running.
     if (now - lastEtwHealthCheck_ >= ETW_HEALTH_CHECK_INTERVAL) {
-        if (operationMode_ == OperationMode::NORMAL && !processMonitor_.IsHealthy()) {
+        if (operationMode_ == OperationMode::NORMAL &&
+            etwState_ != EtwState::VERIFYING_RECOVERY &&
+            !processMonitor_.IsHealthy()) {
             LOG_ALERT(L"ETW: Session unhealthy - attempting restart");
-            processMonitor_.Stop();
-
-            bool restarted = processMonitor_.Start(
-                [this](DWORD pid, DWORD parentPid, const std::wstring& imageName,
-                       const std::wstring& imagePath) {
-                    this->OnProcessStart(pid, parentPid, imageName, imagePath);
-                },
-                [this](DWORD threadId, DWORD ownerPid) {
-                    this->OnThreadStart(threadId, ownerPid);
-                }
-            );
-
-            if (restarted) {
-                LOG_INFO(L"ETW: Session restarted successfully");
-            } else {
-                operationMode_ = OperationMode::DEGRADED_ETW;
-                LOG_ERROR(L"ETW: Restart failed - switching to DEGRADED mode");
-            }
-            lastEtwRestartTime_ = now;
+            RestartETW();
         }
         lastEtwHealthCheck_ = now;
     }
@@ -1733,34 +1721,63 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         // VERIFYING_RECOVERY 中は Phase B（stall 検知）を else で skip する。
         // これにより、復帰確認中の再起動競合を構造的に排除する。
         if (etwState_ == EtwState::VERIFYING_RECOVERY) {
-            if (currentEvents > etwVerificationBaseCount_) {
-                // eventCount 増加確認（Start() 直後ベース基準で単純 >0 より厳密）
-                LOG_INFO(L"ETW: Recovery confirmed (eventCount=" +
-                         std::to_wstring(currentEvents) + L")");
-                etwState_              = EtwState::HEALTHY;
-                etwRecoveryRetryCount_ = 0;
-            } else if (now >= etwRestartVerificationDeadline_) {
-                // 60s タイムアウト
-                if (HasAnyTargetRunning()) {
-                    etwRecoveryRetryCount_++;
-                    if (etwRecoveryRetryCount_ >= 2) {
-                        // ★ etwState_ / operationMode_ は必ず同時更新する
-                        LOG_ALERT(L"ETW: Recovery failed twice (retryCount=" +
-                                  std::to_wstring(etwRecoveryRetryCount_) +
-                                  L") - transitioning to DEGRADED_ETW");
-                        etwState_      = EtwState::DEGRADED;
-                        operationMode_ = OperationMode::DEGRADED_ETW;
-                    } else {
-                        LOG_ALERT(L"ETW: Recovery failed - retry restart (#" +
-                                  std::to_wstring(etwRecoveryRetryCount_) + L")");
-                        RestartETW();
+            // A retry from DEGRADED_ETW keeps the mode DEGRADED_ETW (and its fallback scan)
+            // until events are confirmed.
+            engine_logic::EtwRecoveryInput in{};
+            // Kernel-Process のイベントの増加確認（Start() 直後ベース基準で単純 >0 より厳密）。
+            // ヘッダーなど、監視が処理しないイベントだけでは復帰と見なさない。
+            const uint32_t providerEvents = processMonitor_.GetProviderEventCount();
+            in.eventsIncreased = (providerEvents > etwVerificationBaseCount_);
+            in.deadlinePassed  = (now >= etwRestartVerificationDeadline_);
+            in.fromDegraded    = (operationMode_ == OperationMode::DEGRADED_ETW);
+            in.retryCount      = etwRecoveryRetryCount_;
+            // Only asked when it decides the outcome (it walks the tracked processes)
+            in.targetRunning   = !in.eventsIncreased && in.deadlinePassed && !in.fromDegraded &&
+                                 HasAnyTargetRunning();
+
+            switch (engine_logic::DecideEtwRecoveryStep(in)) {
+                case engine_logic::EtwRecoveryStep::Confirmed:
+                    LOG_INFO(L"ETW: Recovery confirmed (eventCount=" +
+                             std::to_wstring(providerEvents) + L")");
+                    etwState_              = EtwState::HEALTHY;
+                    etwRecoveryRetryCount_ = 0;
+                    if (in.fromDegraded) {
+                        operationMode_ = OperationMode::NORMAL;
+                        LOG_INFO(L"ETW: Recovered from DEGRADED_ETW");
                     }
-                } else {
+                    break;
+
+                case engine_logic::EtwRecoveryStep::RestartAgain:
+                    etwRecoveryRetryCount_++;
+                    LOG_ALERT(L"ETW: Recovery failed - retry restart (#" +
+                              std::to_wstring(etwRecoveryRetryCount_) + L")");
+                    RestartETW();
+                    break;
+
+                case engine_logic::EtwRecoveryStep::FallBackToDegraded:
+                    if (in.fromDegraded) {
+                        // The next retry is ETW_DEGRADED_RETRY_INTERVAL_MS after this attempt
+                        LOG_ALERT(L"ETW: Retry from DEGRADED_ETW failed");
+                    } else {
+                        LOG_ALERT(L"ETW: Recovery failed twice (retryCount=" +
+                                  std::to_wstring(etwRecoveryRetryCount_ + 1) +
+                                  L") - transitioning to DEGRADED_ETW");
+                    }
+                    // ★ etwState_ / operationMode_ は必ず同時更新する
+                    etwState_              = EtwState::DEGRADED;
+                    operationMode_         = OperationMode::DEGRADED_ETW;
+                    etwRecoveryRetryCount_ = 0;
+                    break;
+
+                case engine_logic::EtwRecoveryStep::AssumeHealthy:
                     // 対象プロセス消滅 → 誤降格防止のため HEALTHY に戻す
                     etwState_ = EtwState::HEALTHY;
-                }
+                    break;
+
+                case engine_logic::EtwRecoveryStep::Wait:
+                    // 確認ウィンドウ内、待機継続
+                    break;
             }
-            // else: 60s ウィンドウ内、待機継続
         } else {
             // ── Phase B: 障害検知・再起動トリガー ─────────────────────────────────
             bool hotStall = (currentEvents >= ETW_MIN_EVENTS_FOR_CHECK &&
@@ -1793,6 +1810,22 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
 
         lastEtwStallCheckTime_ = now;
         lastEtwEventCount_     = currentEvents;
+    }
+
+    // DEGRADED_ETW: try ETW again every ETW_DEGRADED_RETRY_INTERVAL_MS (from the last attempt,
+    // or from the engine start when ETW never started). No privilege to start a session
+    // (ERROR_ACCESS_DENIED) is permanent and never retried. A successful restart leaves the
+    // mode DEGRADED_ETW; Phase A switches it to NORMAL once events are confirmed.
+    if (operationMode_ == OperationMode::DEGRADED_ETW &&
+        etwState_ != EtwState::VERIFYING_RECOVERY) {
+        const ULONGLONG base = (lastEtwRestartTime_ > 0) ? lastEtwRestartTime_ : startTime_;
+        const bool permanent = (processMonitor_.LastStartStatus() == ERROR_ACCESS_DENIED);
+        if (engine_logic::ShouldRetryEtwFromDegraded(now, base, ETW_DEGRADED_RETRY_INTERVAL_MS,
+                                                     permanent)) {
+            LOG_ALERT(L"ETW: Retrying from DEGRADED_ETW");
+            etwRecoveryRetryCount_ = 0;
+            RestartETW();  // success: etwState_ = VERIFYING_RECOVERY; failure: stays DEGRADED
+        }
     }
 
     // §9.18 #2: 周期 InitialScan（NORMAL モードで 20 秒毎に発火）

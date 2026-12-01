@@ -125,6 +125,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     // std::thread to a joinable one would call std::terminate.
     ReclaimLocked();
 
+    lastStartStatus_ = 0;
     processCallback_ = processCallback;
     threadCallback_ = threadCallback;
     instance_.store(this, std::memory_order_release);
@@ -132,6 +133,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
 
     // Reset session state for clean start (prevents false starvation after restart)
     eventCount_ = 0;
+    providerEventCount_ = 0;
     lostEventCount_ = 0;
     lastLostLogTime_ = 0;
     lastEventTime_ = 0;
@@ -175,6 +177,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
         // status=183: ERROR_ALREADY_EXISTS (orphan session owned by another SID)
         LOG_ALERT(L"[ETW] StartTraceW failed (status=" + std::to_wstring(status) +
                   L") — likely insufficient privilege or session conflict");
+        lastStartStatus_ = status;
         return false;
     }
     {
@@ -209,6 +212,7 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
                   L") — provider attach rejected, session will not deliver events");
 
         // Cleanup session
+        lastStartStatus_ = status;
         std::lock_guard<std::mutex> lk(stopMtx_);
         ControlTraceW(sessionHandle_, nullptr, properties, EVENT_TRACE_CONTROL_STOP);
         sessionHandle_ = 0;
@@ -423,6 +427,7 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
     if (!IsEqualGUID(pEvent->EventHeader.ProviderId, KernelProcessProviderGuid)) {
         return;
     }
+    self->providerEventCount_.fetch_add(1, std::memory_order_relaxed);
 
     const USHORT eventId = pEvent->EventHeader.EventDescriptor.Id;
 
