@@ -368,7 +368,7 @@ stale エントリとして蓄積し続ける。chrome.exe の頻繁な起動・
 1. `/docs-sync` でドキュメント・配布ページを同期する。バージョンを上げる場合は `types.h` の `VERSION` と `resources/version.h` を同時に更新する (バージョン変更はユーザーの明示指示が必要)
 2. コミット → タグ → push → ZIP 作成 (ユーザー実施) → `gh release create` は **`docs/GitHub_CI_Operation.md` §10 のテンプレート**に従う。`git push origin main` ではタグは送られないため、`git push origin vX.Y.Z` を別途実行する。git commit / push はユーザーが行う
 3. Release 公開後、ZIP の SHA-256 と最新スクリーンショットを `release.md` に反映してコミットする (v1.1.9 で実施)
-4. 配布ページ (`D:\IDE\Antigravity\otimusya_Astro` の `src/content/raw/unleaf.html` と `src/data/posts.ts` の `updatedDate`) は UnLeaf セッションから直接 commit・push してよい (リポジトリは `itbizmonky/neomusha-blog`)
+4. 配布ページ (`D:\IDE\Claude\otimusya_Astro` (2026-12-01 に `D:\IDE\Antigravity` から移動) の `src/content/raw/unleaf.html` と `src/data/posts.ts` の `updatedDate`) は UnLeaf セッションから直接 commit・push してよい (リポジトリは `itbizmonky/neomusha-blog`)
 
 ---
 
