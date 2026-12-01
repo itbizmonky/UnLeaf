@@ -974,7 +974,7 @@ namespace unleaf {
 | `Utf8ToWide(const char*)` | `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS)` | `"(conv_error)"` を返す |
 | `WideToUtf8(const wchar_t*)` | `WideCharToMultiByte(CP_UTF8, 0)` | `"(conv_error)"` を返す |
 
-`ipc_server.cpp` での使用箇所: `CMD_ADD_TARGET` / `CMD_REMOVE_TARGET` のプロセス名変換、`CMD_GET_STATUS` の JSON 生成における `p.name` のシリアライズ。
+`ipc_server.cpp` での使用箇所: `CMD_ADD_TARGET` / `CMD_REMOVE_TARGET` のプロセス名変換、`CMD_GET_STATUS` の応答の `version` (`VERSION` 定数の変換。応答の組み立ては `engine_logic::FormatStatusJson`)。
 
 ---
 
@@ -1318,7 +1318,7 @@ ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
 | config 整合 | `ReconcileWithConfig()` | ApplyProactivePolicies | 設定にないエントリを解除 (stateVersion_ race 防止)。設定から外れたパスの PT の記録は、同じ exe 名の別のパスが残っていても解除する。名前だけの対象は、その名前のすべてのパスの PT を残す。IFEO の記録は、その名前を使う対象が残っている間は残す |
 | ポリシー存在確認 | `HasPolicy()` | ApplyOptimizationWithHandle | ETW fallback 判定 (PT と IFEO の両方が `COMMITTED`) |
 | 正常停止 | `CleanupAllPolicies()` | EngineCore::Stop | すべてのエントリを解除 |
-| 登録解除 | `RemoveAllPolicies()` | Manager (サービス登録解除時) | マニフェストを読み直して解除。レジストリの解除と、マニフェストの削除・書き直しがすべてできたかを `bool` で返す |
+| 登録解除 | `RemoveAllPolicies()` | Manager (サービス登録解除時) | 登録されている Service の実行ファイルのフォルダーを `Initialize()` に渡したうえで、そのフォルダーのマニフェストを読み直して解除 (旧形式の信頼の比較も、そのフォルダーの `UnLeaf_Service.exe` と行う)。レジストリの解除と、マニフェストの削除・書き直しがすべてできたかを `bool` で返す |
 | 初期化 | `Initialize()` | EngineCore::Initialize | マニフェストロード (クラッシュ復旧) |
 | 整合性検証 | `VerifyAndRepair()` | SafetyNet (30分間隔。追跡中のプロセスがなくても実行する) | 値がなくなったものを、記録し直してから (元の値と作ったキーを取り直す) 書き直す。IFEO 側の欠けの再適用、解除に失敗したものの再試行 |
 
@@ -2710,7 +2710,7 @@ IsValidTargetEntry(entry)  ← パス
 |---------|-----|------|----------------|---------------|
 | ADD_TARGET | 1 | ADMIN | UTF-8 プロセス名 | `{"success": true}` |
 | REMOVE_TARGET | 2 | ADMIN | UTF-8 プロセス名 | `{"success": true}` |
-| GET_STATUS | 3 | PUBLIC | なし | `{"running": true, "version": "1.00"}` |
+| GET_STATUS | 3 | PUBLIC | なし | `{"running": true, "version": "<VERSION>"}` (`VERSION` 定数の値。以前は `"1.00"` 固定) |
 | STOP_SERVICE | 4 | SYSTEM_ONLY | なし | `{"result": "stopping"}` |
 | GET_CONFIG | 5 | PUBLIC | なし | (ハンドラ依存) |
 | SET_INTERVAL | 6 | ADMIN | uint32_t (4 bytes) | (ハンドラ依存) |
@@ -2865,6 +2865,12 @@ IsValidTargetEntry(entry)  ← パス
 - **定期修復は追跡中のプロセスがなくても動く**: SafetyNet の定期検証 (30 分) と、保留キューのあふれによる即時の検証が、追跡中のプロセスがないときも動く (以前は早期に抜けていた)。解除に失敗した記録の再試行もこれに乗る (§10.6)。
 - **同名の複数パス**: 設定から外したパスの PowerThrottling の記録は、同じ exe 名の別のパスが残っていても解除する (以前は残っていた)。
 - **旧版に戻すとき**: 新版でサービスを登録解除し、マニフェストが消えていることを確かめる (§10.4)。
+
+**サービス登録まわり (Engine / Manager)**
+
+- **`CMD_GET_STATUS` の version**: 固定の `"1.00"` ではなく、`VERSION` 定数を返す (応答の形は変わらない。§付録 B)。
+- **登録解除の順序**: Manager は、停止した Service のあとで、登録されている Service の実行ファイルのフォルダーのマニフェストから解除し、すべて解除できたときだけ登録を削除する。解除できなかったときは、登録を残して再試行できるようにする (§10)。
+- **旧版 (v1.1.9 以前) の Service**: 停止時に、解除の成否によらずマニフェストを削除する。Manager は、旧形式のマニフェストを、停止の間だけ削除を共有しない形で開いておき、削除を失敗させて記録を残す。新版の Service は、解除に失敗した記録を残すので、この保持は要らない。旧版の Service を停止すると、旧版自身の動作 (上の「解除が他の設定を巻き込まない」を参照) で、他のツールが作った値が消えることがある (新版の Service では起きない)。Manager は、解除できていない記録が残っている間は、サービスを開始させない。手動で有効に戻して旧版を使い続けると、現行形式に変換された記録を旧版が読めず、失うことがある (旧版には戻さない、という §10.4 の注意と同じ)。
 
 **設定ファイルの保存と読み込みの安全性 (Engine / 共通)**
 

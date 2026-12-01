@@ -177,6 +177,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
         src/manager/main.cpp
         src/manager/main_window.cpp
         src/manager/service_controller.cpp
+        src/manager/service_registration.cpp
         src/manager/ipc_client.cpp
         src/manager/log_engine.cpp
         src/manager/strings.cpp
@@ -187,6 +188,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
         src/manager/main_window.h
         src/manager/log_display_policy.h
         src/manager/service_controller.h
+        src/manager/service_registration.h
         src/manager/ipc_client.h
         src/manager/resource.h
         src/manager/strings.h
@@ -288,6 +290,9 @@ if(UNLEAF_BUILD_TESTS)
         user32
         nlohmann_json::nlohmann_json   # config.cpp (legacy JSON migration)
     )
+
+    # Tests of the internal build (src/manager exists only there). Nothing happens without the file.
+    include(${CMAKE_CURRENT_SOURCE_DIR}/src/manager/tests.cmake OPTIONAL)
 
     include(GoogleTest)
     gtest_add_tests(TARGET UnLeaf_Tests)

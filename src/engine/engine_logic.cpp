@@ -93,4 +93,24 @@ std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint
     return out;
 }
 
+std::string FormatStatusJson(const std::string& version) {
+    std::string escaped;
+    escaped.reserve(version.size());
+    for (const char c : version) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            escaped.push_back('\\');
+            escaped.push_back(c);
+        } else if (u < 0x20) {
+            static const char hex[] = "0123456789abcdef";
+            escaped += "\\u00";
+            escaped.push_back(hex[u >> 4]);
+            escaped.push_back(hex[u & 0xF]);
+        } else {
+            escaped.push_back(c);
+        }
+    }
+    return "{\"running\": true, \"version\": \"" + escaped + "\"}";
+}
+
 } // namespace engine_logic

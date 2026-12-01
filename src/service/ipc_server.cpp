@@ -376,9 +376,7 @@ std::string IPCServer::ProcessCommand(IPCCommand cmd, const std::string& data) {
     // Default handlers
     switch (cmd) {
         case IPCCommand::CMD_GET_STATUS: {
-            std::ostringstream oss;
-            oss << "{\"running\": true, \"version\": \"1.00\"}";
-            return oss.str();
+            return engine_logic::FormatStatusJson(WideToUtf8(VERSION));
         }
         case IPCCommand::CMD_STOP_SERVICE: {
             // Signal stop (handled by service main)

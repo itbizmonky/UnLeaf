@@ -62,4 +62,9 @@ uint32_t DeferredVerifyDelayMs(uint8_t step,
 std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint32_t>>& items,
                                   size_t maxChars);
 
+// Response body of CMD_GET_STATUS: {"running": true, "version": "<version>"}.
+// `version` is UTF-8; double quotes, backslashes and control characters are escaped so the
+// result is valid JSON.
+std::string FormatStatusJson(const std::string& version);
+
 } // namespace engine_logic

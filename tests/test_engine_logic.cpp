@@ -292,3 +292,21 @@ TEST(FormatPersistentListTest, ManyAndLongNamesStayBounded) {
     EXPECT_LE(out.size(), 511u);
     EXPECT_EQ(out.substr(out.size() - 3), L"...");
 }
+
+// ============================================================
+// FormatStatusJson (CMD_GET_STATUS response)
+// ============================================================
+
+TEST(FormatStatusJsonTest, KeepsTheExistingShape) {
+    EXPECT_EQ(engine_logic::FormatStatusJson("1.1.9"),
+              "{\"running\": true, \"version\": \"1.1.9\"}");
+}
+
+TEST(FormatStatusJsonTest, EscapesQuotesBackslashesAndControlCharacters) {
+    EXPECT_EQ(engine_logic::FormatStatusJson("a\"b"),
+              "{\"running\": true, \"version\": \"a\\\"b\"}");
+    EXPECT_EQ(engine_logic::FormatStatusJson("a\\b"),
+              "{\"running\": true, \"version\": \"a\\\\b\"}");
+    EXPECT_EQ(engine_logic::FormatStatusJson(std::string("a\nb\x01", 4)),
+              "{\"running\": true, \"version\": \"a\\u000ab\\u0001\"}");
+}
