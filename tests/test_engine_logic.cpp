@@ -180,6 +180,28 @@ TEST(DeferredVerifyDelayMsTest, V1ZeroStep1) {
 }
 
 // ============================================================
+// IsCurrentDeferredRequest
+// ============================================================
+
+TEST(IsCurrentDeferredRequestTest, NoContextMeansStale) {
+    // The timers were cancelled (phase change) while the request waited in the queue
+    EXPECT_FALSE(engine_logic::IsCurrentDeferredRequest(false, 0u, 0u));
+    EXPECT_FALSE(engine_logic::IsCurrentDeferredRequest(false, 7u, 7u));
+}
+
+TEST(IsCurrentDeferredRequestTest, OtherTimersRequestIsStale) {
+    // An old step-3 request (seq 41) reaches a process whose new step-1 timer has seq 42:
+    // it must not cancel the new timer or move the phase.
+    EXPECT_FALSE(engine_logic::IsCurrentDeferredRequest(true, 42u, 41u));
+    EXPECT_FALSE(engine_logic::IsCurrentDeferredRequest(true, 1u, 2u));
+}
+
+TEST(IsCurrentDeferredRequestTest, SameSequenceIsCurrent) {
+    EXPECT_TRUE(engine_logic::IsCurrentDeferredRequest(true, 42u, 42u));
+    EXPECT_TRUE(engine_logic::IsCurrentDeferredRequest(true, 0xFFFFFFFFu, 0xFFFFFFFFu));
+}
+
+// ============================================================
 // IsTargetByPath
 // ============================================================
 

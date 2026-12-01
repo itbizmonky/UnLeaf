@@ -63,6 +63,10 @@ uint32_t DeferredVerifyDelayMs(uint8_t step,
     }
 }
 
+bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept {
+    return hasContext && contextSeq == requestSeq;
+}
+
 std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint32_t>>& items,
                                   size_t maxChars) {
     static const wchar_t kEllipsis[] = L"...";

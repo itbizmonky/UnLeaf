@@ -45,17 +45,18 @@ struct EnforcementRequest {
     DWORD pid;
     EnforcementRequestType type;
     uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s
+    uint32_t timerSeq;       // For DEFERRED_VERIFICATION: sequence number of the timer that sent it
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
 
     EnforcementRequest() : pid(0), type(EnforcementRequestType::ETW_PROCESS_START),
-                           verifyStep(0), parentPid(0) {}
-    EnforcementRequest(DWORD p, EnforcementRequestType t, uint8_t step = 0)
-        : pid(p), type(t), verifyStep(step), parentPid(0) {}
+                           verifyStep(0), timerSeq(0), parentPid(0) {}
+    EnforcementRequest(DWORD p, EnforcementRequestType t, uint8_t step = 0, uint32_t seq = 0)
+        : pid(p), type(t), verifyStep(step), timerSeq(seq), parentPid(0) {}
     EnforcementRequest(DWORD p, DWORD parent, const std::wstring& name, const std::wstring& path)
         : pid(p), type(EnforcementRequestType::ETW_PROCESS_START),
-          verifyStep(0), parentPid(parent), imageName(name), imagePath(path) {}
+          verifyStep(0), timerSeq(0), parentPid(parent), imageName(name), imagePath(path) {}
 };
 
 // Wait handle indices for WaitForMultipleObjects
@@ -188,10 +189,9 @@ struct TrackedProcess {
     ULONGLONG lastPriorityCheck;  // Last priority check time
     uint32_t violationCount;      // EcoQoS re-enablement count
 
-    // Self-healing
+    // Self-healing (counted for diagnostics; there is no retry schedule)
     uint8_t consecutiveFailures;
     DWORD lastErrorCode;
-    ULONGLONG nextRetryTime;
 
     // Job Object tracking
     DWORD rootTargetPid;
@@ -220,7 +220,7 @@ struct TrackedProcess {
         : pid(0), parentPid(0), fullPath(), waitHandle(nullptr), isChild(false)
         , phase(ProcessPhase::AGGRESSIVE), phaseStartTime(0)
         , lastCheckTime(0), lastPriorityCheck(0), violationCount(0)
-        , consecutiveFailures(0), lastErrorCode(0), nextRetryTime(0)
+        , consecutiveFailures(0), lastErrorCode(0)
         , rootTargetPid(0), inJobObject(false), jobAssignmentFailed(false)
         , lastViolationTime(0)
         , lastEtwEnforceTime(0)
@@ -236,6 +236,10 @@ struct DeferredVerifyContext {
     class EngineCore* engine;
     DWORD pid;
     uint8_t step;  // 1, 2, or 3
+    // Deferred verification timers: a sequence number unique to this timer, carried by the
+    // request it sends so that a stale request is told apart from the current timer's.
+    // Persistent timers: 0 (not used).
+    uint32_t seq;
     std::shared_ptr<TrackedProcess> process;  // prevent premature destruction
 };
 
@@ -636,6 +640,9 @@ private:
     // Error counters (independent of log suppression)
     std::atomic<uint32_t> error5Count_{0};   // ERROR_ACCESS_DENIED
     std::atomic<uint32_t> error87Count_{0};  // ERROR_INVALID_PARAMETER
+
+    // Sequence number given to each deferred verification timer (DeferredVerifyContext::seq)
+    std::atomic<uint32_t> deferredTimerSeq_{0};
 
     // Error log suppression map (pid, error) -> lastLogTime
     std::map<std::pair<DWORD, DWORD>, ULONGLONG> errorLogSuppression_;

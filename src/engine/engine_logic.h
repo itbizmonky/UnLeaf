@@ -55,6 +55,12 @@ ProcessPhase NextPhaseOnViolation(uint32_t violationCount,
 uint32_t DeferredVerifyDelayMs(uint8_t step,
                                const EnginePolicy& policy) noexcept;
 
+// A DEFERRED_VERIFICATION request is the current one only if the process still has a
+// deferred timer context and the request carries that context's sequence number. Any other
+// request (from a timer that was cancelled or replaced while the request was queued) is stale
+// and must not touch the timers or the phase.
+bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept;
+
 // Builds "PERSISTENT: name(pid), name(pid), ..." for the periodic stats log.
 // The result is never longer than maxChars. Room for "..." is kept while more entries follow,
 // so a list that is cut always ends with "..." (unless maxChars is below 15, the prefix plus

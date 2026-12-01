@@ -91,8 +91,9 @@ constexpr DWORD UNLEAF_MIN_PRIORITY = NORMAL_PRIORITY_CLASS;
 constexpr size_t MAX_TRACKED_PROCESSES = 256;
 constexpr size_t MAX_JOB_PIDS = 1024;
 
+// Consecutive enforcement failures after which a [GIVE_UP] DEBUG line is logged
+// (enforcement itself continues on the regular schedule)
 constexpr uint8_t MAX_RETRY_COUNT = 5;
-constexpr DWORD RETRY_BACKOFF_BASE_MS = 50;
 
 // NT API type definitions for NtSetInformationProcess
 // ProcessInformationClass for power throttling

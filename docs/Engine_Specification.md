@@ -2010,16 +2010,20 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 #### DeferredVerifyContext
 
 ```
-生成: ScheduleDeferredVerification() → new DeferredVerifyContext{engine, pid, step, process}
+生成: ScheduleDeferredVerification() → new DeferredVerifyContext{engine, pid, step, seq, process}
+      seq = ++deferredTimerSeq_ (タイマーごとに一意。持続タイマーの context は 0)
 保存: tp->deferredTimerContext = context  (one-shot)
       tp->persistentTimerContext = context (recurring)
 破棄:
-  - DispatchEnforcementRequest(DEFERRED_VERIFICATION) → delete tp->deferredTimerContext
+  - DispatchEnforcementRequest(DEFERRED_VERIFICATION) → 発火したタイマーのハンドルと context を
+    timersToDelete / ctxToDelete に移す → ロック外で DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)
+    → delete context
   - CancelProcessTimers() → DeleteTimerQueueTimer(INVALID_HANDLE_VALUE) → delete context
   - Stop() Step 4-5 → 収集 → Timer Queue 破棄 → delete
 ```
 
-**one-shot タイマー**: コールバック発火後、DispatchEnforcementRequest 内で context を delete する。
+**one-shot タイマー**: 発火したあとも、タイマーキューのタイマーは `DeleteTimerQueueTimer` を呼ぶまで残る。以前は、DispatchEnforcementRequest がハンドルを `nullptr` にするだけで削除せず、追跡したプロセスごとに最大 3 個のタイマーが、サービスの停止まで残っていた。今は、他のタイマーと同じく、ロックの外で削除し、そのあとで context を delete する (コールバックがまだ動いていても、削除が終わるのを待つ)。
+**要求とタイマーの照合**: コールバックは、context の `seq` を要求 (`EnforcementRequest::timerSeq`) に入れる。DispatchEnforcementRequest は、今の `deferredTimerContext` の `seq` と一致しない要求 (キューで待つ間に、タイマーが取り消された、作り直された、追跡が外れて作り直された) を、タイマーにもフェーズにも触れずに捨てる (`engine_logic::IsCurrentDeferredRequest`)。以前は、古い要求が、新しいタイマーの context を delete してハンドルを失っていた (その後に新しいタイマーが発火すると、解放済みの領域を読む)。
 **recurring タイマー**: context は再利用されるため、コールバック内では delete しない。
 
 ### 13.3 ScopedHandle 一覧
@@ -2152,22 +2156,21 @@ lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の�
 
 ### 15.1 HandleEnforceError
 
-HandleEnforceError は PulseEnforceV6 が失敗した際に呼ばれ、エラーの種類に応じた自己修復を行う。
+HandleEnforceError は PulseEnforceV6 (と `PulseEnforce`) が `SetProcessInformation` に失敗した際に呼ばれ、エラーを数えて記録する。エラーコードは、失敗した呼び出しの直後に取る (`SetProcessThrottleOff()`、`src/common/process_throttle.h`)。以前は、`SetPriorityClass` とスレッドの走査のあとに `GetLastError()` を読んでいたため、走査の最後に設定される `ERROR_NO_MORE_FILES` (18) が渡り、エラー別のカウンターは常に 0 だった。
 
 ```
 HandleEnforceError(hProcess, pid, error)
   │
   ├── totalRetries_.fetch_add(1, relaxed)
-  ├── エラーコード別カウンタ更新
+  ├── エラーコード別カウンタ更新 (ヘルス JSON の access_denied / invalid_parameter)
   │   error == 5  → error5Count_++
   │   error == 87 → error87Count_++
   │
   ├── プロセス生存確認
   │   GetExitCodeProcess(hProcess, &exitCode)
-  │   exitCode != STILL_ACTIVE → processHandle.reset() → return
-  │   (Safety Net がプロセス再検出を試みる)
   │
   ├── CSLockGuard(trackedCs_) ← TrackedProcess の更新はロック内
+  │   追跡のエントリがない (初回の強制の失敗) → return (カウンタだけが更新される)
   │   ├── tp->consecutiveFailures++
   │   └── tp->lastErrorCode = error
   │
@@ -2176,35 +2179,18 @@ HandleEnforceError(hProcess, pid, error)
   │   errorLogSuppression_ map で 60s 以内の重複ログを抑制
   │   → shouldLog = true/false
   │
-  └── switch (error)
-      │
-      ├── ERROR_ACCESS_DENIED (5)
-      │   consecutiveFailures <= 2
-      │     → nextRetryTime = now + 50ms (RETRY_BACKOFF_BASE_MS)
-      │     → 次回の enforcement で再試行
-      │   consecutiveFailures > 2
-      │     → give up (shouldLog なら "[GIVE_UP]" ログ)
-      │     → プロセスは trackedProcesses_ に残り続ける
-      │       (Priority は Set 済みで部分的な保護は維持)
-      │
-      ├── ERROR_INVALID_HANDLE (6)
-      │   → processHandle.reset()
-      │   → ハンドルの即時破棄
-      │   → ReopenProcessHandle() による自動回復は別パスで行う
-      │
-      ├── ERROR_INVALID_PARAMETER (87)
-      │   → processHandle.reset()
-      │   → プロセスは既に終了している可能性が高い
-      │   → Wait コールバック経由で RemoveTrackedProcess が呼ばれる
-      │
-      └── その他のエラー
-          consecutiveFailures <= MAX_RETRY_COUNT (5)
-            → backoff = 50ms × 2^(failures-1)
-            → nextRetryTime = now + backoff
-            → 50ms → 100ms → 200ms → 400ms → 800ms
-          consecutiveFailures > 5
-            → give up (shouldLog なら "[GIVE_UP]" ログ)
+  ├── プロセスが終了済み → processHandle.reset() → return
+  │   (Wait コールバック経由で RemoveTrackedProcess が呼ばれる)
+  │
+  └── プロセスは生きている: 追跡もハンドルもそのまま (エラーの種類によらない)
+      shouldLog のとき
+        ERROR_ACCESS_DENIED (5) で consecutiveFailures > 2
+          → "[GIVE_UP] ... access denied" (DEBUG)
+        それ以外で consecutiveFailures > MAX_RETRY_COUNT (5)
+          → "[GIVE_UP] ... error=<n>" (DEBUG)
 ```
+
+生きているプロセスのハンドルは、エラーの種類によらず捨てない。追跡中でハンドルのないプロセスは、強制の要求がすべて飛ばされ、ハンドルを開き直す経路 (`ReopenProcessHandle`) も呼ばれていないので、捨てるとプロセスの終了まで保護が外れる。以前の `ERROR_INVALID_HANDLE`・`ERROR_INVALID_PARAMETER` の分岐 (ハンドルを捨てる) は、エラーコードの取り違えのために到達しなかった。エラーコードを直すのにあわせて、取り除いた。
 
 ### 15.1.1 ReopenProcessHandle
 
@@ -2221,7 +2207,7 @@ ReopenProcessHandle(pid)
   │   ├── 古い waitHandle を収集
   │   ├── waitProcessHandle.reset()
   │   ├── processHandle = MakeScopedHandle(新ハンドル)
-  │   ├── consecutiveFailures = 0, nextRetryTime = 0 (カウンタリセット)
+  │   ├── consecutiveFailures = 0 (カウンタリセット)
   │   ├── OpenProcess(SYNCHRONIZE) → 新しい待機ハンドル
   │   └── RegisterWaitForSingleObject(OnProcessExit) → 新 WaitCallbackContext
   │
@@ -2231,12 +2217,15 @@ ReopenProcessHandle(pid)
 
 ### 15.2 リトライ戦略
 
-| エラー | リトライ回数 | バックオフ | 最終処理 |
-|--------|-------------|-----------|---------|
-| ACCESS_DENIED (5) | 2 回 | 50ms 固定 | give up (ログ) |
-| INVALID_HANDLE | 0 回 | - | ハンドル reset |
-| INVALID_PARAMETER (87) | 0 回 | - | ハンドル reset |
-| その他 | 5 回 | 50ms × 2^n | give up (ログ) |
+専用の再試行の予定 (バックオフ) はない。失敗したプロセスは追跡されたまま、次の通常の強制 (ETW のイベント、遅延検証・持続のタイマー、Safety Net) で再び試される。`[GIVE_UP]` は、連続の失敗が多いことを知らせる DEBUG のログだけで、強制は止めない。
+
+| エラー | `[GIVE_UP]` を出す連続失敗 | ハンドル |
+|--------|---------------------------|---------|
+| ACCESS_DENIED (5) | 3 回目から | そのまま |
+| その他 (INVALID_HANDLE・INVALID_PARAMETER を含む) | 6 回目から (`MAX_RETRY_COUNT` = 5 を超えたとき) | そのまま |
+| (プロセスが終了済み) | - | reset (終了の処理で追跡から外れる) |
+
+以前の設計書にあった、`nextRetryTime` による指数バックオフ (50ms × 2^n) は、値が書かれるだけで読まれておらず、実装されていなかった。`nextRetryTime` と `RETRY_BACKOFF_BASE_MS` は削除した。
 
 ### 15.3 ETW 復旧
 
@@ -2540,8 +2529,7 @@ IsValidTargetEntry(entry)  ← パス
 | `MAX_PENDING_REMOVALS` | 4,096 | pendingRemoval キュー上限 (engine_core.h) |
 | `MAX_DRAIN_PER_TICK` | 256 | ProcessPendingRemovals 1tick最大ドレイン数 (engine_core.h) |
 | `MAX_JOB_PIDS` | 1,024 | Job Object 最大 PID 数 |
-| `MAX_RETRY_COUNT` | 5 | 最大リトライ回数 |
-| `RETRY_BACKOFF_BASE_MS` | 50 | リトライバックオフ基準 (ms) |
+| `MAX_RETRY_COUNT` | 5 | この回数を超えて連続で失敗したら `[GIVE_UP]` を DEBUG で出す (強制は続ける。§15.2) |
 | `UNLEAF_MIN_INTERVAL_MS` | 10 | 最小インターバル (IPC) |
 | `UNLEAF_MAX_INTERVAL_MS` | 60,000 | 最大インターバル (IPC) |
 | `WINDOWS_11_BUILD_THRESHOLD` | 22,000 | Windows 11 最小ビルド番号 |
@@ -2885,6 +2873,11 @@ IsValidTargetEntry(entry)  ← パス
 - **定期修復は追跡中のプロセスがなくても動く**: SafetyNet の定期検証 (30 分) と、保留キューのあふれによる即時の検証が、追跡中のプロセスがないときも動く (以前は早期に抜けていた)。解除に失敗した記録の再試行もこれに乗る (§10.6)。
 - **同名の複数パス**: 設定から外したパスの PowerThrottling の記録は、同じ exe 名の別のパスが残っていても解除する (以前は残っていた)。
 - **旧版に戻すとき**: 新版でサービスを登録解除し、マニフェストが消えていることを確かめる (§10.4)。
+
+**強制のエラーコードと遅延検証のタイマー (Engine)**
+
+- **強制のエラーコード**: `SetProcessInformation` の失敗のエラーコードを、スレッドの走査のあとに読んでいたため、常に 18 になり、ヘルス JSON の `access_denied`・`invalid_parameter` は 0 のままだった。失敗の直後に取るようにした (`SetProcessThrottleOff()`)。強制の動作は変わらない: 生きているプロセスのハンドルは、エラーの種類によらず捨てない (以前の、ハンドルを捨てる分岐は、取り違えのため到達しておらず、到達すると保護が終了まで外れるので取り除いた)。実装されていなかった指数バックオフの記述と `nextRetryTime`・`RETRY_BACKOFF_BASE_MS` を削除した (§15.1, §15.2)
+- **発火した遅延検証のタイマー**: 削除されず、追跡したプロセスごとに最大 3 個が、サービスの停止まで残っていた。ロックの外で削除するようにした。タイマーと要求を連番で照合し、古い要求は捨てる (以前は、古い要求が新しいタイマーの context を解放していた) (§13 DeferredVerifyContext)
 
 **サービス登録まわり (Engine / Manager)**
 

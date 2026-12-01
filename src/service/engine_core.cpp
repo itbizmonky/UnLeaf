@@ -1,6 +1,7 @@
 // UnLeaf - Engine Core Implementation (Event-Driven Architecture)
 
 #include "engine_core.h"
+#include "../common/process_throttle.h"
 #include <algorithm>
 #include <functional>
 #include <chrono>
@@ -985,10 +986,26 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             break;
 
         case EnforcementRequestType::DEFERRED_VERIFICATION:
+            // A request that does not belong to the current timer (the process was re-tracked,
+            // or its timers were cancelled or replaced while the request waited in the queue)
+            // must not touch the timers or the phase.
+            if (!engine_logic::IsCurrentDeferredRequest(
+                    tp.deferredTimerContext != nullptr,
+                    tp.deferredTimerContext ? tp.deferredTimerContext->seq : 0u,
+                    req.timerSeq)) {
+                break;
+            }
             // Timer-based verification during AGGRESSIVE phase
             if (tp.phase == ProcessPhase::AGGRESSIVE) {
-                // Clean up fired timer's context
-                delete tp.deferredTimerContext;
+                // The one-shot timer that fired stays in the timer queue until it is deleted:
+                // detach it here and delete it (then its context) outside the lock, like the
+                // other timers (DeleteTimerQueueTimer waits for a callback still running).
+                if (tp.deferredTimer && timerQueue_) {
+                    timersToDelete.push_back(tp.deferredTimer);
+                    ctxToDelete.push_back(tp.deferredTimerContext);
+                } else {
+                    delete tp.deferredTimerContext;
+                }
                 tp.deferredTimerContext = nullptr;
                 tp.deferredTimer = nullptr;
 
@@ -1511,7 +1528,8 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
         oldTimer = std::exchange(it->second->deferredTimer, nullptr);
         oldCtx   = std::exchange(it->second->deferredTimerContext, nullptr);
 
-        auto* context = new DeferredVerifyContext{this, pid, step, it->second};
+        const uint32_t seq = deferredTimerSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+        auto* context = new DeferredVerifyContext{this, pid, step, seq, it->second};
         HANDLE timer = nullptr;
         if (CreateTimerQueueTimer(&timer, timerQueue_, DeferredVerifyTimerCallback,
                                   context, delayMs, 0, WT_EXECUTEONLYONCE)) {
@@ -1579,7 +1597,7 @@ void EngineCore::StartPersistentTimer(DWORD pid) {
             it->second->persistentTimerContext = nullptr;
         }
 
-        auto* context = new DeferredVerifyContext{this, pid, 0, it->second};
+        auto* context = new DeferredVerifyContext{this, pid, 0, 0, it->second};
 
         HANDLE timer = nullptr;
         if (CreateTimerQueueTimer(
@@ -1615,7 +1633,8 @@ void CALLBACK EngineCore::DeferredVerifyTimerCallback(PVOID lpParameter, BOOLEAN
     }
     if (context && context->engine && !context->engine->stopRequested_.load()) {
         context->engine->EnqueueRequest(
-            EnforcementRequest(context->pid, EnforcementRequestType::DEFERRED_VERIFICATION, context->step));
+            EnforcementRequest(context->pid, EnforcementRequestType::DEFERRED_VERIFICATION,
+                               context->step, context->seq));
     }
 }
 
@@ -2125,17 +2144,13 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
     }
 
     // Step 3: SetProcessInformation (primary path for Win10, fallback for Win11)
+    // The error code is taken right after the call: Steps 4-5 overwrite the last error
+    // (the thread walk ends with ERROR_NO_MORE_FILES).
+    DWORD enforceError = ERROR_SUCCESS;
     if (!ecoQoSSuccess) {
-        UnleafThrottleState state;
-        state.Version = UNLEAF_THROTTLE_VERSION;
-        state.ControlMask = controlMask;
-        state.StateMask = 0;  // Force OFF
-
-        BOOL result = SetProcessInformation(hProcess,
-            static_cast<PROCESS_INFORMATION_CLASS>(UNLEAF_PROCESS_POWER_THROTTLING),
-            &state, sizeof(state));
-
-        ecoQoSSuccess = (result != FALSE);
+        const ThrottleResult r = SetProcessThrottleOff(hProcess, controlMask);
+        ecoQoSSuccess = r.ok;
+        enforceError  = r.error;
     }
 
     // Step 4: Set HIGH priority (unconditional - critical for OS resistance)
@@ -2149,7 +2164,7 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
 
     // Error handling
     if (!ecoQoSSuccess) {
-        HandleEnforceError(hProcess, pid, GetLastError());
+        HandleEnforceError(hProcess, pid, enforceError);
 
         // Enforcement telemetry: record latency and failure
         QueryPerformanceCounter(&qpcEnd);
@@ -2287,15 +2302,10 @@ bool EngineCore::PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive) {
     // Step 1: Exit background mode (unconditional)
     SetPriorityClass(hProcess, PROCESS_MODE_BACKGROUND_END);
 
-    // Step 2: Force EcoQoS OFF (no Get, only Set)
-    UnleafThrottleState state;
-    state.Version = UNLEAF_THROTTLE_VERSION;
-    state.ControlMask = UNLEAF_THROTTLE_EXECUTION_SPEED | UNLEAF_THROTTLE_IGNORE_TIMER;
-    state.StateMask = 0;  // Force OFF
-
-    BOOL ecoResult = SetProcessInformation(hProcess,
-        static_cast<PROCESS_INFORMATION_CLASS>(UNLEAF_PROCESS_POWER_THROTTLING),
-        &state, sizeof(state));
+    // Step 2: Force EcoQoS OFF (no Get, only Set). The error code is taken right after the
+    // call, before Steps 3-4 overwrite the last error.
+    const ThrottleResult eco = SetProcessThrottleOff(hProcess,
+        UNLEAF_THROTTLE_EXECUTION_SPEED | UNLEAF_THROTTLE_IGNORE_TIMER);
 
     // Step 3: Set HIGH priority (unconditional - critical for OS resistance)
     // Even if SetProcessInformation fails (e.g. Chrome sandbox),
@@ -2308,8 +2318,8 @@ bool EngineCore::PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive) {
     }
 
     // Handle errors after priority has been set
-    if (!ecoResult) {
-        HandleEnforceError(hProcess, pid, GetLastError());
+    if (!eco.ok) {
+        HandleEnforceError(hProcess, pid, eco.error);
         return false;
     }
 
@@ -2385,7 +2395,6 @@ void EngineCore::UpdateEnforceState(DWORD pid, ULONGLONG now, bool success) {
 
     if (success) {
         tp->consecutiveFailures = 0;
-        tp->nextRetryTime = 0;
     }
 }
 
@@ -2447,38 +2456,23 @@ void EngineCore::HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error) {
         return;
     }
 
-    switch (error) {
-        case ERROR_ACCESS_DENIED:
-            if (tp->consecutiveFailures <= 2) {
-                tp->nextRetryTime = GetTickCount64() + RETRY_BACKOFF_BASE_MS;
-            } else if (shouldLog) {
-                wchar_t logBuf[256];
+    // The process is alive: it stays tracked and keeps its handle whatever the error.
+    // There is no retry schedule; the next regular enforcement (ETW event, timer, Safety Net)
+    // tries again. Resetting the handle here would end the protection of a live process until
+    // it exits (enforcement skips a tracked process without a handle, and nothing reopens it).
+    if (shouldLog) {
+        const uint32_t giveUpAfter = (error == ERROR_ACCESS_DENIED) ? 2u : MAX_RETRY_COUNT;
+        if (tp->consecutiveFailures > giveUpAfter) {
+            wchar_t logBuf[256];
+            if (error == ERROR_ACCESS_DENIED) {
                 _snwprintf_s(logBuf, _TRUNCATE, L"[GIVE_UP] %s (PID:%lu) access denied - giving up after 2 retries",
                            tp->name.c_str(), pid);
-                LOG_DEBUG(logBuf);
-            }
-            break;
-
-        case ERROR_INVALID_HANDLE:
-            tp->processHandle.reset();
-            break;
-
-        case ERROR_INVALID_PARAMETER:  // 87 - PID is invalid (process already exited)
-            // No retry needed - process is dead, Safety Net will re-detect if needed
-            tp->processHandle.reset();
-            break;
-
-        default:
-            if (tp->consecutiveFailures <= MAX_RETRY_COUNT) {
-                DWORD backoff = RETRY_BACKOFF_BASE_MS * (1 << (tp->consecutiveFailures - 1));
-                tp->nextRetryTime = GetTickCount64() + backoff;
-            } else if (shouldLog) {
-                wchar_t logBuf[256];
+            } else {
                 _snwprintf_s(logBuf, _TRUNCATE, L"[GIVE_UP] %s (PID:%lu) error=%lu - max retries reached",
                            tp->name.c_str(), pid, error);
-                LOG_DEBUG(logBuf);
             }
-            break;
+            LOG_DEBUG(logBuf);
+        }
     }
 }
 
@@ -2528,7 +2522,6 @@ bool EngineCore::ReopenProcessHandle(DWORD pid) {
         // Replace handle
         tp->processHandle = MakeScopedHandle(hProcess);
         tp->consecutiveFailures = 0;
-        tp->nextRetryTime = 0;
 
         // Re-register wait callback with separate SYNCHRONIZE handle
         HANDLE hWaitProcess = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -3066,7 +3059,6 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
 
     tracked->consecutiveFailures = 0;
     tracked->lastErrorCode = 0;
-    tracked->nextRetryTime = 0;
 
     tracked->rootTargetPid = rootPid;
     tracked->inJobObject = inJob;
