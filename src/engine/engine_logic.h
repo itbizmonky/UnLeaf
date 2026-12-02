@@ -310,11 +310,19 @@ constexpr uint32_t kPriorityRecheckWindowMs          = 1200;
 constexpr size_t   kPriorityRecheckMaxEntries        = 1024;
 constexpr uint32_t kPriorityRecheckMaxEnforcePerTick = 8;   // the rest waits for the next round
 constexpr uint32_t kWaitForever                      = 0xFFFFFFFFu;   // INFINITE
+// After an enforcement of a priority change failed to clear the process's EcoQoS, the next ones of
+// that process (events, re-checks) wait this long: each would walk every thread again for the same
+// EcoQoS. The thread-level checks and the other checks of the phase go on meanwhile.
+constexpr uint32_t kPriorityEnforceRetryHoldMs       = 1000;
 constexpr size_t   kNoEntryDropped                   = static_cast<size_t>(-1);
 
 // Adds (pid, tid) ending at nowMs + windowMs, or, when it is there already, only moves its end
 // later. When the list is full (maxEntries), the entry with the nearest end is dropped first; its
 // index (before the drop) is returned, else kNoEntryDropped.
+// Whether an enforcement of a priority change waits (failTimeMs: when the last one of the process
+// failed, 0 = it did not)
+bool IsPriorityEnforceHeld(uint64_t failTimeMs, uint64_t nowMs, uint64_t holdMs) noexcept;
+
 size_t MergePriorityRecheck(std::vector<PriorityRecheck>& list, uint32_t pid, uint32_t tid,
                             uint64_t nowMs, uint64_t windowMs, size_t maxEntries);
 

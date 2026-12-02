@@ -1018,11 +1018,15 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             const ProcessPhase phaseBefore = tp.phase;
             const bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
             prioEvents_.fetch_add(1, std::memory_order_relaxed);
+            bool processEnforced = false;
             if (ecoQoSOn) {
                 prioOn_.fetch_add(1, std::memory_order_relaxed);
-                // The enforcement clears the EcoQoS of every thread of the process too
-                EnforceOnPriorityChange(tp, req.pid, now, L"priority change", timersToDelete, ctxToDelete);
-            } else {
+                // The enforcement goes over every thread of the process too
+                processEnforced = EnforceOnPriorityChange(tp, req.pid, now, L"priority change",
+                                                          timersToDelete, ctxToDelete);
+            }
+            if (!processEnforced) {
+                // EcoQoS off, or an enforcement held back after a failed one: this thread only
                 CheckThreadOnPriorityChange(req.pid, req.tid, false);
             }
             // Whatever was found: EcoQoS may come a little later, or on the other level right after
@@ -1030,8 +1034,11 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             AddPriorityRecheck(req.pid, req.tid, now);
             tp.lastCheckTime = now;
             // STABLE / PERSISTENT: this is a check of the state as the thread event checks are (a
-            // waiting re-check of a thread start stays, and reads the state again when it comes)
-            if (phaseBefore != ProcessPhase::AGGRESSIVE) {
+            // waiting re-check of a thread start stays, and reads the state again when it comes).
+            // Not when EcoQoS was found on and the enforcement was held back: the thread start
+            // requests then go their own way (enforcement, or the re-check of the rate limit).
+            const bool heldOn = ecoQoSOn && !processEnforced;
+            if (phaseBefore != ProcessPhase::AGGRESSIVE && !heldOn) {
                 tp.lastEtwEnforceTime = now;
                 tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;
             }
@@ -1088,7 +1095,10 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     // Violation detected
                     tp.violationCount++;
                     totalViolations_.fetch_add(1);
-                    PulseEnforceV6(tp.processHandle.get(), req.pid, true);
+                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                        tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
+                    }
+                    tp.ecoQosCached = false;  // the state read before this enforcement is stale
 
                     tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
                     if (tp.phase == ProcessPhase::PERSISTENT) {
@@ -1116,7 +1126,10 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 if (ecoQoSOn) {
                     // EcoQoS re-enabled -> enforce and mark violation
-                    PulseEnforceV6(tp.processHandle.get(), req.pid, true);
+                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                        tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
+                    }
+                    tp.ecoQosCached = false;  // the state read before this enforcement is stale
                     tp.lastViolationTime = now;
                     persistentEnforceApplied_.fetch_add(1);
                 } else {
@@ -1150,7 +1163,10 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 if (ecoQoSOn && tp.phase == ProcessPhase::STABLE) {
                     // Violation detected via safety net
-                    PulseEnforceV6(tp.processHandle.get(), req.pid, true);
+                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                        tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
+                    }
+                    tp.ecoQosCached = false;  // the state read before this enforcement is stale
                     tp.violationCount++;
                     totalViolations_.fetch_add(1);
                     tp.lastViolationTime = now;
@@ -1692,7 +1708,9 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
             LOG_DEBUG(logBuf);
         }
         if (ecoQoSOn) {
-            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            if (PulseEnforceV6(tp.processHandle.get(), pid, true)) {
+                tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
+            }
             tp.ecoQosCached = false;  // Invalidate cache after enforcement
             tp.lastViolationTime = now;
         }
@@ -1703,10 +1721,11 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
 }
 
 // A violation found in STABLE by an event check (trackedCs_ held)
-void EngineCore::HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+bool EngineCore::HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
                                        std::vector<HANDLE>& timersToDelete,
                                        std::vector<DeferredVerifyContext*>& ctxToDelete) {
-    PulseEnforceV6(tp.processHandle.get(), pid, true);
+    const bool cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
+    if (cleared) tp.prioEnforceFailTime = 0;   // a priority change may enforce again at once
     tp.ecoQosCached = false;  // Invalidate cache after enforcement
     tp.violationCount++;
     totalViolations_.fetch_add(1);
@@ -1731,16 +1750,26 @@ void EngineCore::HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG 
                    tp.name.c_str(), pid, via);
         LOG_DEBUG(logBuf);
     }
+    return cleared;
 }
 
 // EcoQoS found ON by the check of a priority change (trackedCs_ held)
-void EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+bool EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
                                          std::vector<HANDLE>& timersToDelete,
                                          std::vector<DeferredVerifyContext*>& ctxToDelete) {
+    // A process whose EcoQoS the last one could not clear (an access refused, for example): each
+    // event or re-check would walk every thread again for the same EcoQoS. They wait a while; the
+    // thread-level check and the phase's own checks go on.
+    if (engine_logic::IsPriorityEnforceHeld(tp.prioEnforceFailTime, now,
+                                            engine_logic::kPriorityEnforceRetryHoldMs)) {
+        prioEnforceHeld_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    bool cleared = false;
     switch (tp.phase) {
         case ProcessPhase::STABLE:
             // As a violation found by a thread start event
-            HandleStableViolation(tp, pid, now, via, timersToDelete, ctxToDelete);
+            cleared = HandleStableViolation(tp, pid, now, via, timersToDelete, ctxToDelete);
             break;
 
         case ProcessPhase::AGGRESSIVE: {
@@ -1754,7 +1783,7 @@ void EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLON
             }
             tp.violationCount++;
             totalViolations_.fetch_add(1);
-            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
             tp.ecoQosCached = false;
             tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
             CancelProcessTimers(tp, timersToDelete, ctxToDelete);
@@ -1779,12 +1808,19 @@ void EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLON
             _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) %s EcoQoS=ON",
                        tp.name.c_str(), pid, via);
             LOG_DEBUG(logBuf);
-            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
             tp.ecoQosCached = false;
             tp.lastViolationTime = now;
             break;
         }
     }
+    if (cleared) {
+        tp.prioEnforceFailTime = 0;
+    } else {
+        tp.prioEnforceFailTime = now;
+        prioEnforceFailed_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 // The thread-level check of a priority change (trackedCs_ may be held)
@@ -1859,7 +1895,9 @@ void EngineCore::ProcessPriorityRechecks() {
                 tp.ecoQosCached = false;
                 const ProcessPhase phaseBefore = tp.phase;
                 const bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
-                if (ecoQoSOn && enforced >= engine_logic::kPriorityRecheckMaxEnforcePerTick) {
+                const bool held = ecoQoSOn && engine_logic::IsPriorityEnforceHeld(
+                    tp.prioEnforceFailTime, now, engine_logic::kPriorityEnforceRetryHoldMs);
+                if (ecoQoSOn && !held && enforced >= engine_logic::kPriorityRecheckMaxEnforcePerTick) {
                     stoppedAtLimit = true;   // this entry and the rest: the next round, after the queue
                     break;
                 }
@@ -1867,16 +1905,19 @@ void EngineCore::ProcessPriorityRechecks() {
                 if (ecoQoSOn) {
                     prioOn_.fetch_add(1, std::memory_order_relaxed);
                     prioRecheckFound_.fetch_add(1, std::memory_order_relaxed);
-                    EnforceOnPriorityChange(tp, e.pid, now, L"priority change re-check",
-                                            timersToDelete, ctxToDelete);
-                    ++enforced;
-                    processEnforced = true;
+                    // Held back after a failed one: nothing done, the thread level is checked below
+                    if (EnforceOnPriorityChange(tp, e.pid, now, L"priority change re-check",
+                                                timersToDelete, ctxToDelete)) {
+                        ++enforced;
+                        processEnforced = true;
+                    }
                 }
                 tp.lastCheckTime = now;
-                // Thread start requests queued before this read are covered by it. The rate limit of
-                // the thread start checks is left alone: rounds come every 100 ms, and would keep
-                // putting those checks off to their re-check timers.
-                if (phaseBefore != ProcessPhase::AGGRESSIVE) {
+                // Thread start requests queued before this read are covered by it (not when EcoQoS was
+                // found on and the enforcement was held back). The rate limit of the thread start
+                // checks is left alone: rounds come every 100 ms, and would keep putting those checks
+                // off to their re-check timers.
+                if (phaseBefore != ProcessPhase::AGGRESSIVE && !(ecoQoSOn && !processEnforced)) {
                     tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;
                 }
                 recheckCheckedPids_.emplace_back(e.pid, processEnforced);
@@ -2408,10 +2449,10 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         }
         // The checks of priority changes (cumulative), in every phase: also while all are STABLE
         if (count > 0) {
-            wchar_t prioBuf[320];
+            wchar_t prioBuf[512];   // 13 counters of up to 20 digits and the labels
             swprintf_s(prioBuf,
                        L"Stats: prio(ev:%llu on:%llu thr:%llu noq:%llu setf:%llu re:%llu reOn:%llu "
-                       L"drop:%llu rescue:%llu dedup:%u list:%zu)",
+                       L"drop:%llu rescue:%llu efail:%llu held:%llu dedup:%u list:%zu)",
                        prioEvents_.load(std::memory_order_relaxed),
                        prioOn_.load(std::memory_order_relaxed),
                        prioThreadCleared_.load(std::memory_order_relaxed),
@@ -2421,6 +2462,8 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                        prioRecheckFound_.load(std::memory_order_relaxed),
                        prioRecheckDropped_.load(std::memory_order_relaxed),
                        prioRescued_.load(std::memory_order_relaxed),
+                       prioEnforceFailed_.load(std::memory_order_relaxed),
+                       prioEnforceHeld_.load(std::memory_order_relaxed),
                        prioDeduped_.load(std::memory_order_relaxed),
                        priorityRechecks_.size());
             LOG_DEBUG(prioBuf);

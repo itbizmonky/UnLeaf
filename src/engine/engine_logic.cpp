@@ -375,6 +375,10 @@ size_t PruneExpiredPriorityRechecks(std::vector<PriorityRecheck>& list, uint64_t
     return before - list.size();
 }
 
+bool IsPriorityEnforceHeld(uint64_t failTimeMs, uint64_t nowMs, uint64_t holdMs) noexcept {
+    return failTimeMs != 0 && nowMs >= failTimeMs && nowMs - failTimeMs < holdMs;
+}
+
 std::vector<uint32_t> NextRescueBatch(const std::vector<uint32_t>& sortedPids, uint32_t lastPid,
                                       size_t count) {
     std::vector<uint32_t> out;

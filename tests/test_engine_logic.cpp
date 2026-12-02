@@ -1189,6 +1189,7 @@ TEST(IsPriorityLoweredTest, OnlyALowerNewPriority) {
 namespace {
 using engine_logic::kNoEntryDropped;
 using engine_logic::kWaitForever;
+using engine_logic::IsPriorityEnforceHeld;
 using engine_logic::MergePriorityRecheck;
 using engine_logic::NextRescueBatch;
 using engine_logic::PriorityRecheck;
@@ -1246,6 +1247,14 @@ TEST(PriorityRecheckTest, AnEntryIsRemovedAfterTheRoundThatPassesItsEnd) {
 // ============================================================
 // NextRescueBatch
 // ============================================================
+
+TEST(PriorityEnforceHoldTest, HoldsOnlyAfterAFailureForTheHoldTime) {
+    EXPECT_FALSE(IsPriorityEnforceHeld(0, 5000, 1000));      // no failure
+    EXPECT_TRUE(IsPriorityEnforceHeld(5000, 5000, 1000));    // right after it
+    EXPECT_TRUE(IsPriorityEnforceHeld(5000, 5999, 1000));
+    EXPECT_FALSE(IsPriorityEnforceHeld(5000, 6000, 1000));   // the hold is over: try again
+    EXPECT_FALSE(IsPriorityEnforceHeld(5000, 4000, 1000));   // a time before it: not held
+}
 
 TEST(NextRescueBatchTest, TakesTheNextPidsInOrderAndWraps) {
     const std::vector<uint32_t> pids{ 4, 8, 12, 16, 20 };

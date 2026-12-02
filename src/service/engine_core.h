@@ -214,6 +214,9 @@ struct TrackedProcess {
     // enqueueSeq_ just before that check read the state (0 = never): a thread start request queued
     // up to it came before the read (IsThreadEventCoveredByCheck)
     uint64_t threadEventCheckSeq;
+    // When an enforcement of a priority change last failed to clear the process's EcoQoS (0 = the
+    // last one did not): the next ones wait kPriorityEnforceRetryHoldMs (IsPriorityEnforceHeld)
+    ULONGLONG prioEnforceFailTime;
 
     // EcoQoS state micro-cache (reduces NtQueryInformationProcess calls during burst)
     bool ecoQosCached;               // Cache valid flag
@@ -245,7 +248,7 @@ struct TrackedProcess {
         , consecutiveFailures(0), lastErrorCode(0)
         , rootTargetPid(0), inJobObject(false), jobAssignmentFailed(false)
         , lastViolationTime(0)
-        , lastEtwEnforceTime(0), threadEventCheckSeq(0)
+        , lastEtwEnforceTime(0), threadEventCheckSeq(0), prioEnforceFailTime(0)
         , ecoQosCached(false), ecoQosCachedValue(false), ecoQosCacheTime(0), ecoQosCacheQueueSeq(0)
         , deferredTimer(nullptr), persistentTimer(nullptr)
         , persistentTimerContext(nullptr)
@@ -360,15 +363,17 @@ private:
 
     // A violation found in STABLE by an event check (thread start, priority change): enforce,
     // count it, then AGGRESSIVE (deferred verification from step 1) or PERSISTENT. `via` names the
-    // check for the log. Call with trackedCs_ held.
-    void HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+    // check for the log. Returns whether the process's EcoQoS was cleared. Call with trackedCs_ held.
+    bool HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
                                std::vector<HANDLE>& timersToDelete,
                                std::vector<DeferredVerifyContext*>& ctxToDelete);
 
     // EcoQoS found ON by the check of a priority change, in any phase, handled as the phase's own
     // checks handle a violation: STABLE as a thread event, AGGRESSIVE as a deferred verification,
-    // PERSISTENT as the 5 s enforcement. Call with trackedCs_ held.
-    void EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+    // PERSISTENT as the 5 s enforcement. Returns false when it waits for a failed one of the process
+    // (IsPriorityEnforceHeld; nothing done then), true when it enforced (cleared or not: the
+    // enforcement went over every thread either way). Call with trackedCs_ held.
+    bool EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
                                  std::vector<HANDLE>& timersToDelete,
                                  std::vector<DeferredVerifyContext*>& ctxToDelete);
 
@@ -737,6 +742,8 @@ private:
     std::atomic<uint64_t> prioRecheckFound_{0};   // EcoQoS found ON by a re-check (process or thread)
     std::atomic<uint64_t> prioRecheckDropped_{0}; // entries dropped for the list's size limit
     std::atomic<uint64_t> prioRescued_{0};        // threads whose EcoQoS the rescue cleared
+    std::atomic<uint64_t> prioEnforceFailed_{0};  // enforcements that did not clear the process's EcoQoS
+    std::atomic<uint64_t> prioEnforceHeld_{0};    // enforcements held back after a failed one
 
     // Whether a thread's power throttling can be read here (CanQueryThreadThrottling at Start()).
     // When not, thread-level EcoQoS is cleared only by the enforcement, as before.
