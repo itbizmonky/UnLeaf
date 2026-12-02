@@ -444,3 +444,135 @@ TEST(DecideEtwRecoveryStepTest, DegradedRetrySequence) {
     EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval - 1, t1, kRetryInterval, false));
     EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval, t1, kRetryInterval, false));
 }
+
+// ============================================================
+// Registry policies: only configured targets (not their children)
+// ============================================================
+
+using engine_logic::BuildPolicyPaths;
+using engine_logic::DecideRegistryPolicy;
+using engine_logic::RegisteredPath;
+using engine_logic::RegistryPolicyAction;
+using engine_logic::RegistryPolicyDecision;
+
+namespace {
+using PolicyPaths = std::map<std::wstring, std::wstring>;
+
+// A resolver that knows the real path of some registered paths (as ResolveFinalPath would)
+std::function<std::wstring(const std::wstring&)> RealPaths(
+    std::vector<std::pair<std::wstring, std::wstring>> known) {
+    return [known](const std::wstring& registered) {
+        for (const auto& [path, real] : known) {
+            if (path == registered) return real;
+        }
+        return std::wstring();
+    };
+}
+
+::testing::AssertionResult Is(const RegistryPolicyDecision& d, RegistryPolicyAction action,
+                              const std::wstring& exeName) {
+    if (d.action == action && d.exeName == exeName) return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure()
+        << "action " << static_cast<int>(d.action) << " (expected " << static_cast<int>(action)
+        << "), name match " << (d.exeName == exeName);
+}
+}  // namespace
+
+TEST(DecideRegistryPolicyTest, OnlyConfiguredTargetsWrite) {
+    const std::set<std::wstring> names = {L"chrome.exe"};
+    const PolicyPaths paths = {{L"c:\\apps\\tool.exe", L"tool.exe"}};
+    // Name-only target: its own name, any path
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"chrome.exe", L"c:\\x\\chrome.exe", names, paths),
+                   RegistryPolicyAction::Apply, L"chrome.exe"));
+    // Configured path: the registered name
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"tool.exe", L"c:\\apps\\tool.exe", names, paths),
+                   RegistryPolicyAction::ApplyIfMissing, L"tool.exe"));
+    // Neither
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"cmd.exe", L"c:\\windows\\system32\\cmd.exe", names, paths),
+                   RegistryPolicyAction::None, L""));
+    // No path: nothing (the SafetyNet retries once the path is known)
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"chrome.exe", L"", names, paths), RegistryPolicyAction::None, L""));
+}
+
+TEST(BuildPolicyPathsTest, RegisteredPathsAreAlwaysIncluded) {
+    const auto paths = BuildPolicyPaths({{L"c:\\apps\\tool\\app.exe", L"app.exe"},
+                                         {L"d:\\portable\\run.exe", L"run.exe"}},
+                                        RealPaths({}));
+    EXPECT_EQ(paths, (PolicyPaths{{L"c:\\apps\\tool\\app.exe", L"app.exe"},
+                                  {L"d:\\portable\\run.exe", L"run.exe"}}));
+}
+
+TEST(BuildPolicyPathsTest, OnlyRealPathsWithTheRegisteredFileNameAreIncluded) {
+    const auto paths = BuildPolicyPaths(
+        {{L"c:\\link\\app.exe", L"app.exe"},                // junction on the way
+         {L"c:\\apps\\current\\run.exe", L"run.exe"},       // link to a file of the same name
+         {L"c:\\apps\\current\\tool.exe", L"tool.exe"}},    // link to a file with another name
+        RealPaths({{L"c:\\link\\app.exe", L"d:\\real\\app.exe"},
+                   {L"c:\\apps\\current\\run.exe", L"c:\\apps\\v3\\run.exe"},
+                   {L"c:\\apps\\current\\tool.exe", L"c:\\apps\\v2\\updater.exe"}}));
+    EXPECT_EQ(paths, (PolicyPaths{{L"c:\\link\\app.exe", L"app.exe"},
+                                  {L"d:\\real\\app.exe", L"app.exe"},
+                                  {L"c:\\apps\\current\\run.exe", L"run.exe"},
+                                  {L"c:\\apps\\v3\\run.exe", L"run.exe"},
+                                  {L"c:\\apps\\current\\tool.exe", L"tool.exe"}}));   // no updater.exe
+}
+
+// Two links to one file with another name: neither name gets the real path, so removing one of
+// them from the config leaves no record under its name
+TEST(BuildPolicyPathsTest, LinksToADifferentlyNamedFileNeverShareItsRealPath) {
+    const auto paths = BuildPolicyPaths(
+        {{L"c:\\l\\a.exe", L"a.exe"}, {L"c:\\l\\b.exe", L"b.exe"}},
+        RealPaths({{L"c:\\l\\a.exe", L"c:\\real\\tool.exe"}, {L"c:\\l\\b.exe", L"c:\\real\\tool.exe"}}));
+    EXPECT_EQ(paths, (PolicyPaths{{L"c:\\l\\a.exe", L"a.exe"}, {L"c:\\l\\b.exe", L"b.exe"}}));
+}
+
+TEST(BuildPolicyPathsTest, UnresolvedOrEmptyEntriesAddNothingElse) {
+    // Real path unknown (file missing, share not answering): the registered path only.
+    // A real path equal to the registered one is one entry. Empty entries are skipped.
+    const auto paths = BuildPolicyPaths(
+        {{L"c:\\apps\\app.exe", L"app.exe"}, {L"", L"x.exe"}, {L"f:\\x.exe", L""},
+         {L"e:\\usb\\run.exe", L"run.exe"}},
+        RealPaths({{L"c:\\apps\\app.exe", L"c:\\apps\\app.exe"}}));
+    EXPECT_EQ(paths, (PolicyPaths{{L"c:\\apps\\app.exe", L"app.exe"}, {L"e:\\usb\\run.exe", L"run.exe"}}));
+    EXPECT_EQ(BuildPolicyPaths({{L"c:\\apps\\app.exe", L"app.exe"}}, nullptr),
+              (PolicyPaths{{L"c:\\apps\\app.exe", L"app.exe"}}));
+}
+
+TEST(BuildPolicyPathsTest, ARegisteredPathKeepsItsOwnNameOverAnotherEntrysRealPath) {
+    // b.exe is registered, and a.exe is a link to it: b.exe keeps its own name
+    const auto paths = BuildPolicyPaths(
+        {{L"c:\\link\\a.exe", L"a.exe"}, {L"c:\\real\\b.exe", L"b.exe"}},
+        RealPaths({{L"c:\\link\\a.exe", L"c:\\real\\b.exe"}}));
+    EXPECT_EQ(paths, (PolicyPaths{{L"c:\\link\\a.exe", L"a.exe"}, {L"c:\\real\\b.exe", L"b.exe"}}));
+}
+
+TEST(RegistryPolicyScenarioTest, ChildrenAndSameNameElsewhereWriteNothing) {
+    const std::set<std::wstring> nameTargets = {L"claude.exe"};
+    const PolicyPaths policyPaths = BuildPolicyPaths(
+        {{L"c:\\apps\\current\\tool.exe", L"tool.exe"}},
+        RealPaths({{L"c:\\apps\\current\\tool.exe", L"c:\\apps\\v2\\updater.exe"}}));
+
+    // A child that is not a target (cmd.exe, node.exe, updater.exe ...)
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"cmd.exe", L"c:\\windows\\system32\\cmd.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::None, L""));
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"updater.exe", L"c:\\program files\\x\\updater.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::None, L""));
+    // Same file name as the path target, somewhere else (child or root: tracked, not written)
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"tool.exe", L"d:\\other\\tool.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::None, L""));
+    // The path target itself, from the registered path
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"tool.exe", L"c:\\apps\\current\\tool.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::ApplyIfMissing, L"tool.exe"));
+    // Its real file has another name: nothing (no IFEO for "updater.exe", which would apply to
+    // every updater.exe on the PC); tracked as a child, it is still enforced
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"updater.exe", L"c:\\apps\\v2\\updater.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::None, L""));
+    // A junction on the way (same file name): the real path is the target's
+    const PolicyPaths viaJunction = BuildPolicyPaths(
+        {{L"c:\\link\\app.exe", L"app.exe"}}, RealPaths({{L"c:\\link\\app.exe", L"d:\\real\\app.exe"}}));
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"app.exe", L"d:\\real\\app.exe", nameTargets, viaJunction),
+                   RegistryPolicyAction::ApplyIfMissing, L"app.exe"));
+    // A name-only target started as a child: every path of that name, as before
+    EXPECT_TRUE(Is(DecideRegistryPolicy(L"claude.exe", L"c:\\users\\me\\claude.exe", nameTargets, policyPaths),
+                   RegistryPolicyAction::Apply, L"claude.exe"));
+}

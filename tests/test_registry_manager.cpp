@@ -1179,6 +1179,106 @@ TEST_F(RegistryPolicyManagerTest, RepairIsTriedAgainAfterTheManifestCouldNotBeSa
     EXPECT_FALSE(IfeoValue(L"app.exe", v));
 }
 
+// A registered link to a file with another name: an earlier version recorded the real path under
+// the real file's name. The fixed version does not keep that path (BuildPolicyPaths), so the
+// first config sync undoes both records, and nothing under that name comes back
+TEST_F(RegistryPolicyManagerTest, RecordsOfALinksDifferentlyNamedRealFileAreUndoneAtTheFirstSync) {
+    const std::wstring registered = L"c:\\apps\\current\\tool.exe";
+    const std::wstring real = L"c:\\apps\\v2\\updater.exe";
+    RegPut(IfeoPerf(L"tool.exe"), L"CpuPriorityClass", 3);
+    RegPut(IfeoPerf(L"updater.exe"), L"CpuPriorityClass", 3);
+    RegPut(PtKey(), registered, 1);
+    RegPut(PtKey(), real, 1);
+    WriteManifest({ IfeoEntry(L"tool.exe", std::nullopt, 3), PtEntry(L"tool.exe", registered),
+                    IfeoEntry(L"updater.exe", std::nullopt, 3), PtEntry(L"updater.exe", real) });
+
+    auto m = Make();
+    ASSERT_TRUE(IsNormal(m));
+    ASSERT_TRUE(m->ApplyPolicy(L"tool.exe", registered));        // what ApplyProactivePolicies does
+    m->ReconcileWithConfig({ L"tool.exe" }, { registered }, {});
+    m->VerifyAndRepair();
+
+    DWORD v = 0;
+    EXPECT_FALSE(PtValue(real, v));
+    EXPECT_FALSE(RegHasKey(IfeoParent(L"updater.exe")));          // UnLeaf had created it
+    ASSERT_TRUE(IfeoValue(L"tool.exe", v));   EXPECT_EQ(v, 3u);
+    ASSERT_TRUE(PtValue(registered, v));      EXPECT_EQ(v, 1u);
+    EXPECT_EQ(IfeoCount(m), 1u);
+    EXPECT_EQ(PtCount(m), 1u);
+}
+
+// ---- update from a version that also wrote the children of a target ----
+
+// The records the current format left for a child that is not a target (another tool had
+// CpuPriorityClass=2 and IoPriority there) go at the first config sync of the fixed version;
+// the target's records stay.
+TEST_F(RegistryPolicyManagerTest, ChildRecordsOfTheCurrentFormatAreUndoneAtTheFirstSync) {
+    const std::wstring targetPath = L"c:\\apps\\claude.exe";
+    const std::wstring childPath = L"c:\\windows\\system32\\cmd.exe";
+    RegPut(IfeoPerf(L"claude.exe"), L"CpuPriorityClass", 3);
+    RegPut(IfeoPerf(L"cmd.exe"), L"CpuPriorityClass", 3);       // UnLeaf wrote it over the 2
+    RegPut(IfeoPerf(L"cmd.exe"), L"IoPriority", 2);             // another tool's value
+    RegPut(PtKey(), targetPath, 1);
+    RegPut(PtKey(), childPath, 1);
+    WriteManifest({ IfeoEntry(L"claude.exe", std::nullopt, 3), PtEntry(L"claude.exe", targetPath),
+                    IfeoEntry(L"cmd.exe", 2, 0), PtEntry(L"cmd.exe", childPath) });
+
+    auto m = Make();
+    ASSERT_TRUE(IsNormal(m));
+    // What ApplyProactivePolicies does for a config with one name-only target
+    ASSERT_TRUE(m->ApplyIFEOOnly(L"claude.exe"));
+    m->ReconcileWithConfig({ L"claude.exe" }, {}, { L"claude.exe" });
+
+    DWORD v = 0;
+    ASSERT_TRUE(IfeoValue(L"cmd.exe", v));  EXPECT_EQ(v, 2u);    // back to the other tool's value
+    ASSERT_TRUE(RegGet(IfeoPerf(L"cmd.exe"), L"IoPriority", v)); EXPECT_EQ(v, 2u);
+    EXPECT_FALSE(PtValue(childPath, v));
+    ASSERT_TRUE(IfeoValue(L"claude.exe", v)); EXPECT_EQ(v, 3u);   // the target keeps its records
+    ASSERT_TRUE(PtValue(targetPath, v));      EXPECT_EQ(v, 1u);
+    EXPECT_EQ(IfeoCount(m), 1u);
+    EXPECT_EQ(PtCount(m), 1u);
+    const manifest::ParseResult parsed = ReadManifest();
+    ASSERT_TRUE(parsed.ok);
+    EXPECT_EQ(parsed.entries.size(), 2u);
+}
+
+// The same records in the legacy format (public versions up to v1.1.9), undone by the
+// Manager's unregistration: no original values are known, so a value of 3 is removed and
+// the keys stay. A removal that cannot be made durable keeps the records and is retried.
+TEST_F(RegistryPolicyManagerTest, ChildRecordsOfTheLegacyFormatAreUndoneAtUnregistration) {
+    const std::wstring targetPath = L"c:\\apps\\claude.exe";
+    const std::wstring childPath = L"c:\\windows\\system32\\cmd.exe";
+    RegPut(IfeoPerf(L"claude.exe"), L"CpuPriorityClass", 3);
+    RegPut(IfeoPerf(L"cmd.exe"), L"CpuPriorityClass", 3);
+    RegPut(IfeoPerf(L"cmd.exe"), L"IoPriority", 2);
+    RegPut(PtKey(), targetPath, 1);
+    RegPut(PtKey(), childPath, 1);
+    WriteRaw(ManifestFile(),
+             "[IFEOPolicies]\r\nclaude.exe\r\ncmd.exe\r\n\r\n[PowerThrottlePolicies]\r\n"
+             "c:\\apps\\claude.exe=claude.exe\r\nc:\\windows\\system32\\cmd.exe=cmd.exe\r\n");
+    ASSERT_TRUE(SetFileDacl(ManifestFile(), L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user_ + L")"));
+
+    auto m = Make();
+    ASSERT_TRUE(IsNormal(m));
+    ASSERT_EQ(IfeoCount(m), 2u);
+    ASSERT_EQ(PtCount(m), 2u);
+
+    FailFlush(m, 1);                                             // the IFEO hive cannot be flushed
+    EXPECT_FALSE(m->RemoveAllPolicies());
+    EXPECT_TRUE(fs::exists(ManifestFile()));                     // the records stay for a retry
+
+    FailFlush(m, 0);
+    EXPECT_TRUE(m->RemoveAllPolicies());                         // unregistration tried again
+    DWORD v = 0;
+    EXPECT_FALSE(IfeoValue(L"cmd.exe", v));
+    EXPECT_FALSE(IfeoValue(L"claude.exe", v));
+    ASSERT_TRUE(RegGet(IfeoPerf(L"cmd.exe"), L"IoPriority", v)); EXPECT_EQ(v, 2u);
+    EXPECT_TRUE(RegHasKey(IfeoPerf(L"cmd.exe")));                // keys are not known as ours
+    EXPECT_FALSE(PtValue(childPath, v));
+    EXPECT_FALSE(PtValue(targetPath, v));
+    EXPECT_FALSE(fs::exists(ManifestFile()));
+}
+
 // ============================================================
 // FoldCase against the real registry
 // ============================================================

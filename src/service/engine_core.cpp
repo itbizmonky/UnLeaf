@@ -1176,6 +1176,9 @@ bool EngineCore::HandleConfigChange() {
     // Remove tracked processes that are no longer targets
     CleanupRemovedTargets();
 
+    // Tracked processes (children) that became targets get the registry policies they lack
+    ApplyPoliciesToTrackedTargets();
+
     // Re-scan for new targets that might already be running
     InitialScan();
 
@@ -1232,10 +1235,9 @@ void EngineCore::HandleSafetyNetCheck() {
         }
         if (resolved.empty()) continue;  // retry on next SafetyNet cycle (10s)
 
-        if (!RegistryPolicyManager::Instance().HasPolicy(resolved)) {
-            std::wstring lowerName = FoldCase(info.name);
-            RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolved);
-            LOG_INFO(L"[REGISTRY] SafetyNet policy recovery: " + lowerName + L" path=" + resolved);
+        // Same rule as at detection: only configured targets get registry policies.
+        if (ApplyTargetRegistryPolicy(info.name, resolved, /*nameTargetWithoutCheck=*/false)) {
+            LOG_INFO(L"[REGISTRY] SafetyNet policy recovery: " + FoldCase(info.name) + L" path=" + resolved);
         }
 
         {
@@ -2130,7 +2132,7 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
 
 bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
     // Multi-layer defense strategy:
-    // Layer 1: Registry policy (applied once per executable - handled in ApplyOptimization)
+    // Layer 1: Registry policy (configured targets only, not their children - handled in ApplyOptimization)
     // Layer 2: NtSetInformationProcess (low-level, more resistant to OS override) - Win11 only
     // Layer 3: SetProcessInformation (fallback / Win10 primary)
     // Layer 4: Priority class enforcement
@@ -3011,28 +3013,12 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
     // - Rely on NormalizePath as primary normalization
     // - Pass raw/unresolved paths into RegistryPolicyManager
     //
-    // Registry policy application strategy (§9.14):
-    // - name-only target: proactive applied IFEO only (no path); PowerThrottle must be applied
-    //   unconditionally on first detection — HasPolicy would always be false but we make intent explicit.
-    // - path-based target: proactive applied full policy when file existed; fallback via HasPolicy check.
+    // Registry policy application strategy (§9.14, §10.5). Only configured targets get registry
+    // policies, the same records ReconcileWithConfig keeps; tracking and enforcement (below) also
+    // cover the children of a target. See ApplyTargetRegistryPolicy.
     {
-        std::wstring lowerName = FoldCase(name);
-        bool isNameOnlyTarget = false;
-        {
-            CSLockGuard lock(targetCs_);
-            isNameOnlyTarget = (targetNameSet_.count(lowerName) > 0);
-        }
-
         if (!resolvedPath.empty()) {
-            if (isNameOnlyTarget) {
-                // name-only: proactive had no path, apply full policy now (IFEO idempotent + PT new)
-                RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolvedPath);
-                LOG_DEBUG(L"[REGISTRY] Name-only policy applied: " + lowerName);
-            } else if (!RegistryPolicyManager::Instance().HasPolicy(resolvedPath)) {
-                // path-based fallback: file didn't exist at startup, apply now
-                RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolvedPath);
-                LOG_DEBUG(L"[REGISTRY] Path-based fallback policy applied: " + lowerName);
-            }
+            ApplyTargetRegistryPolicy(name, resolvedPath, /*nameTargetWithoutCheck=*/true);
         } else {
             wchar_t diagBuf[256];
             _snwprintf_s(diagBuf, _TRUNCATE,
@@ -3576,8 +3562,9 @@ void EngineCore::ApplyProactivePolicies() {
     const auto& targets = UnLeafConfig::Instance().GetTargets();
 
     std::set<std::wstring> desiredNames;
-    std::set<std::wstring> desiredPaths;
     std::set<std::wstring> desiredNameTargets;   // name-only targets (they cover every path of that name)
+    std::vector<engine_logic::RegisteredPath> registeredPaths;  // the path targets (canonical path, exe name)
+    std::map<std::wstring, std::wstring> realPaths;  // registered path -> its real path (files that exist)
 
     for (const auto& target : targets) {
         if (!target.enabled) continue;
@@ -3599,22 +3586,25 @@ void EngineCore::ApplyProactivePolicies() {
                 // not just the specific path. This is by design — IFEO operates at the OS level
                 // per executable name. Path-specific differentiation is handled by PowerThrottle only.
                 RegistryPolicyManager::Instance().ApplyPolicy(lowerName, resolved);
-                desiredPaths.insert(resolved);
                 // When the registered path goes through a junction or a symbolic link, a process
                 // of this target reports the real path, and its PowerThrottling record (applied
-                // when the process is detected) belongs to the target too.
+                // when the process is detected) belongs to the target too, if the real file has
+                // the registered file name (BuildPolicyPaths leaves out others). Resolved here only
+                // (config load, Service start), never at detection: a link target that changes
+                // later is picked up at the next config load or Service start.
                 const std::wstring realPath = ResolveFinalPath(resolved);
-                if (!realPath.empty() && realPath != resolved) {
-                    desiredPaths.insert(realPath);
+                if (!realPath.empty()) {
+                    realPaths[resolved] = realPath;
                 }
             } else {
                 // File does not exist (not yet installed, portable app not plugged in, etc.)
                 // Apply IFEO only — PowerThrottle requires a valid path in registry.
-                // Full policy will be applied via ETW fallback (修正③) when the process starts.
+                // Full policy will be applied via ETW fallback (修正③) when the process starts
+                // from the registered path.
                 RegistryPolicyManager::Instance().ApplyIFEOOnly(lowerName);
                 LOG_ALERT(L"[REGISTRY] Proactive: file not found, IFEO only: " + resolved);
-                desiredPaths.insert(resolved);   // still configured: keep an earlier PowerThrottle record
             }
+            registeredPaths.push_back({ resolved, lowerName });   // still configured: keep an earlier PowerThrottle record
             desiredNames.insert(lowerName);
         } else {
             // Name-only target: apply IFEO only (no path for PowerThrottle)
@@ -3625,6 +3615,22 @@ void EngineCore::ApplyProactivePolicies() {
         }
     }
 
+    // The paths that may get registry policies: the registered paths and their real paths. The
+    // same paths decide what detection writes (policyPaths_) and what Reconcile keeps.
+    std::map<std::wstring, std::wstring> policyPaths = engine_logic::BuildPolicyPaths(
+        registeredPaths, [&realPaths](const std::wstring& registered) {
+            const auto it = realPaths.find(registered);
+            return (it != realPaths.end()) ? it->second : std::wstring();
+        });
+    std::set<std::wstring> desiredPaths;
+    for (const auto& entry : policyPaths) {
+        desiredPaths.insert(entry.first);
+    }
+    {
+        CSLockGuard lock(targetCs_);
+        policyPaths_ = std::move(policyPaths);
+    }
+
     // Reconcile: remove policies no longer in config
     RegistryPolicyManager::Instance().ReconcileWithConfig(desiredNames, desiredPaths, desiredNameTargets);
 
@@ -3632,6 +3638,65 @@ void EngineCore::ApplyProactivePolicies() {
     swprintf_s(buf, L"[REGISTRY] Proactive policies applied: %zu names + %zu paths",
                desiredNames.size(), desiredPaths.size());
     LOG_INFO(buf);
+}
+
+bool EngineCore::ApplyTargetRegistryPolicy(const std::wstring& name, const std::wstring& path,
+                                           bool nameTargetWithoutCheck) {
+    if (path.empty()) return false;
+    const std::wstring lowerName = FoldCase(name);
+    engine_logic::RegistryPolicyDecision decision;
+    {
+        CSLockGuard lock(targetCs_);
+        decision = engine_logic::DecideRegistryPolicy(lowerName, path, targetNameSet_, policyPaths_);
+    }
+
+    switch (decision.action) {
+    case engine_logic::RegistryPolicyAction::Apply: {
+        // name-only: proactive had no path, apply full policy now (IFEO idempotent + PT new).
+        // At detection without HasPolicy: it would always be false, but we make intent explicit.
+        if (!nameTargetWithoutCheck && RegistryPolicyManager::Instance().HasPolicy(path)) return false;
+        const bool ok = RegistryPolicyManager::Instance().ApplyPolicy(decision.exeName, path);
+        if (ok) LOG_DEBUG(L"[REGISTRY] Name-only policy applied: " + decision.exeName);
+        return ok;
+    }
+    case engine_logic::RegistryPolicyAction::ApplyIfMissing: {
+        // path-based fallback: the file didn't exist at startup, or the process reports the real
+        // path (same file name) of a registered junction or link. Applied with the registered name.
+        if (RegistryPolicyManager::Instance().HasPolicy(path)) return false;
+        const bool ok = RegistryPolicyManager::Instance().ApplyPolicy(decision.exeName, path);
+        if (ok) LOG_DEBUG(L"[REGISTRY] Path-based fallback policy applied: " + decision.exeName);
+        return ok;
+    }
+    case engine_logic::RegistryPolicyAction::None:
+        // not a configured target (a child that is not a target, a process that only shares the
+        // file name of a path target): per-process enforcement only
+        return false;
+    }
+    return false;
+}
+
+void EngineCore::ApplyPoliciesToTrackedTargets() {
+    // A tracked child that was not a target got no registry policy; once its name or path is
+    // added to the config it gets them here, without waiting for its next start. Paths are the
+    // ones stored at tracking time: no file I/O.
+    std::set<std::pair<std::wstring, std::wstring>> tracked;   // (name, canonical path)
+    {
+        CSLockGuard lock(trackedCs_);
+        for (const auto& [pid, tp] : trackedProcesses_) {
+            if (!tp->fullPath.empty()) tracked.emplace(tp->name, tp->fullPath);
+        }
+    }
+    size_t applied = 0;
+    for (const auto& [name, path] : tracked) {
+        if (stopRequested_.load()) break;
+        if (ApplyTargetRegistryPolicy(name, path, /*nameTargetWithoutCheck=*/false)) ++applied;
+    }
+    if (applied > 0) {
+        wchar_t buf[128];
+        swprintf_s(buf, L"[REGISTRY] Policies applied for %zu name/path pairs of tracked processes that became targets",
+                   applied);
+        LOG_INFO(buf);
+    }
 }
 
 void EngineCore::CleanupRemovedTargets() {

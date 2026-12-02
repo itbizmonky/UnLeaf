@@ -2,6 +2,8 @@
 // engine_logic.h — Pure C++ decision logic for UnLeaf Engine
 // NO Windows headers. NO Win32 APIs. NO OS-specific types.
 
+#include <functional>
+#include <map>
 #include <string>
 #include <set>
 #include <vector>
@@ -103,5 +105,48 @@ struct EtwRecoveryInput {
 // with no target running -> AssumeHealthy; with a target running -> FallBackToDegraded on
 // the second failure (retryCount + 1 >= 2), RestartAgain on the first.
 EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept;
+
+// A path target as configured: its canonical registered path and the exe name of that path
+// (lower-cased the way the engine compares names).
+struct RegisteredPath {
+    std::wstring path;
+    std::wstring exeName;
+};
+
+// The paths of the path targets whose registry policies UnLeaf may write, each with the exe name
+// of the registered path it belongs to: the registered paths, and, when `resolveRealPath` returns
+// one, the real path of that file once junctions and symbolic links are resolved, only if the
+// real file has the registered file name (registered names are lower-cased like canonical paths).
+// A real file with another name (a link to a differently named file) is left out, so that only
+// configured names are ever recorded (IFEO is per name, PC-wide). `resolveRealPath` returns an
+// empty string when the real path is not known. Empty entries are skipped. A registered path
+// wins over a real path of another entry, and the first entry wins among equals. The keys are
+// the paths ReconcileWithConfig keeps (desiredPaths).
+std::map<std::wstring, std::wstring> BuildPolicyPaths(
+    const std::vector<RegisteredPath>& registered,
+    const std::function<std::wstring(const std::wstring&)>& resolveRealPath);
+
+// What a detected or tracked process may write to the registry (IFEO and PowerThrottling).
+enum class RegistryPolicyAction {
+    None,            // not a configured target (a child that is not a target, or a process that
+                     // only shares the file name of a path target): write nothing
+    Apply,           // its name is a name-only target: apply for this path
+    ApplyIfMissing   // its path is a configured path of a path target: apply if not applied yet
+};
+
+struct RegistryPolicyDecision {
+    RegistryPolicyAction action = RegistryPolicyAction::None;
+    std::wstring exeName;   // the name to apply with (IFEO, and the name of the PT record); empty for None
+};
+
+// Only configured targets get registry policies; tracking and enforcement are decided elsewhere
+// and also cover the children of a target.
+// lowerName: the process's exe name (lower-cased). path: its canonical path (empty -> None).
+// nameTargets: the name-only targets. policyPaths: BuildPolicyPaths().
+// A name-only target applies with its own name; a configured path applies with the exe name of
+// its registered path.
+RegistryPolicyDecision DecideRegistryPolicy(const std::wstring& lowerName, const std::wstring& path,
+                                            const std::set<std::wstring>& nameTargets,
+                                            const std::map<std::wstring, std::wstring>& policyPaths);
 
 } // namespace engine_logic

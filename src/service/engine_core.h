@@ -448,6 +448,17 @@ private:
     // Proactive policy generation from config (IFEO for name targets, IFEO+PT for path targets)
     void ApplyProactivePolicies();
 
+    // Registry policy of a detected or tracked process: configured targets only (§10.5). A process
+    // that is not a configured target (a child that is not a target, ...) writes nothing.
+    // nameTargetWithoutCheck: apply a name-only target without the HasPolicy check (detection).
+    // Returns true if ApplyPolicy was called and succeeded. No file I/O besides the registry layer.
+    bool ApplyTargetRegistryPolicy(const std::wstring& name, const std::wstring& path,
+                                   bool nameTargetWithoutCheck);
+
+    // After a config load: tracked processes (with a known path) that became configured targets
+    // get the registry policies they lack, as a newly detected process would.
+    void ApplyPoliciesToTrackedTargets();
+
     // Remove tracked processes that are no longer targets
     void CleanupRemovedTargets();
 
@@ -503,6 +514,12 @@ private:
     std::set<std::wstring> targetPathSet_;       // GetFinalPathNameByHandleW-normalized full paths
     std::set<std::wstring> pathTargetFileNames_; // exe name part of each targetPathSet_ entry (pre-filter)
     std::atomic<bool>      hasPathTargets_;      // lock-free: true when targetPathSet_ non-empty
+    // Paths of the path targets that may get registry policies (each registered path and its real
+    // path through junctions and symbolic links, when the real file has the same name), each with
+    // the exe name of its registered path.
+    // Built by ApplyProactivePolicies, the same paths it passes to ReconcileWithConfig; only
+    // re-resolved at config load and at Service start.
+    std::map<std::wstring, std::wstring> policyPaths_;
     mutable CriticalSection targetCs_;
 
     // Enforcement statistics

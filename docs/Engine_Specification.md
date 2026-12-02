@@ -1068,7 +1068,13 @@ configChangePending_ = HandleConfigChange()
   │   RefreshTargetSet() (targetSet_ 更新)
   │     │
   │     ▼
+  │   ApplyProactivePolicies() (レジストリの設定と同期、policyPaths_ の作り直し。§10.5)
+  │     │
+  │     ▼
   │   CleanupRemovedTargets() (不要プロセスの追跡解除)
+  │     │
+  │     ▼
+  │   ApplyPoliciesToTrackedTargets() (追跡中に対象になったプロセスのレジストリの設定。§10.5)
   │     │
   │     ▼
   │   InitialScan() (新ターゲットのスキャン)
@@ -1219,6 +1225,8 @@ HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\
 
 > UnLeaf が書く値は、この 2 つ (`CpuPriorityClass` と PowerThrottling のパス名の値) だけである。名前とパスの大文字小文字は、レジストリと同じ規則 (`FoldCase()`、§17.3) で同一視する。
 
+> **書く名前とパスは、設定した対象のものだけ**: 名前だけの対象の名前 (と、その名前で検出したプロセスのパス)、パス指定の対象の登録パスの名前と、その登録パス・実体のパス (§10.5) に限る。実体のパスは、実体のファイルの名前が登録パスと同じとき (ジャンクション、同じ名前のファイルへのリンク) だけ含める。名前の違うファイルへのリンクの実体のパスと、その名前には書かない。対象の子プロセスは追跡・強制するが、子が対象でなければ、その名前とパスには書かない。
+
 > **IFEO グローバルスコープ**: IFEO は exe 名ベースで OS レベルでグローバルに適用される。path target の IFEO は同名の別インストール先にも影響する。パス固有の差別化は PowerThrottle のみで行う。
 
 ### 10.3 エントリの状態と所有の記録
@@ -1305,28 +1313,48 @@ v5 はリアクティブ (ETW 検出時のみ) からプロアクティブ (conf
 ```
 ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
   ├── path target (IsPathEntry=true)
-  │   ├── CanonicalizePath(target.name) → canonical path
+  │   ├── CanonicalizePath(target.name) → canonical path (登録パス)
   │   ├── FileExistsW(canonical) ?
   │   │   ├── true  → ApplyPolicy(name, path)  [IFEO + PowerThrottle]
+  │   │   │           ResolveFinalPath(canonical) → 実体のパス (ジャンクション・シンボリックリンク)
   │   │   └── false → ApplyIFEOOnly(name)       [IFEO のみ、PT は ETW フォールバックで適用]
-  │   └── desiredNames / desiredPaths に追加
+  │   └── desiredNames に名前、登録パスの一覧に追加
   ├── name-only target
-  │   └── ApplyIFEOOnly(name) → desiredNames に追加
-  └── ReconcileWithConfig(desiredNames, desiredPaths)
+  │   └── ApplyIFEOOnly(name) → desiredNames / desiredNameTargets に追加
+  ├── policyPaths = BuildPolicyPaths(登録パスと名前, 実体のパス)   [engine_logic]
+  │   ├── パス → その登録パスの exe 名 (実体のパスは、ファイル名が登録パスと同じものだけ)
+  │   ├── policyPaths_ = policyPaths  (targetCs_ の下。検出時の書き込みの判断に使う)
+  │   └── desiredPaths = policyPaths のパス
+  └── ReconcileWithConfig(desiredNames, desiredPaths, desiredNameTargets)
       └── config から除外されたエントリを registry + in-memory から削除
 ```
 
-**ETW フォールバック / name-only 分岐 (§9.14)**: `ApplyOptimizationWithHandle` は `targetNameSet_` を参照して name-only / path-based を判別する。name-only ターゲット (例: `chrome.exe=1`) は proactive 時に `ApplyIFEOOnly` のみ呼ばれ `policyMap_` に登録されないため、ETW コールバック到達時点で resolvedPath が取得できれば `HasPolicy` をバイパスして無条件に `ApplyPolicy` を呼び出す。path-based ターゲットは従来どおり `HasPolicy` ゲートを使用する。
+**ETW フォールバック: 追跡の条件と書き込みの条件 (§9.14)**: 追跡・強制は、対象の名前、パス指定の対象のパスまたはファイル名、追跡中のプロセスの子 (孫以下も) に行う。レジストリに書くのは、そのうち `ReconcileWithConfig` が残す記録と同じものだけで、書いた記録が次の設定の読み込みで解除されることはない。検出時 (`ApplyOptimizationWithHandle`)、SafetyNet の再試行 (§12.6)、設定の読み込みのあと (`ApplyPoliciesToTrackedTargets`) は、どれも `ApplyTargetRegistryPolicy()` を通り、`DecideRegistryPolicy()` (`engine_logic`) で判断する。
+
+| プロセス | 判断 | 動作 |
+|---|---|---|
+| 名前が名前だけの対象 (`targetNameSet_`) と一致する (子として起動した場合も) | `Apply` (その名前) | name-only ターゲット (例: `chrome.exe=1`) は proactive 時に `ApplyIFEOOnly` のみ呼ばれ `policyMap_` に登録されないため、検出時に resolvedPath が取得できれば `HasPolicy` をバイパスして `ApplyPolicy` を呼ぶ (その名前のすべてのパスの PT を残すのと同じ)。SafetyNet の再試行と設定の読み込みのあとは、`HasPolicy` が偽のときだけ |
+| パスが `policyPaths_` (登録パスと、ファイル名が同じ実体のパス) に入っている | `ApplyIfMissing` (登録パスの名前) | `HasPolicy` が偽のときだけ `ApplyPolicy` (起動時にファイルがなかった場合と、実体のパスの控え) |
+| それ以外 (対象でない子、パス指定の対象とファイル名だけが一致する別の場所のプロセス、名前の違うファイルへのリンクの実体) | `None` | レジストリの層を呼ばない。追跡されていれば、プロセス単位の強制だけ |
+
+**追跡中に対象になったプロセス**: 対象でない子は、追跡・強制されてもレジストリの設定を持たない。設定の読み込みで、その名前やパスが対象に加わったときは、`ApplyPoliciesToTrackedTargets()` が、追跡したときに保存したパス (`fullPath`) で判断し、欠けている設定を書く (次の起動を待たない)。
+
+**ファイル I/O**: 判断そのもの (集合との比較) はファイルを開かない。検出側のプロセスのパスの取得 (`ResolveProcessPath()`。実行ファイルを開いて `GetFinalPathNameByHandleW`) は、この変更の前から同じで、新しい呼び出しは足していない。登録パスの実体の解決 (`ResolveFinalPath()`) は、`ApplyProactivePolicies()` (設定の読み込みと Service の起動) でだけ行う。`ApplyPoliciesToTrackedTargets()` は保存済みのパスを使うので、ファイルを開かない。
+
+**制限** (ユーザー承認済み):
+
+- 実体のパスは、設定の読み込みと Service の起動のときにだけ解決する。リンクで登録したパス指定の対象のリンク先が稼働中に変わった場合や、設定の読み込みのときに登録先が使えなかった (ファイルがない、共有が応答しない) 場合、新しい実体のパスから起動したプロセスの PowerThrottling は、次の設定の読み込みか Service の再起動まで書かない。その名前の IFEO と、プロセス単位の強制 (EcoQoS の解除と HIGH) は効く。登録パスそのものから起動したものは書く。
+- 実体のファイルの名前が登録パスと違うリンク (例: `current\tool.exe` → `v2\tool-2.0.exe`) の実体のパスには、PowerThrottling も IFEO も書かない (設定の読み込みや再起動のあとも)。実体の名前の IFEO は、設定にない名前に PC 全体で効くため。このようなリンク先は、単独で起動すると追跡されない (`TryApplyByPath` の絞り込み。この変更の前から同じ)。追跡中のプロセスの子として起動した場合は追跡され、プロセス単位の強制は効く。
 
 ### 10.6 ライフサイクル
 
 | 操作 | メソッド | 呼び出し元 | 説明 |
 |------|---------|-----------|------|
 | プロアクティブ適用 | `ApplyProactivePolicies()` | EngineCore::Initialize / HandleConfigChange | config 全エントリへポリシー適用 |
-| フルポリシー適用 | `ApplyPolicy()` | ApplyProactivePolicies / ETW fallback | PT + IFEO (先行記録 → 書き込み → 値の確認) |
+| フルポリシー適用 | `ApplyPolicy()` | ApplyProactivePolicies / ETW fallback / SafetyNet の再試行 (§12.6) / ApplyPoliciesToTrackedTargets | PT + IFEO (先行記録 → 書き込み → 値の確認)。ApplyProactivePolicies 以外は `ApplyTargetRegistryPolicy()` を通り、設定した対象のプロセスだけ (§10.5) |
 | IFEO のみ適用 | `ApplyIFEOOnly()` | ApplyProactivePolicies | name-only target 用 |
 | config 整合 | `ReconcileWithConfig()` | ApplyProactivePolicies | 設定にないエントリを解除 (stateVersion_ race 防止)。設定から外れたパスの PT の記録は、同じ exe 名の別のパスが残っていても解除する。名前だけの対象は、その名前のすべてのパスの PT を残す。IFEO の記録は、その名前を使う対象が残っている間は残す |
-| ポリシー存在確認 | `HasPolicy()` | ApplyOptimizationWithHandle | ETW fallback 判定 (PT と IFEO の両方が `COMMITTED`) |
+| ポリシー存在確認 | `HasPolicy()` | `ApplyTargetRegistryPolicy()` (検出時・SafetyNet・設定の読み込みのあと) | ETW fallback 判定 (PT と IFEO の両方が `COMMITTED`)。設定した対象のプロセスだけ |
 | 正常停止 | `CleanupAllPolicies()` | EngineCore::Stop | すべてのエントリを解除 |
 | 登録解除 | `RemoveAllPolicies()` | Manager (サービス登録解除時) | 登録されている Service の実行ファイルのフォルダーを `Initialize()` に渡したうえで、そのフォルダーのマニフェストを読み直して解除 (旧形式の信頼の比較も、そのフォルダーの `UnLeaf_Service.exe` と行う)。レジストリの解除と、マニフェストの削除・書き直しがすべてできたかを `bool` で返す |
 | 初期化 | `Initialize()` | EngineCore::Initialize | マニフェストロード (クラッシュ復旧) |
@@ -1619,15 +1647,20 @@ ApplyOptimization(pid, name, isChild, parentPid)
   │   = 0x1200 (Chrome サンドボックス互換の最小権限)
   │   失敗 → LOG_DEBUG "[SKIP]..." → return false
   │
-  ├── Registry Policy Fallback (proactive 失敗リカバリ)
-  │   ├── resolvedPath 非空の場合:
-  │   │   ├── HasPolicy(resolvedPath) → true → skip (proactive 適用済み)
-  │   │   └── HasPolicy(resolvedPath) → false → ApplyPolicy(name, resolvedPath)
+  ├── Registry Policy Fallback (proactive 失敗リカバリ。設定した対象だけ、§10.5)
+  │   ├── resolvedPath 非空の場合: ApplyTargetRegistryPolicy(name, resolvedPath)
+  │   │   DecideRegistryPolicy(name, resolvedPath, targetNameSet_, policyPaths_)
+  │   │   ├── None (対象でない子、ファイル名だけが一致する別の場所) → レジストリに触れない
+  │   │   ├── Apply (名前だけの対象) → ApplyPolicy(name, resolvedPath)
+  │   │   └── ApplyIfMissing (登録パス・その実体のパス)
+  │   │       ├── HasPolicy(resolvedPath) → true → skip (proactive 適用済み)
+  │   │       └── HasPolicy(resolvedPath) → false → ApplyPolicy(登録パスの名前, resolvedPath)
+  │   │   ApplyPolicy:
   │   │       ├── 現在の値を読み、元の値と作るキーを決める (§10.3)
   │   │       ├── APPLYING で記録 (policyCs_ — ZERO I/O) → SaveManifest() (先行記録、1 回)
   │   │       ├── PT の値 (1) と IFEO の値 (3) を書き、値を読み戻して確認
   │   │       └── COMMITTED state 遷移 (policyCs_ — ZERO I/O)
-  │   └── LOG_DEBUG "[REGISTRY] Fallback policy applied"
+  │   └── LOG_DEBUG "[REGISTRY] Name-only policy applied" / "Path-based fallback policy applied"
   │
   ├── PulseEnforceV6(hProcess, pid, isIntensive=true)
   │   → 5層防御で即座に EcoQoS 解除
@@ -1721,7 +1754,9 @@ HandleSafetyNetCheck()
   ├── [§9.14 Policy Recovery] 各 PolicyRetryInfo について:
   │   ├── ResolveProcessPath(hProcess) → resolved (borrowed handle、同一スレッド)
   │   ├── resolved 空 → skip (次回 SafetyNet でリトライ)
-  │   ├── HasPolicy(resolved) = false → ApplyPolicy(lowerName, resolved)
+  │   ├── ApplyTargetRegistryPolicy(name, resolved): 判断は検出時と同じ (§10.5)
+  │   │   ├── None (対象でない子など) → ApplyPolicy しない
+  │   │   └── それ以外で HasPolicy(resolved) = false → ApplyPolicy(判断の名前, resolved)
   │   │   LOG_INFO "[REGISTRY] SafetyNet policy recovery: ..."
   │   └── CSLockGuard → fullPath = resolved, needsPolicyRetry = false
   │
@@ -2896,6 +2931,12 @@ IsValidTargetEntry(entry)  ← パス
 
 ### 未リリース
 
+**設定した対象だけにレジストリの設定を書く (Engine)**
+
+- **対象の子プロセスの名前とパスに書いていた不具合の修正 (v1.1.0 から)**: 対象の子プロセスなど、設定した対象でない名前とパスにも、IFEO の `CpuPriorityClass=3` と PowerThrottling の除外を書いていた。IFEO は exe 名ごとなので、子として起動したことのある名前 (ビルドツール、シェル、アップデーターなど) は、どこから起動しても HIGH になっていた。書くのを、名前だけの対象と、パス指定の対象の登録パス・その実体のパス (`ReconcileWithConfig` が残す記録と同じ) に限った。名前の違うファイルへのリンクを登録した場合、その実体のパスと名前には書かない (設定にない名前の IFEO を作らない)。子の追跡と強制 (EcoQoS の解除、HIGH、遅延検証) は変わらない。パス指定の対象とファイル名だけが一致する、別の場所のプロセスにも書かない (追跡と強制は今までどおり)。追跡中の子の名前やパスを対象に加えたときは、設定の読み込みのときに、そのプロセスの設定を書く (§9.3, §10.2, §10.5, §12.4, §12.6)
+- **すでに書かれた値**: 新しい形式のマニフェストの記録は、停止・登録解除・設定の読み込みで、記録した元の値に戻る (他のツールの値やキーは残る)。旧形式 (v1.1.9 以前) の記録は、登録解除で、値が 3 なら消す (キーは残す。§10.4 の既存の動き)
+- **制限**: 実体のパスは、設定の読み込みと Service の起動のときにだけ解決する。リンクで登録したパス指定の対象のリンク先が稼働中に変わったときは、新しい実体のパスの PowerThrottling は、次の設定の読み込みか Service の再起動で書く。実体のファイルの名前が登録パスと違うリンクの実体のパスには、書かない (その実体を子として追跡した場合も、プロセス単位の強制だけ) (§10.5)
+
 **ETW の開始・停止の後始末 (Engine)**
 
 - **ETW の開始・停止の後始末**: コンシューマーが自分で終わったあと (`OpenTraceW` の失敗、`ProcessTrace` が返った場合) に ETW を再起動すると、`std::terminate` でサービスが終了していた。`Start()` と `Stop()` を直列化し、残っているもの (コンシューマーのスレッド、トレースハンドル、セッション) の有無で後始末するようにした。エンジンの停止と ETW の再起動が重なっても、停止の最後に必ずコンシューマーとセッションを回収する。セッション名の接頭辞をコンストラクターで渡せるようにした (ユニットテスト用。サービスは変わらない) (§7.5, §12.8)
@@ -2913,7 +2954,7 @@ IsValidTargetEntry(entry)  ← パス
 - **ACL を保持できないボリューム (FAT32・exFAT)**: 保護を確認できないので、レジストリの適用 (IFEO / PowerThrottling) を行わない (ALERT で知らせる)。
 - **旧形式のマニフェストの扱い**: 見出しがそろわない旧形式 (空や途中で切れたもの) は読まない。所有者が SYSTEM / Administrators でない旧形式は信頼しない。読み込んだ旧形式は、起動のときに、保護された新形式に書き換える (§10.4)。
 - **定期修復も先行記録を通す**: 値がなくなったものを書き直す前に、元の値と作ったキーを取り直して記録する。他のツールが削除した値を、あとの解除で復活させない。記録を保存できなかったときは、そのエントリは適用済みと見なさず (`HasPolicy()` は偽。対象のプロセスを検出したときにエンジンが適用し直す)、次の定期修復でも再び試される (§10.6)。
-- **リンク経由のパス指定**: ジャンクションやシンボリックリンクを通るパスを登録した対象は、実際に動くプロセスが報告する実体のパスの PowerThrottling の記録も、設定の再読み込みで解除されない (`ResolveFinalPath()`)。
+- **リンク経由のパス指定**: ジャンクションやシンボリックリンクを通るパスを登録した対象は、実際に動くプロセスが報告する実体のパスの PowerThrottling の記録も、設定の再読み込みで解除されない (`ResolveFinalPath()`)。実体のファイルの名前が登録パスと同じ場合に限る (§10.5)。
 - **定期修復は追跡中のプロセスがなくても動く**: SafetyNet の定期検証 (30 分) と、保留キューのあふれによる即時の検証が、追跡中のプロセスがないときも動く (以前は早期に抜けていた)。解除に失敗した記録の再試行もこれに乗る (§10.6)。
 - **同名の複数パス**: 設定から外したパスの PowerThrottling の記録は、同じ exe 名の別のパスが残っていても解除する (以前は残っていた)。
 - **旧版に戻すとき**: 新版でサービスを登録解除し、マニフェストが消えていることを確かめる (§10.4)。

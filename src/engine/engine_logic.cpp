@@ -133,4 +133,47 @@ EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept {
                                     : EtwRecoveryStep::RestartAgain;
 }
 
+std::map<std::wstring, std::wstring> BuildPolicyPaths(
+    const std::vector<RegisteredPath>& registered,
+    const std::function<std::wstring(const std::wstring&)>& resolveRealPath) {
+    std::map<std::wstring, std::wstring> paths;
+    for (const auto& r : registered) {
+        if (r.path.empty() || r.exeName.empty()) continue;
+        paths.emplace(r.path, r.exeName);
+    }
+    if (resolveRealPath) {
+        for (const auto& r : registered) {
+            if (r.path.empty() || r.exeName.empty()) continue;
+            const std::wstring realPath = resolveRealPath(r.path);
+            if (realPath.empty()) continue;
+            // Only a real path with the registered file name (a junction or a link to a file of
+            // the same name): a real file with another name would put an unconfigured name on
+            // the records (IFEO is per name, PC-wide)
+            const size_t sep = realPath.find_last_of(L"\\/");
+            const std::wstring realName = (sep != std::wstring::npos) ? realPath.substr(sep + 1) : realPath;
+            if (realName != r.exeName) continue;
+            paths.emplace(realPath, r.exeName);
+        }
+    }
+    return paths;
+}
+
+RegistryPolicyDecision DecideRegistryPolicy(const std::wstring& lowerName, const std::wstring& path,
+                                            const std::set<std::wstring>& nameTargets,
+                                            const std::map<std::wstring, std::wstring>& policyPaths) {
+    RegistryPolicyDecision d;
+    if (path.empty()) return d;
+    if (nameTargets.count(lowerName) > 0) {
+        d.action = RegistryPolicyAction::Apply;
+        d.exeName = lowerName;
+        return d;
+    }
+    const auto it = policyPaths.find(path);
+    if (it != policyPaths.end()) {
+        d.action = RegistryPolicyAction::ApplyIfMissing;
+        d.exeName = it->second;
+    }
+    return d;
+}
+
 } // namespace engine_logic
