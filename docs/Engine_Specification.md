@@ -2026,10 +2026,12 @@ InitialScan()
   ├── Phase 2: ターゲット検出 + 子孫プロセスの再帰収集
   │   │
   │   ├── collectDescendants(rootPid, out):
-  │   │   processMap 内で親子リンクを辿り、rootPid の子孫を再帰的に収集
-  │   │   クリティカルプロセスはスキップ
+  │   │   最初のルートのときに、processMap から親 → 子の索引を一度だけ作る
+  │   │   (engine_logic::BuildChildIndex。子は PID の昇順。クリティカルプロセスは入れない)
+  │   │   索引で rootPid の子孫を深さ優先で収集 (engine_logic::CollectDescendantPids。反復)
+  │   │   クリティカルプロセスは収集もたどりもしない
   │   │   循環ガード: 呼び出し (ルート) ごとの visited 集合 (ルート自身を含む) に
-  │   │   登録済みの PID は収集・再帰しない
+  │   │   登録済みの PID は収集・たどらない
   │   │
   │   └── 各ターゲットプロセス:
   │       ├── ApplyOptimization(pid, name, isChild=false)
@@ -2049,6 +2051,8 @@ InitialScan()
 - 現行実装はルートごとの visited 集合 (ルート自身を含む) を持つ。循環のない入力では収集結果・順序とも従来と完全に同一で、循環のある入力では到達可能な子孫をちょうど 1 回ずつ収集して終了する (ルート自身は子孫に含まれない)
 - 集合をプロセス全体で共有しないのは、複数のルートがある場合の子孫の帰属 (`ApplyOptimization` の `rootPid`) を従来どおり保つため
 - ETW 経路 (`OnProcessStart` → `IsTrackedParent`) は本関数を使用しないため影響を受けない
+
+**子孫の探索の索引**: 以前は、子孫を 1 段たどるたびに processMap の全プロセス (約 340) を見直していた。今は、親 → 子の索引を一度だけ作り (O(N))、各ルートは自分の子孫だけをたどる。同じ名前の対象が親子で重なる場合 (Chrome はすべて `chrome.exe`) に、同じ子孫を複数のルートからたどるのは今までと同じ。結果と順序 (子は PID の昇順、深さ優先、ルートごとの visited) は以前の実装と同じで、テストで以前の実装 (参照実装として写したもの) と無作為の入力 (循環・クリティカルを含む) で一致を確かめている。探索は反復なので、深い親子の連なりでもスタックを使い切らない。
 
 ### 12.11 ProcessMonitor::CleanupOrphanedSessions() — 孤児 ETW セッションの掃除
 
@@ -2170,6 +2174,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `UpdateEtwLostTrend` | `bool(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | セッションの取りこぼしが続いているか (控え 4。§15.3) |
 | `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
+| `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
+| `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 
 全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (45 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
 
@@ -3033,6 +3039,10 @@ IsValidTargetEntry(entry)  ← パス
 **ETW の開始・停止の後始末 (Engine)**
 
 - **ETW の開始・停止の後始末**: コンシューマーが自分で終わったあと (`OpenTraceW` の失敗、`ProcessTrace` が返った場合) に ETW を再起動すると、`std::terminate` でサービスが終了していた。`Start()` と `Stop()` を直列化し、残っているもの (コンシューマーのスレッド、トレースハンドル、セッション) の有無で後始末するようにした。エンジンの停止と ETW の再起動が重なっても、停止の最後に必ずコンシューマーとセッションを回収する。セッション名の接頭辞をコンストラクターで渡せるようにした (ユニットテスト用。サービスは変わらない) (§7.5, §12.8)
+
+**周期スキャンの子孫の探索を軽く (Engine)**
+
+- **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
 
 **レジストリポリシーの所有の記録 (Engine / 共通)**
 

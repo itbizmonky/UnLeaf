@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <set>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -219,5 +220,24 @@ struct RegistryPolicyDecision {
 RegistryPolicyDecision DecideRegistryPolicy(const std::wstring& lowerName, const std::wstring& path,
                                             const std::set<std::wstring>& nameTargets,
                                             const std::map<std::wstring, std::wstring>& policyPaths);
+
+// One process of a snapshot, for the descendant walk of the full scan (InitialScan).
+struct ProcessNode {
+    uint32_t pid;
+    uint32_t parentPid;
+};
+
+// Parent pid -> its children, each list in ascending pid order.
+using ChildIndex = std::unordered_map<uint32_t, std::vector<uint32_t>>;
+
+// Built once per scan from the processes that may be collected (the caller leaves out the critical
+// processes: they are neither collected nor walked through). Any input order.
+ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes);
+
+// The descendants of `rootPid`, depth first, children in ascending pid order: the result and the
+// order of the former walk over the whole snapshot per level. A visited set per root (the root
+// included) stops at cycles (parent links can be circular when a pid is reused), so every
+// reachable descendant comes once and the root never does. Iterative: no recursion depth limit.
+std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid);
 
 } // namespace engine_logic

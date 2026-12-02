@@ -4,6 +4,10 @@
 
 #include <gtest/gtest.h>
 #include "engine/engine_logic.h"
+#include <functional>
+#include <map>
+#include <random>
+#include <set>
 
 using engine_logic::EnginePolicy;
 using engine_logic::NextPhaseOnViolation;
@@ -852,4 +856,127 @@ TEST(RegistryPolicyScenarioTest, ChildrenAndSameNameElsewhereWriteNothing) {
     // A name-only target started as a child: every path of that name, as before
     EXPECT_TRUE(Is(DecideRegistryPolicy(L"claude.exe", L"c:\\users\\me\\claude.exe", nameTargets, policyPaths),
                    RegistryPolicyAction::Apply, L"claude.exe"));
+}
+
+// ============================================================
+// Descendant walk of the full scan (BuildChildIndex / CollectDescendantPids)
+// ============================================================
+
+using engine_logic::BuildChildIndex;
+using engine_logic::ChildIndex;
+using engine_logic::CollectDescendantPids;
+using engine_logic::ProcessNode;
+
+namespace {
+
+struct Proc {
+    uint32_t parentPid;
+    bool critical;
+};
+using Snapshot = std::map<uint32_t, Proc>;   // pid -> process, as InitialScan's processMap
+
+// The former walk of InitialScan (copied as it was): every level reads the whole snapshot in pid
+// order; critical processes are neither collected nor walked through; a visited set per root.
+std::vector<uint32_t> ReferenceDescendants(const Snapshot& snap, uint32_t rootPid) {
+    std::vector<uint32_t> out;
+    std::set<uint32_t> visited{ rootPid };
+    std::function<void(uint32_t)> walk;
+    walk = [&](uint32_t parentPid) {
+        for (const auto& [pid, info] : snap) {
+            if (info.parentPid == parentPid && !info.critical && visited.insert(pid).second) {
+                out.push_back(pid);
+                walk(pid);
+            }
+        }
+    };
+    walk(rootPid);
+    return out;
+}
+
+// What InitialScan now does: the index without the critical processes
+std::vector<uint32_t> IndexedDescendants(const Snapshot& snap, uint32_t rootPid) {
+    std::vector<ProcessNode> nodes;
+    for (const auto& [pid, info] : snap) {
+        if (!info.critical) nodes.push_back({ pid, info.parentPid });
+    }
+    return CollectDescendantPids(BuildChildIndex(nodes), rootPid);
+}
+
+void ExpectSameAsReferenceForEveryRoot(const Snapshot& snap) {
+    for (const auto& [root, info] : snap) {
+        EXPECT_EQ(IndexedDescendants(snap, root), ReferenceDescendants(snap, root)) << "root " << root;
+    }
+    // A root that is not in the snapshot (its children may be)
+    EXPECT_EQ(IndexedDescendants(snap, 999999u), ReferenceDescendants(snap, 999999u));
+}
+
+}  // namespace
+
+TEST(CollectDescendantPidsTest, EmptySnapshotAndLeaf) {
+    EXPECT_TRUE(CollectDescendantPids(BuildChildIndex({}), 4).empty());
+    EXPECT_TRUE(CollectDescendantPids(BuildChildIndex({ { 8, 4 } }), 8).empty());
+}
+
+TEST(CollectDescendantPidsTest, DepthFirstWithChildrenInPidOrder) {
+    // 100 -> {300, 200}; 200 -> {50}; 300 -> {40}; 50 -> {10}
+    const Snapshot snap = {
+        { 100, { 4, false } }, { 300, { 100, false } }, { 200, { 100, false } },
+        { 50, { 200, false } }, { 40, { 300, false } }, { 10, { 50, false } },
+    };
+    const std::vector<uint32_t> expected = { 200, 50, 10, 300, 40 };
+    EXPECT_EQ(IndexedDescendants(snap, 100), expected);
+    EXPECT_EQ(ReferenceDescendants(snap, 100), expected);
+}
+
+TEST(CollectDescendantPidsTest, CriticalProcessesAreNeitherCollectedNorWalkedThrough) {
+    // 100 -> 200 (critical) -> 300; 100 -> 400
+    const Snapshot snap = {
+        { 100, { 4, false } }, { 200, { 100, true } }, { 300, { 200, false } }, { 400, { 100, false } },
+    };
+    EXPECT_EQ(IndexedDescendants(snap, 100), (std::vector<uint32_t>{ 400 }));
+    ExpectSameAsReferenceForEveryRoot(snap);
+}
+
+TEST(CollectDescendantPidsTest, CyclesEndAndTheRootIsNeverADescendant) {
+    // A reused pid: 100's parent link points to its own child 200 (100 <-> 200), and a self link
+    const Snapshot snap = {
+        { 100, { 200, false } }, { 200, { 100, false } }, { 300, { 200, false } }, { 400, { 400, false } },
+    };
+    EXPECT_EQ(IndexedDescendants(snap, 100), (std::vector<uint32_t>{ 200, 300 }));
+    EXPECT_EQ(IndexedDescendants(snap, 200), (std::vector<uint32_t>{ 100, 300 }));
+    EXPECT_TRUE(IndexedDescendants(snap, 400).empty());
+    ExpectSameAsReferenceForEveryRoot(snap);
+}
+
+// Random snapshots: forests, links to pids that do not exist, cycles and critical processes.
+TEST(CollectDescendantPidsTest, SameResultAndOrderAsTheFormerWalkOnRandomSnapshots) {
+    std::mt19937 rng(20261202u);
+    for (int round = 0; round < 200; ++round) {
+        const int n = std::uniform_int_distribution<int>(1, 60)(rng);
+        std::vector<uint32_t> pids;
+        for (int i = 0; i < n; ++i) pids.push_back(static_cast<uint32_t>(4 * (i + 1) + 4 * (rng() % 3)));
+        Snapshot snap;
+        for (uint32_t pid : pids) {
+            Proc p{};
+            const int kind = std::uniform_int_distribution<int>(0, 9)(rng);
+            if (kind == 0) p.parentPid = 0;                                       // no parent
+            else if (kind == 1) p.parentPid = 100000 + static_cast<uint32_t>(rng() % 5);   // exited parent
+            else p.parentPid = pids[rng() % pids.size()];                        // any, so cycles happen
+            p.critical = (rng() % 8) == 0;
+            snap[pid] = p;
+        }
+        ExpectSameAsReferenceForEveryRoot(snap);
+        if (HasFailure()) break;
+    }
+}
+
+// The former recursion overflowed the stack on long chains; the walk is iterative now.
+TEST(CollectDescendantPidsTest, LongChainNeedsNoRecursion) {
+    std::vector<ProcessNode> nodes;
+    const uint32_t depth = 200000;
+    for (uint32_t i = 1; i <= depth; ++i) nodes.push_back({ i * 4 + 4, i * 4 });   // pid -> child pid + 4
+    const std::vector<uint32_t> out = CollectDescendantPids(BuildChildIndex(nodes), 4);
+    ASSERT_EQ(out.size(), depth);
+    EXPECT_EQ(out.front(), 8u);
+    EXPECT_EQ(out.back(), depth * 4 + 4);
 }

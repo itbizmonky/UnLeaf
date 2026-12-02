@@ -2,6 +2,8 @@
 // NO Windows headers. NO Win32 APIs.
 
 #include "engine_logic.h"
+#include <algorithm>
+#include <unordered_set>
 
 namespace engine_logic {
 
@@ -225,6 +227,49 @@ RegistryPolicyDecision DecideRegistryPolicy(const std::wstring& lowerName, const
         d.exeName = it->second;
     }
     return d;
+}
+
+ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes) {
+    ChildIndex index;
+    index.reserve(processes.size());
+    for (const ProcessNode& p : processes) {
+        index[p.parentPid].push_back(p.pid);
+    }
+    for (auto& [parent, children] : index) {
+        std::sort(children.begin(), children.end());
+    }
+    return index;
+}
+
+std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid) {
+    std::vector<uint32_t> out;
+    std::unordered_set<uint32_t> visited{ rootPid };
+
+    // One frame per process being walked: its children and the next one to look at. The walk
+    // looks at a child only after the subtrees of the children before it, as the recursion did.
+    struct Frame {
+        const std::vector<uint32_t>* children;
+        size_t next;
+    };
+    std::vector<Frame> stack;
+    const auto walk = [&](uint32_t pid) {
+        const auto it = index.find(pid);
+        if (it != index.end()) stack.push_back({ &it->second, 0 });
+    };
+
+    walk(rootPid);
+    while (!stack.empty()) {
+        Frame& top = stack.back();
+        if (top.next >= top.children->size()) {
+            stack.pop_back();
+            continue;
+        }
+        const uint32_t child = (*top.children)[top.next++];
+        if (!visited.insert(child).second) continue;
+        out.push_back(child);
+        walk(child);   // `top` is not used after this (push_back may move the frames)
+    }
+    return out;
 }
 
 } // namespace engine_logic

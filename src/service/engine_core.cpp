@@ -2894,20 +2894,31 @@ void EngineCore::InitialScan() {
     // the parent links circular (a target whose exited parent's PID was reused by its own
     // child). Without a visited set that recursed until the stack overflowed. The set is
     // per root so each root keeps collecting its full subtree exactly as before.
-    std::function<void(DWORD, std::vector<std::pair<DWORD, std::wstring>>&)> collectDescendants;
-    collectDescendants = [&](DWORD rootPid, std::vector<std::pair<DWORD, std::wstring>>& out) {
-        std::set<DWORD> visited{ rootPid };
-        std::function<void(DWORD)> walk;
-        walk = [&](DWORD parentPid) {
+    // The walk uses a parent -> children index built once, on the first root, instead of reading
+    // the whole snapshot at every level (engine_logic::CollectDescendantPids: same result and
+    // order, iterative). Critical processes are left out of the index: neither collected nor
+    // walked through, as before.
+    engine_logic::ChildIndex childIndex;
+    bool childIndexBuilt = false;
+    auto collectDescendants = [&](DWORD rootPid, std::vector<std::pair<DWORD, std::wstring>>& out) {
+        if (!childIndexBuilt) {
+#ifdef UNLEAF_PERF_TRACE
+            perf::IndexBegin();
+#endif
+            std::vector<engine_logic::ProcessNode> nodes;
+            nodes.reserve(processMap.size());
             for (const auto& [pid, info] : processMap) {
-                if (info.parentPid == parentPid && !IsCriticalProcess(info.name) &&
-                    visited.insert(pid).second) {
-                    out.emplace_back(pid, info.name);
-                    walk(pid);
-                }
+                if (!IsCriticalProcess(info.name)) nodes.push_back({ pid, info.parentPid });
             }
-        };
-        walk(rootPid);
+            childIndex = engine_logic::BuildChildIndex(nodes);
+            childIndexBuilt = true;
+#ifdef UNLEAF_PERF_TRACE
+            perf::IndexEnd();
+#endif
+        }
+        for (const uint32_t pid : engine_logic::CollectDescendantPids(childIndex, rootPid)) {
+            out.emplace_back(pid, processMap.at(pid).name);
+        }
     };
 
     // Find and optimize target processes
