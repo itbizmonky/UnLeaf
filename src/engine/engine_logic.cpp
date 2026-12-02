@@ -63,6 +63,28 @@ uint32_t DeferredVerifyDelayMs(uint8_t step,
     }
 }
 
+uint32_t FirstTrackingVerifyDelayMs(uint8_t step, const EnginePolicy& policy) noexcept {
+    if (step < 1 || step > kFirstTrackingVerifySteps) return 0;   // invalid step
+    const uint32_t at = policy.firstTrackingVerifyAtMs[step - 1];
+    const uint32_t before = (step == 1) ? 0u : policy.firstTrackingVerifyAtMs[step - 2];
+    return (at > before) ? at - before : 0u;                       // misconfigured policy
+}
+
+uint32_t NextDeferredVerifyDelayMs(bool firstTracking, uint8_t doneStep, uint64_t sinceFirstMs,
+                                   const EnginePolicy& policy) noexcept {
+    if (firstTracking) {
+        return (doneStep < kFirstTrackingVerifySteps)
+            ? FirstTrackingVerifyDelayMs(static_cast<uint8_t>(doneStep + 1), policy) : 0u;
+    }
+    if (doneStep < kViolationVerifySteps) {
+        return DeferredVerifyDelayMs(static_cast<uint8_t>(doneStep + 1), policy);
+    }
+    for (const uint32_t at : policy.firstTrackingVerifyAtMs) {   // the first sequence's times left
+        if (at > sinceFirstMs) return static_cast<uint32_t>(at - sinceFirstMs);
+    }
+    return 0;
+}
+
 bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept {
     return hasContext && contextSeq == requestSeq;
 }
@@ -127,10 +149,39 @@ bool ShouldRetryEtwFromDegraded(uint64_t nowMs, uint64_t baseMs, uint64_t interv
 EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept {
     if (in.eventsIncreased) return EtwRecoveryStep::Confirmed;
     if (!in.deadlinePassed) return EtwRecoveryStep::Wait;
+    if (!in.fromDegraded && !in.targetRunning) return EtwRecoveryStep::AssumeHealthy;
+    if (in.lowLatencySettings) return EtwRecoveryStep::RetryWithLegacySession;
     if (in.fromDegraded) return EtwRecoveryStep::FallBackToDegraded;
-    if (!in.targetRunning) return EtwRecoveryStep::AssumeHealthy;
     return (in.retryCount + 1 >= 2) ? EtwRecoveryStep::FallBackToDegraded
                                     : EtwRecoveryStep::RestartAgain;
+}
+
+bool ShouldRetryEtwStartWithLegacy(bool lowLatencySettings, EtwStartStage stage,
+                                   bool accessDenied) noexcept {
+    if (!lowLatencySettings) return false;
+    if (stage == EtwStartStage::StartTrace && accessDenied) return false;
+    return true;
+}
+
+EtwReception CheckEtwReception(const EtwReceptionInput& in, uint64_t threadWindowMs,
+                               uint64_t processWindowMs) noexcept {
+    if (!in.lowLatencySettings) return EtwReception::Ok;
+    if (in.threadStarts == 0 && in.sessionAgeMs >= threadWindowMs) return EtwReception::NoThreadStart;
+    if (in.processStarts == 0 && in.sessionAgeMs >= processWindowMs) return EtwReception::NoProcessStart;
+    return EtwReception::Ok;
+}
+
+bool UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings, const EtwSessionLoss& now,
+                        uint32_t checksToFallBack) noexcept {
+    if (!lowLatencySettings) {
+        trend = EtwLostTrend{};
+        return false;
+    }
+    const bool grew = now.eventsLost > trend.last.eventsLost ||
+                      now.realTimeBuffersLost > trend.last.realTimeBuffersLost;
+    trend.growingChecks = grew ? trend.growingChecks + 1 : 0;
+    trend.last = now;
+    return checksToFallBack > 0 && trend.growingChecks >= checksToFallBack;
 }
 
 std::map<std::wstring, std::wstring> BuildPolicyPaths(

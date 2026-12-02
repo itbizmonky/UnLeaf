@@ -958,6 +958,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         LOG_DEBUG(logBuf);
                     } else {
                         tp.phaseStartTime = now;
+                        tp.firstTrackingVerify = false;
                         ScheduleDeferredVerification(req.pid, 1);
                         wchar_t logBuf[256];
                         _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via thread event -> AGGRESSIVE",
@@ -1017,8 +1018,10 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 PERF_ONLY(perf::Verify(req.pid, req.verifyStep, ecoQoSOn);)
 
                 if (!ecoQoSOn) {
-                    // Clean - check if this is final verification
-                    if (req.verifyStep >= 3) {
+                    // Clean - schedule the next verification, or the sequence is over (0)
+                    const uint32_t nextDelayMs = engine_logic::NextDeferredVerifyDelayMs(
+                        tp.firstTrackingVerify, req.verifyStep, now - tp.firstVerifyStartTime, policy_);
+                    if (nextDelayMs == 0) {
                         // Final verification passed -> transition to STABLE
                         tp.phase = ProcessPhase::STABLE;
                         tp.phaseStartTime = now;
@@ -1028,7 +1031,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         LOG_DEBUG(logBuf);
                     } else {
                         // Schedule next verification
-                        ScheduleDeferredVerification(req.pid, req.verifyStep + 1);
+                        ScheduleDeferredVerification(req.pid, req.verifyStep + 1, nextDelayMs);
                     }
                 } else {
                     // Violation detected
@@ -1045,9 +1048,10 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                                    tp.name.c_str(), req.pid, tp.violationCount);
                         LOG_DEBUG(logBuf);
                     } else {
-                        // Restart AGGRESSIVE with fresh verification sequence
+                        // Restart AGGRESSIVE with fresh verification sequence (the one after a violation)
                         tp.phaseStartTime = now;
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
+                        tp.firstTrackingVerify = false;
                         ScheduleDeferredVerification(req.pid, 1);
                     }
                 }
@@ -1105,6 +1109,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         StartPersistentTimer(req.pid);
                     } else {
                         tp.phaseStartTime = now;
+                        tp.firstTrackingVerify = false;
                         ScheduleDeferredVerification(req.pid, 1);
                     }
                     wchar_t logBuf[256];
@@ -1513,13 +1518,10 @@ void EngineCore::ProcessPendingRemovals() {
 // §9.14-C: std::exchange pattern ensures old timer/context are cancelled outside lock.
 // Previous implementation overwrote deferredTimer/deferredTimerContext without cancellation,
 // leaking the old handle and context when the same PID was re-scheduled.
-void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
+void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs) {
     LOG_RACE(L"SDV-enter pid=%lu tid=%lu step=%u lock=%d",
              pid, GetCurrentThreadId(), (unsigned)step, (int)trackedCs_.IsHeldByCurrentThread());
     if (!timerQueue_) return;
-
-    DWORD delayMs = static_cast<DWORD>(engine_logic::DeferredVerifyDelayMs(step, policy_));
-    if (delayMs == 0) return;
 
     HANDLE oldTimer = nullptr;
     DeferredVerifyContext* oldCtx = nullptr;
@@ -1528,6 +1530,14 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step) {
         CSLockGuard lock(trackedCs_);
         auto it = trackedProcesses_.find(pid);
         if (it == trackedProcesses_.end()) return;
+
+        // The delay given, else the step's in the schedule of the sequence: the longer one after the
+        // first enforcement, else the one after a violation
+        const DWORD delayMs = (givenDelayMs != 0) ? givenDelayMs : static_cast<DWORD>(
+            it->second->firstTrackingVerify
+                ? engine_logic::FirstTrackingVerifyDelayMs(step, policy_)
+                : engine_logic::DeferredVerifyDelayMs(step, policy_));
+        if (delayMs == 0) return;
 
         LOG_RACE(L"SDV-inner pid=%lu tid=%lu lock=%d sz=%zu tp=%p timer=%p",
                  pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread(),
@@ -1682,6 +1692,7 @@ bool EngineCore::RestartETW() {
     );
 
     lastEtwRestartTime_ = GetTickCount64();  // ★ unsigned 差分は wrap-safe
+    etwLostTrend_ = {};  // a new session: its loss counts start at 0
 
     if (ok) {
         // ★ Start() はカウンタをリセットするため、直後の GetProviderEventCount() を
@@ -1701,6 +1712,45 @@ bool EngineCore::RestartETW() {
         LOG_ERROR(L"ETW: Restart failed - transitioning to DEGRADED_ETW");
     }
     return ok;
+}
+
+bool EngineCore::CheckLowLatencyEtwSession(ULONGLONG now) {
+    const bool lowLatency = !processMonitor_.UsesLegacySession();
+    engine_logic::EtwReceptionInput in{};
+    in.lowLatencySettings = lowLatency;
+    const ULONGLONG sessionStart = processMonitor_.GetSessionStartTime();
+    in.sessionAgeMs  = (sessionStart > 0 && now >= sessionStart) ? now - sessionStart : 0;
+    in.processStarts = processMonitor_.GetProcessStartCount();
+    in.threadStarts  = processMonitor_.GetThreadStartCount();
+    const engine_logic::EtwReception reception = engine_logic::CheckEtwReception(
+        in, ETW_RECEPTION_THREAD_WINDOW_MS, ETW_RECEPTION_PROCESS_WINDOW_MS);
+    // Losses from the session's own statistics: lost-event notices to the consumer do not report
+    // lost real-time buffers. A failed query leaves the trend as it is.
+    engine_logic::EtwSessionLoss loss{};
+    const bool lostGrowing =
+        processMonitor_.QuerySessionLoss(loss.eventsLost, loss.realTimeBuffersLost) &&
+        engine_logic::UpdateEtwLostTrend(etwLostTrend_, lowLatency, loss, ETW_LOST_GROWING_CHECKS);
+
+    if (reception == engine_logic::EtwReception::NoThreadStart) {
+        LOG_ALERT(L"ETW: No thread start received in " +
+                  std::to_wstring(ETW_RECEPTION_THREAD_WINDOW_MS / 1000) +
+                  L"s with the low-latency session settings - restarting with the legacy settings");
+    } else if (reception == engine_logic::EtwReception::NoProcessStart) {
+        // Also what a PC where no process starts for this long looks like: not an error
+        LOG_INFO(L"ETW: No process start received in " +
+                 std::to_wstring(ETW_RECEPTION_PROCESS_WINDOW_MS / 1000) +
+                 L"s with the low-latency session settings - restarting with the legacy settings");
+    } else if (lostGrowing) {
+        LOG_ALERT(L"ETW: Events lost in " + std::to_wstring(ETW_LOST_GROWING_CHECKS) +
+                  L" checks in a row with the low-latency session settings (events=" +
+                  std::to_wstring(loss.eventsLost) + L", real-time buffers=" +
+                  std::to_wstring(loss.realTimeBuffersLost) + L") - restarting with the legacy settings");
+    } else {
+        return false;
+    }
+    processMonitor_.UseLegacySession();
+    RestartETW();
+    return true;
 }
 
 // Periodic maintenance (piggybacks on wakeups)
@@ -1741,6 +1791,7 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
             in.deadlinePassed  = (now >= etwRestartVerificationDeadline_);
             in.fromDegraded    = (operationMode_ == OperationMode::DEGRADED_ETW);
             in.retryCount      = etwRecoveryRetryCount_;
+            in.lowLatencySettings = !processMonitor_.UsesLegacySession();
             // Only asked when it decides the outcome (it walks the tracked processes)
             in.targetRunning   = !in.eventsIncreased && in.deadlinePassed && !in.fromDegraded &&
                                  HasAnyTargetRunning();
@@ -1784,12 +1835,27 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                     etwState_ = EtwState::HEALTHY;
                     break;
 
+                case engine_logic::EtwRecoveryStep::RetryWithLegacySession:
+                    // Before restarting again or giving up, the legacy session settings (for
+                    // good). The retry count is kept: the usual rules follow if this fails too.
+                    LOG_ALERT(L"ETW: Recovery failed with the low-latency session settings"
+                              L" - restarting with the legacy settings");
+                    processMonitor_.UseLegacySession();
+                    RestartETW();
+                    break;
+
                 case engine_logic::EtwRecoveryStep::Wait:
                     // 確認ウィンドウ内、待機継続
                     break;
             }
         } else {
             // ── Phase B: 障害検知・再起動トリガー ─────────────────────────────────
+            // A low-latency session that does not receive, or keeps losing events, goes back to
+            // the legacy settings first (no stall restart in the same pass).
+            const bool switchedToLegacy = operationMode_ == OperationMode::NORMAL &&
+                                          !processMonitor_.UsesLegacySession() &&
+                                          CheckLowLatencyEtwSession(now);
+
             bool hotStall = (currentEvents >= ETW_MIN_EVENTS_FOR_CHECK &&
                              currentEvents == lastEtwEventCount_);
 
@@ -1799,7 +1865,7 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                 : (now - startTime_);
             bool coldDead = (currentEvents == 0 && etwAge >= ETW_COLD_DEAD_THRESHOLD_MS);
 
-            if (lastEtwStallCheckTime_ > 0 &&
+            if (!switchedToLegacy && lastEtwStallCheckTime_ > 0 &&
                 operationMode_ == OperationMode::NORMAL &&
                 (hotStall || coldDead) &&
                 (now - lastEtwRestartTime_) >= ETW_RESTART_COOLDOWN_MS &&
@@ -3064,6 +3130,11 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
     tracked->lastCheckTime = now;
     tracked->lastPriorityCheck = now;
     tracked->violationCount = 0;
+    // The longer deferred verification after this first enforcement makes up for the low-latency
+    // delivery's early first enforcement; with the legacy settings (after a fallback) the first
+    // enforcement is as late as before, and so are the three checks of before
+    tracked->firstTrackingVerify = !processMonitor_.UsesLegacySession();
+    tracked->firstVerifyStartTime = tracked->firstTrackingVerify ? GetTickCount64() : 0;  // its times count from here (scheduled below)
     tracked->waitHandle = nullptr;
 
     tracked->consecutiveFailures = 0;

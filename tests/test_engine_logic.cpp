@@ -8,6 +8,8 @@
 using engine_logic::EnginePolicy;
 using engine_logic::NextPhaseOnViolation;
 using engine_logic::DeferredVerifyDelayMs;
+using engine_logic::NextDeferredVerifyDelayMs;
+using engine_logic::FirstTrackingVerifyDelayMs;
 using engine_logic::ProcessPhase;
 using engine_logic::IsTargetProcess;
 using engine_logic::IsCacheValid;
@@ -177,6 +179,119 @@ TEST(DeferredVerifyDelayMsTest, V2EqualsVFinalStep3YieldsZero) {
 
 TEST(DeferredVerifyDelayMsTest, V1ZeroStep1) {
     EXPECT_EQ(DeferredVerifyDelayMs(1, EnginePolicy{3, 200,   0, 1000, 3000}), 0u);  // v1=0
+}
+
+// ============================================================
+// FirstTrackingVerifyDelayMs / NextDeferredVerifyDelayMs
+// ============================================================
+// After the first enforcement of a newly tracked process: checks at 200, 950, 1950, 2950, 3950, 4950 ms
+
+TEST(FirstTrackingVerifyDelayMsTest, DefaultStepDelaysAreTheGaps) {
+    const uint32_t gaps[] = { 200, 750, 1000, 1000, 1000, 1000 };
+    static_assert(std::size(gaps) == engine_logic::kFirstTrackingVerifySteps);
+    for (uint8_t step = 1; step <= engine_logic::kFirstTrackingVerifySteps; ++step) {
+        EXPECT_EQ(FirstTrackingVerifyDelayMs(step, EnginePolicy{}), gaps[step - 1]) << static_cast<int>(step);
+    }
+}
+
+// With the first enforcement right after the process start, an EcoQoS put on later is checked
+// within about a second for the first 5 s (50 ms before each full second from 1 s on).
+TEST(FirstTrackingVerifyDelayMsTest, DefaultScheduleChecksEverySecondUpToFiveSeconds) {
+    const EnginePolicy policy{};
+    uint32_t at = 0;
+    for (uint8_t step = 1; step <= engine_logic::kFirstTrackingVerifySteps; ++step) {
+        const uint32_t gap = FirstTrackingVerifyDelayMs(step, policy);
+        EXPECT_GT(gap, 0u);
+        EXPECT_LE(gap, 1000u);
+        at += gap;
+        if (step >= 2) EXPECT_EQ(at % 1000, 950u);
+    }
+    EXPECT_EQ(at, 4950u);
+}
+
+TEST(FirstTrackingVerifyDelayMsTest, StepsOutsideTheScheduleYieldZero) {
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(0, EnginePolicy{}), 0u);
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(engine_logic::kFirstTrackingVerifySteps + 1, EnginePolicy{}), 0u);
+}
+
+TEST(FirstTrackingVerifyDelayMsTest, TimeThatDoesNotIncreaseYieldsZero) {
+    EnginePolicy policy{};
+    policy.firstTrackingVerifyAtMs = { 200, 200, 100, 1000, 2000, 3000 };
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(2, policy), 0u);  // equal
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(3, policy), 0u);  // decreasing
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(4, policy), 900u);
+    policy.firstTrackingVerifyAtMs[0] = 0;
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(1, policy), 0u);
+}
+
+// The check times (ms since the first sequence was scheduled) of the sequence that a violation found
+// at restartAt starts: step 1 by DeferredVerifyDelayMs (as the restart schedules it), then by
+// NextDeferredVerifyDelayMs until it returns 0
+static std::vector<uint64_t> ChecksAfterViolation(uint64_t restartAt, const EnginePolicy& policy) {
+    std::vector<uint64_t> at{ restartAt + DeferredVerifyDelayMs(1, policy) };
+    for (uint8_t done = 1; done < 20; ++done) {
+        const uint32_t gap = NextDeferredVerifyDelayMs(false, done, at.back(), policy);
+        if (gap == 0) break;
+        at.push_back(at.back() + gap);
+    }
+    return at;
+}
+
+// The first sequence follows its schedule, whatever the time, and ends after its last check
+TEST(NextDeferredVerifyDelayMsTest, FirstSequenceFollowsItsSchedule) {
+    const EnginePolicy policy{};
+    for (const uint64_t since : { uint64_t{0}, uint64_t{600000} }) {
+        for (uint8_t done = 1; done < engine_logic::kFirstTrackingVerifySteps; ++done) {
+            EXPECT_EQ(NextDeferredVerifyDelayMs(true, done, since, policy),
+                      FirstTrackingVerifyDelayMs(static_cast<uint8_t>(done + 1), policy)) << static_cast<int>(done);
+        }
+        EXPECT_EQ(NextDeferredVerifyDelayMs(true, engine_logic::kFirstTrackingVerifySteps, since, policy), 0u);
+    }
+}
+
+// A violation long after the first sequence: the schedule from before (200 ms, 1 s, 3 s)
+TEST(NextDeferredVerifyDelayMsTest, AfterALaterViolationTheScheduleIsUnchanged) {
+    const std::vector<uint64_t> expected{ 600200, 601000, 603000 };
+    EXPECT_EQ(ChecksAfterViolation(600000, EnginePolicy{}), expected);
+}
+
+// A violation found by the 950 ms check: the three checks end at 3,950 ms, and one more at 4,950 ms
+// catches an EcoQoS put on again at 4.4 s without a thread start
+TEST(NextDeferredVerifyDelayMsTest, ViolationDuringTheFirstSequenceGoesOnToItsLastTime) {
+    const EnginePolicy policy{};
+    const std::vector<uint64_t> at950{ 1150, 1950, 3950, 4950 };
+    EXPECT_EQ(ChecksAfterViolation(950, policy), at950);
+    const std::vector<uint64_t> at200{ 400, 1200, 3200, 3950, 4950 };
+    EXPECT_EQ(ChecksAfterViolation(200, policy), at200);
+}
+
+// For a violation found by any check of the first sequence, the checks end at the later of 3 s after
+// it and the first sequence's last time, never more than 2 s apart (the widest gap from before)
+TEST(NextDeferredVerifyDelayMsTest, ChecksEndAtTheLaterOfThreeSecondsAndTheFirstSequence) {
+    const EnginePolicy policy{};
+    const uint64_t lastFirst = policy.firstTrackingVerifyAtMs.back();
+    for (const uint32_t restartAt : policy.firstTrackingVerifyAtMs) {
+        const std::vector<uint64_t> at = ChecksAfterViolation(restartAt, policy);
+        const uint64_t threeSec = restartAt + policy.verifyDelayFinalMs;
+        EXPECT_EQ(at.back(), threeSec > lastFirst ? threeSec : lastFirst) << restartAt;
+        uint64_t before = restartAt;
+        for (const uint64_t t : at) {
+            EXPECT_GT(t, before) << restartAt;
+            EXPECT_LE(t - before, 2000u) << restartAt;
+            before = t;
+        }
+    }
+}
+
+// The next time is the one strictly after (late checks are measured, not assumed); none left -> 0
+TEST(NextDeferredVerifyDelayMsTest, RemainingTimesAreStrictlyLater) {
+    const EnginePolicy policy{};
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 3, 3230, policy), 720u);   // a late check at 3,230 ms
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 3, 3949, policy), 1u);
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 3, 3950, policy), 1000u);
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 4, 4949, policy), 1u);
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 4, 4950, policy), 0u);
+    EXPECT_EQ(NextDeferredVerifyDelayMs(false, 3, UINT64_MAX, policy), 0u);
 }
 
 // ============================================================
@@ -443,6 +558,168 @@ TEST(DecideEtwRecoveryStepTest, DegradedRetrySequence) {
     // The next attempt is one interval after t1 (the attempt), not earlier
     EXPECT_FALSE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval - 1, t1, kRetryInterval, false));
     EXPECT_TRUE(engine_logic::ShouldRetryEtwFromDegraded(t1 + kRetryInterval, t1, kRetryInterval, false));
+}
+
+// ============================================================
+// Falling back from the low-latency ETW session settings to the legacy ones
+// ============================================================
+
+namespace {
+EtwRecoveryInput LowLatencyRecovery(bool eventsIncreased, bool deadlinePassed, bool targetRunning,
+                                    bool fromDegraded, uint32_t retryCount) {
+    EtwRecoveryInput in = Recovery(eventsIncreased, deadlinePassed, targetRunning, fromDegraded, retryCount);
+    in.lowLatencySettings = true;
+    return in;
+}
+}  // namespace
+
+// Control 3: where the rules would restart again or give up, the legacy settings come first
+TEST(DecideEtwRecoveryStepTest, LowLatencySessionRetriesWithTheLegacySettingsBeforeGivingUp) {
+    // NORMAL mode, target running: instead of RestartAgain (first failure) and FallBackToDegraded
+    EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(false, true, true, false, 0)),
+              EtwRecoveryStep::RetryWithLegacySession);
+    EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(false, true, true, false, 1)),
+              EtwRecoveryStep::RetryWithLegacySession);
+    // Retry from DEGRADED_ETW, with or without a target: instead of FallBackToDegraded
+    for (bool target : {false, true})
+        for (uint32_t retries : {0u, 1u})
+            EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(false, true, target, true, retries)),
+                      EtwRecoveryStep::RetryWithLegacySession);
+}
+
+TEST(DecideEtwRecoveryStepTest, LowLatencySessionKeepsTheOtherOutcomes) {
+    for (bool degraded : {false, true}) {
+        EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(true, true, true, degraded, 0)), EtwRecoveryStep::Confirmed);
+        EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(false, false, true, degraded, 0)), EtwRecoveryStep::Wait);
+    }
+    // NORMAL mode with no target running: nothing to tell by, as before
+    EXPECT_EQ(DecideEtwRecoveryStep(LowLatencyRecovery(false, true, false, false, 0)), EtwRecoveryStep::AssumeHealthy);
+}
+
+// The legacy settings never get RetryWithLegacySession (the switch is for good, so it happens once)
+TEST(DecideEtwRecoveryStepTest, LegacySessionNeverRetriesWithTheLegacySettings) {
+    for (bool events : {false, true})
+        for (bool deadline : {false, true})
+            for (bool target : {false, true})
+                for (bool degraded : {false, true})
+                    for (uint32_t retries : {0u, 1u, 5u})
+                        EXPECT_NE(DecideEtwRecoveryStep(Recovery(events, deadline, target, degraded, retries)),
+                                  EtwRecoveryStep::RetryWithLegacySession);
+}
+
+using engine_logic::EtwStartStage;
+using engine_logic::ShouldRetryEtwStartWithLegacy;
+
+// Controls 0 and 1
+TEST(ShouldRetryEtwStartWithLegacyTest, OnlyAfterTheLowLatencySettingsFailed) {
+    // StartTraceW: any error but access denied (privilege, which the settings do not change)
+    EXPECT_TRUE(ShouldRetryEtwStartWithLegacy(true, EtwStartStage::StartTrace, false));
+    EXPECT_FALSE(ShouldRetryEtwStartWithLegacy(true, EtwStartStage::StartTrace, true));
+    // EnableTraceEx2: always
+    EXPECT_TRUE(ShouldRetryEtwStartWithLegacy(true, EtwStartStage::EnableProvider, false));
+    EXPECT_TRUE(ShouldRetryEtwStartWithLegacy(true, EtwStartStage::EnableProvider, true));
+    // The legacy settings are never retried
+    for (EtwStartStage stage : {EtwStartStage::StartTrace, EtwStartStage::EnableProvider})
+        for (bool denied : {false, true})
+            EXPECT_FALSE(ShouldRetryEtwStartWithLegacy(false, stage, denied));
+}
+
+using engine_logic::CheckEtwReception;
+using engine_logic::EtwReception;
+using engine_logic::EtwReceptionInput;
+
+namespace {
+constexpr uint64_t kThreadWindow  = 120000;
+constexpr uint64_t kProcessWindow = 600000;
+
+EtwReception Reception(bool lowLatency, uint64_t ageMs, uint32_t processStarts, uint32_t threadStarts) {
+    EtwReceptionInput in{};
+    in.lowLatencySettings = lowLatency;
+    in.sessionAgeMs = ageMs;
+    in.processStarts = processStarts;
+    in.threadStarts = threadStarts;
+    return CheckEtwReception(in, kThreadWindow, kProcessWindow);
+}
+}  // namespace
+
+// Control 2, ThreadStart: none in 120 s
+TEST(CheckEtwReceptionTest, NoThreadStartWithinTheThreadWindow) {
+    EXPECT_EQ(Reception(true, kThreadWindow - 1, 0, 0), EtwReception::Ok);
+    EXPECT_EQ(Reception(true, kThreadWindow, 0, 0), EtwReception::NoThreadStart);
+    EXPECT_EQ(Reception(true, kThreadWindow, 5, 0), EtwReception::NoThreadStart);   // processes but no threads
+    EXPECT_EQ(Reception(true, kThreadWindow, 0, 1), EtwReception::Ok);              // threads: wait for the process window
+}
+
+// Control 2, ProcessStart: none in 600 s (also a quiet PC: logged as INFO by the engine)
+TEST(CheckEtwReceptionTest, NoProcessStartWithinTheProcessWindow) {
+    EXPECT_EQ(Reception(true, kProcessWindow - 1, 0, 100), EtwReception::Ok);
+    EXPECT_EQ(Reception(true, kProcessWindow, 0, 100), EtwReception::NoProcessStart);
+    EXPECT_EQ(Reception(true, kProcessWindow, 1, 100), EtwReception::Ok);
+    // Neither: the thread result (the heavier one) wins
+    EXPECT_EQ(Reception(true, kProcessWindow, 0, 0), EtwReception::NoThreadStart);
+}
+
+TEST(CheckEtwReceptionTest, LegacySettingsAreNeverChecked) {
+    for (uint64_t age : {uint64_t{0}, kThreadWindow, kProcessWindow, kProcessWindow * 10})
+        EXPECT_EQ(Reception(false, age, 0, 0), EtwReception::Ok);
+}
+
+using engine_logic::EtwLostTrend;
+using engine_logic::UpdateEtwLostTrend;
+
+namespace {
+engine_logic::EtwSessionLoss Loss(uint32_t events, uint32_t buffers = 0) { return { events, buffers }; }
+}
+
+// Control 4: lost events or real-time buffers growing in 2 checks in a row
+TEST(UpdateEtwLostTrendTest, FallsBackOnlyAfterTwoGrowingChecksInARow) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0), 2));   // nothing lost
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // grew once
+    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(4), 2));    // grew twice in a row
+}
+
+TEST(UpdateEtwLostTrendTest, LostRealTimeBuffersAloneCount) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0, 1), 2));
+    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(0, 2), 2));
+}
+
+TEST(UpdateEtwLostTrendTest, EitherCountGrowingKeepsTheRun) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5, 0), 2));   // events grew
+    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(5, 1), 2));    // then buffers grew
+}
+
+TEST(UpdateEtwLostTrendTest, ACheckWithoutGrowthStartsTheCountAgain) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // grew
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // did not
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));   // grew (count 1 again)
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(9), 2));
+    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(10), 2));
+}
+
+TEST(UpdateEtwLostTrendTest, LegacySettingsClearTheTrendAndNeverFallBack) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3, 1), 2));   // grew once
+    EXPECT_FALSE(UpdateEtwLostTrend(t, false, Loss(10, 5), 2));
+    EXPECT_FALSE(UpdateEtwLostTrend(t, false, Loss(20, 9), 2));
+    EXPECT_EQ(t.growingChecks, 0u);
+    EXPECT_EQ(t.last.eventsLost, 0u);
+    EXPECT_EQ(t.last.realTimeBuffersLost, 0u);
+}
+
+// After a restart the engine clears the trend (the new session's counts start at 0 again)
+TEST(UpdateEtwLostTrendTest, AClearedTrendCountsFromZero) {
+    EtwLostTrend t{};
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(50, 7), 2));
+    t = EtwLostTrend{};                                // RestartETW()
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0), 2));
+    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(1), 2));
+    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(2), 2));
 }
 
 // ============================================================

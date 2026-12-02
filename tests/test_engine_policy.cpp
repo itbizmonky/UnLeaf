@@ -16,6 +16,12 @@ TEST(EnginePolicyTest, Construction) {
     EXPECT_EQ(policy.verifyDelayFinalMs, 3000u);
 }
 
+TEST(EnginePolicyTest, FirstTrackingScheduleDefault) {
+    const EnginePolicy policy{};
+    const std::array<uint32_t, kFirstTrackingVerifySteps> expected{ 200, 950, 1950, 2950, 3950, 4950 };
+    EXPECT_EQ(policy.firstTrackingVerifyAtMs, expected);
+}
+
 TEST(EnginePolicyTest, DefaultValues) {
     EnginePolicy policy{};
     EXPECT_EQ(policy.violationThreshold,   3u);

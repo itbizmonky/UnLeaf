@@ -10,12 +10,60 @@
 static constexpr UCHAR EVENT_TRACE_TYPE_LOST_EVENT = 0x20;
 #endif
 
+#include "../engine/engine_logic.h"
+#include <cstring>
+
+// FlushTimer in milliseconds instead of seconds (Windows 10+; not in every SDK)
+#ifndef EVENT_TRACE_USE_MS_FLUSH_TIMER
+#define EVENT_TRACE_USE_MS_FLUSH_TIMER 0x00000010
+#endif
+
 #pragma comment(lib, "tdh.lib")
 
 namespace unleaf {
 
 // Static instance for callback routing
 std::atomic<ProcessMonitor*> ProcessMonitor::instance_{nullptr};
+
+// Kernel-Process keywords (manifest): WINEVENT_KEYWORD_PROCESS 0x10, WINEVENT_KEYWORD_THREAD 0x20
+static constexpr ULONGLONG kKeywordProcess = 0x10;
+static constexpr ULONGLONG kKeywordThread  = 0x20;
+
+// Only the process and thread events, in small buffers shared by all CPUs that are flushed every
+// 25 ms. Measured on Windows 11 Build 26300 (2026-12, 60 s next to a legacy session): the same
+// ProcessStart / ThreadStart events, delivered in p50 18-28 ms / p99 28-38 ms (legacy: p50
+// 0.9-1.3 s, p99 ~2 s), 98% fewer Kernel-Process events, no lost events.
+const EtwSessionSettings ProcessMonitor::kLowLatencySettings = {
+    L"low-latency",
+    kKeywordProcess | kKeywordThread,
+    16, 8, 64,   // 16 KB buffers, 8 to 64 (1 MB at most)
+    EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING | EVENT_TRACE_USE_MS_FLUSH_TIMER,
+    25,          // ms
+};
+
+// The settings before the low-latency ones: every Kernel-Process event, 128 KB per-CPU buffers,
+// ETW's default flush (about 1 s, which sets the delivery delay when the buffers do not fill).
+const EtwSessionSettings ProcessMonitor::kLegacySettings = {
+    L"legacy",
+    0,
+    128, 8, 64,
+    0,
+    0,
+};
+
+void ProcessMonitor::FillSessionProperties(EVENT_TRACE_PROPERTIES* properties, const EtwSessionSettings& s) {
+    std::memset(properties, 0, PROPERTIES_BUFFER_SIZE);
+    properties->Wnode.BufferSize = static_cast<ULONG>(PROPERTIES_BUFFER_SIZE);
+    properties->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    properties->Wnode.ClientContext = 1;  // QPC clock resolution
+    properties->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | s.extraLogFileMode;
+    properties->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    properties->LogFileNameOffset = 0;
+    properties->BufferSize     = s.bufferSizeKb;
+    properties->MinimumBuffers = s.minimumBuffers;
+    properties->MaximumBuffers = s.maximumBuffers;
+    properties->FlushTimer     = s.flushTimer;
+}
 
 // Microsoft-Windows-Kernel-Process provider GUID
 // {22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}
@@ -135,6 +183,8 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     // Reset session state for clean start (prevents false starvation after restart)
     eventCount_ = 0;
     providerEventCount_ = 0;
+    processStartCount_ = 0;
+    threadStartCount_ = 0;
     lostEventCount_ = 0;
     lastLostLogTime_ = 0;
     lastEventTime_ = 0;
@@ -147,77 +197,92 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
         cachedTraceAlive_ = true;
     }
 
-    // Allocate properties buffer
+    // Properties buffer (ControlTraceW and StartTraceW write into it, so it is filled again
+    // before every StartTraceW)
     std::vector<BYTE> propertiesBuffer(PROPERTIES_BUFFER_SIZE, 0);
     auto* properties = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(propertiesBuffer.data());
 
-    properties->Wnode.BufferSize = static_cast<ULONG>(PROPERTIES_BUFFER_SIZE);
-    properties->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    properties->Wnode.ClientContext = 1;  // QPC clock resolution
-    properties->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    properties->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-    properties->LogFileNameOffset = 0;
-    // ETW session buffer configuration (BufferSize must be a multiple of 4KB)
-    properties->BufferSize     = ETW_BUFFER_SIZE_KB;
-    properties->MinimumBuffers = ETW_MIN_BUFFERS;
-    properties->MaximumBuffers = ETW_MAX_BUFFERS;
-    properties->FlushTimer     = ETW_FLUSH_TIMER;
-
     // Stop any existing session with the same name
+    FillSessionProperties(properties, kLegacySettings);
     ControlTraceW(0, sessionName_.c_str(), properties, EVENT_TRACE_CONTROL_STOP);
 
     // Stop orphaned sessions left by a previous instance that never reached Stop()
     // (see CleanupOrphanedSessions for why this matters).
     CleanupOrphanedSessions(sessionName_, sessionPrefix_);
 
-    // Start new trace session
-    TRACEHANDLE newSession = 0;
-    ULONG status = StartTraceW(&newSession, sessionName_.c_str(), properties);
-    if (status != ERROR_SUCCESS) {
-        // status=5: ERROR_ACCESS_DENIED (insufficient privilege — typically not LocalSystem)
-        // status=183: ERROR_ALREADY_EXISTS (orphan session owned by another SID)
-        LOG_ALERT(L"[ETW] StartTraceW failed (status=" + std::to_wstring(status) +
-                  L") — likely insufficient privilege or session conflict");
-        lastStartStatus_ = status;
-        return false;
-    }
-    {
-        // IsHealthy() reads sessionHandle_ under stopMtx_
-        std::lock_guard<std::mutex> lk(stopMtx_);
-        sessionHandle_ = newSession;
-    }
+    // Start the session with the low-latency settings, or with the legacy ones once they were
+    // chosen. When the low-latency settings fail to start or to enable (an older OS may reject
+    // them), start once more with the legacy ones, for good (ShouldRetryEtwStartWithLegacy).
+    const EtwSessionSettings* settings = nullptr;
+    for (;;) {
+        const bool legacy = legacySession_.load();
+        settings = legacy ? &kLegacySettings : &kLowLatencySettings;
+        FillSessionProperties(properties, *settings);
 
-    // Enable the Kernel-Process provider.
-    // MatchAnyKeyword=0 required: events on Windows 11 26200 carry keyword=0,
-    // so any non-zero MatchAnyKeyword (including 0x30 PROCESS|THREAD) excluded all events.
-    // EventID filter temporarily disabled.
-    // Enabling EVENT_FILTER_TYPE_EVENT_ID caused zero delivered events after provider enable;
-    // root cause not yet isolated (provider support vs filter blob format).
-    // Accepted trade-off: non-matching EventIDs return from the callback immediately.
-    // Buffer overflow persists (~1 lost/sec), but functional impact has not been observed so far.
-    status = EnableTraceEx2(
-        newSession,
-        &KernelProcessProviderGuid,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-        TRACE_LEVEL_INFORMATION,
-        0,  // MatchAnyKeyword=0: required (Windows 11 26200 events carry keyword=0)
-        0,
-        0,
-        nullptr
-    );
+        TRACEHANDLE newSession = 0;
+        ULONG status = StartTraceW(&newSession, sessionName_.c_str(), properties);
+        if (status != ERROR_SUCCESS) {
+            if (engine_logic::ShouldRetryEtwStartWithLegacy(!legacy, engine_logic::EtwStartStage::StartTrace,
+                                                            status == ERROR_ACCESS_DENIED)) {
+                LOG_ALERT(L"[ETW] StartTraceW with the low-latency settings failed (status=" +
+                          std::to_wstring(status) + L") — starting with the legacy settings");
+                legacySession_.store(true);
+                continue;
+            }
+            // status=5: ERROR_ACCESS_DENIED (insufficient privilege — typically not LocalSystem)
+            // status=183: ERROR_ALREADY_EXISTS (orphan session owned by another SID)
+            LOG_ALERT(L"[ETW] StartTraceW failed (status=" + std::to_wstring(status) +
+                      L") — likely insufficient privilege or session conflict");
+            lastStartStatus_ = status;
+            return false;
+        }
+        {
+            // IsHealthy() reads sessionHandle_ under stopMtx_
+            std::lock_guard<std::mutex> lk(stopMtx_);
+            sessionHandle_ = newSession;
+        }
 
-    if (status != ERROR_SUCCESS) {
-        // EnableTraceEx2 failure: provider attach rejected. Session was created
-        // but Kernel-Process provider subscription not established → no events flow.
-        LOG_ALERT(L"[ETW] EnableTraceEx2 failed (status=" + std::to_wstring(status) +
-                  L") — provider attach rejected, session will not deliver events");
+        // Enable the Kernel-Process provider with the settings' keyword: PROCESS | THREAD for
+        // the low-latency settings, 0 (every event) for the legacy ones. An earlier note (seen on
+        // Build 26200) said a non-zero MatchAnyKeyword excluded every event; measured on Windows
+        // 11 Build 26300 (2026-12), 0x30 delivers the same ProcessStart / ThreadStart events as 0.
+        // With the legacy buffers it adds about 0.5 s of delay (fewer events fill the buffers
+        // more slowly), hence the low-latency buffers and flush. Where 0x30 delivers nothing,
+        // the engine's reception check switches to the legacy settings.
+        // No EventID filter: enabling EVENT_FILTER_TYPE_EVENT_ID delivered no events (root
+        // cause not isolated). Events of other ids return from the callback at once.
+        status = EnableTraceEx2(
+            newSession,
+            &KernelProcessProviderGuid,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION,
+            settings->matchAnyKeyword,
+            0,
+            0,
+            nullptr
+        );
 
-        // Cleanup session
-        lastStartStatus_ = status;
-        std::lock_guard<std::mutex> lk(stopMtx_);
-        ControlTraceW(sessionHandle_, nullptr, properties, EVENT_TRACE_CONTROL_STOP);
-        sessionHandle_ = 0;
-        return false;
+        if (status != ERROR_SUCCESS) {
+            // EnableTraceEx2 failure: provider attach rejected. Session was created
+            // but Kernel-Process provider subscription not established → no events flow.
+            {
+                std::lock_guard<std::mutex> lk(stopMtx_);
+                ControlTraceW(sessionHandle_, nullptr, properties, EVENT_TRACE_CONTROL_STOP);
+                sessionHandle_ = 0;
+            }
+            if (engine_logic::ShouldRetryEtwStartWithLegacy(!legacy, engine_logic::EtwStartStage::EnableProvider,
+                                                            false)) {
+                LOG_ALERT(L"[ETW] EnableTraceEx2 with the low-latency settings failed (status=" +
+                          std::to_wstring(status) + L") — starting again with the legacy settings");
+                legacySession_.store(true);
+                continue;
+            }
+            LOG_ALERT(L"[ETW] EnableTraceEx2 failed (status=" + std::to_wstring(status) +
+                      L") — provider attach rejected, session will not deliver events");
+            lastStartStatus_ = status;
+            return false;
+        }
+        break;
     }
 
     // Start consumer thread
@@ -230,9 +295,10 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     // semantic clarity ("did this Start session deliver a callback?"), not
     // because thread-launch ordering is required for correctness.
     firstCallbackLogged_.store(false, std::memory_order_release);
+    firstProviderEventLogged_.store(false, std::memory_order_release);
     consumerThread_ = std::thread(&ProcessMonitor::ConsumerThread, this);
 
-    LOG_INFO(L"ETW: Process Monitor started");
+    LOG_INFO(L"ETW: Process Monitor started (session settings: " + std::wstring(settings->name) + L")");
     return true;
 }
 
@@ -401,12 +467,6 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
     if (self->firstCallbackLogged_.compare_exchange_strong(
             expected, true, std::memory_order_acq_rel)) {
         LOG_INFO(L"[ETW] First callback received — session is delivering events");
-        // Log keyword bits of first event to confirm whether MatchAnyKeyword=0 is
-        // permanently required (keyword=0 events are excluded by any non-zero mask).
-        wchar_t kwBuf[24];
-        swprintf_s(kwBuf, L"0x%016llX", pEvent->EventHeader.EventDescriptor.Keyword);
-        LOG_DEBUG(L"[ETW] First event: keyword=" + std::wstring(kwBuf)
-                  + L" eventId=" + std::to_wstring(pEvent->EventHeader.EventDescriptor.Id));
     }
 
     // Detect ETW buffer overflow: lost event notification
@@ -434,8 +494,20 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
 
     const USHORT eventId = pEvent->EventHeader.EventDescriptor.Id;
 
+    // One-shot per-session diagnostic: the keyword bits and id of the first Kernel-Process event
+    // (the first callback can be a trace header).
+    bool firstProvider = false;
+    if (self->firstProviderEventLogged_.compare_exchange_strong(
+            firstProvider, true, std::memory_order_acq_rel)) {
+        wchar_t kwBuf[24];
+        swprintf_s(kwBuf, L"0x%016llX", pEvent->EventHeader.EventDescriptor.Keyword);
+        LOG_DEBUG(L"[ETW] First Kernel-Process event: keyword=" + std::wstring(kwBuf)
+                  + L" eventId=" + std::to_wstring(eventId));
+    }
+
     // Handle process start event
     if (eventId == EVENT_ID_PROCESS_START) {
+        self->processStartCount_.fetch_add(1, std::memory_order_relaxed);
         DWORD pid = 0;
         DWORD parentPid = 0;
         std::wstring imageName;
@@ -452,6 +524,7 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
     // Handle thread start event
     // Thread creation is a trigger point where OS may re-apply EcoQoS
     if (eventId == EVENT_ID_THREAD_START) {
+        self->threadStartCount_.fetch_add(1, std::memory_order_relaxed);
         if (self->threadCallback_) {
             // The owner PID is in the event header (the process that owns the new thread)
             DWORD ownerPid = pEvent->EventHeader.ProcessId;
@@ -642,6 +715,22 @@ bool ProcessMonitor::IsHealthy() const {
         }
     }
 
+    return true;
+}
+
+bool ProcessMonitor::QuerySessionLoss(uint32_t& eventsLost, uint32_t& realTimeBuffersLost) const {
+    std::lock_guard<std::mutex> lk(stopMtx_);
+    if (sessionHandle_ == 0) return false;
+
+    std::vector<BYTE> buf(PROPERTIES_BUFFER_SIZE, 0);
+    auto* props = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(buf.data());
+    props->Wnode.BufferSize = static_cast<ULONG>(PROPERTIES_BUFFER_SIZE);
+    props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    if (ControlTraceW(sessionHandle_, nullptr, props, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) {
+        return false;
+    }
+    eventsLost = props->EventsLost;
+    realTimeBuffersLost = props->RealTimeBuffersLost;
     return true;
 }
 

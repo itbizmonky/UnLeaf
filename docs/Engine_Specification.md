@@ -234,6 +234,8 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   ┌─────────────────────┐
   │ Phase: AGGRESSIVE   │   Phase 開始
   │                     │   ScheduleDeferredVerification(step=1)
+  │                     │   (下の 6 回は低遅延の設定のとき。以前の設定
+  │                     │    では 200ms・1s・3s の 3 回。§5.2)
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
@@ -244,14 +246,17 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   └──────────┬──────────┘
              ▼ (clean)
   ┌─────────────────────┐
-  │ Deferred Verify #2  │   1000ms 後
-  │ IsEcoQoSEnabled?    │
-  │   OFF → step 3 へ   │
+  │ Deferred Verify     │   950・1950・2950・3950ms 後
+  │ #2 〜 #5            │   (約 1 秒おき)
+  │  OFF → 次の step へ │
   │   ON  → re-enforce  │
   └──────────┬──────────┘
              ▼ (clean)
   ┌─────────────────────┐
-  │ Deferred Verify #3  │   3000ms 後 (最終検証)
+  │ Deferred Verify #6  │   4950ms 後 (最終検証)
+  │                     │   (違反でやり直すときは 200ms・1s・3s の
+  │                     │    3 回。この 6 回の途中なら、その後に
+  │                     │    残りの時刻も。§5.2)
   │ IsEcoQoSEnabled?    │
   │   OFF → STABLE へ   │
   │   ON  → violation++ │
@@ -451,10 +456,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 | 定数名 | 値 | 用途 |
 |--------|-----|------|
-| `AGGRESSIVE_DURATION` | 3,000 ms | AGGRESSIVE フェーズ全体の持続時間 |
-| `DEFERRED_VERIFY_1` | 200 ms | 1 回目の遅延検証タイミング |
-| `DEFERRED_VERIFY_2` | 1,000 ms | 2 回目の遅延検証タイミング |
-| `DEFERRED_VERIFY_FINAL` | 3,000 ms | 最終検証タイミング |
+| `AGGRESSIVE_DURATION` | 3,000 ms | AGGRESSIVE フェーズ全体の持続時間 (違反の後と、以前の設定で新しく追跡したプロセスの最初の強制の後。低遅延の設定で新しく追跡したプロセスの最初の強制の後は 4,950 ms。その途中の違反の後は、最初の強制の 4,950 ms 後まで続くことがある) |
+| `DEFERRED_VERIFY_1` | 200 ms | 1 回目の遅延検証タイミング (違反の後) |
+| `DEFERRED_VERIFY_2` | 1,000 ms | 2 回目の遅延検証タイミング (違反の後) |
+| `DEFERRED_VERIFY_FINAL` | 3,000 ms | 最終検証タイミング (違反の後) |
+| `FIRST_TRACKING_VERIFY_AT_MS` | 200・950・1,950・2,950・3,950・4,950 ms | 新しく追跡したプロセスの最初の強制の後の遅延検証の時刻 (強制からの時間。6 回、最後が最終。ETW が以前の設定のときは使わない。§5.2) |
 | `PERSISTENT_ENFORCE_INTERVAL` | 5,000 ms | PERSISTENT フェーズのエンフォース周期 |
 | `PERSISTENT_CLEAN_THRESHOLD` | 60,000 ms | PERSISTENT → STABLE 遷移条件 (違反なし期間) |
 | `ETW_BOOST_RATE_LIMIT` | 1,000 ms | PERSISTENT での ETW ブースト レートリミット |
@@ -463,6 +469,8 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | `STATS_LOG_INTERVAL` | 60,000 ms | 統計ログ出力周期 |
 | `JOB_QUERY_INTERVAL` | 5,000 ms | Job Object PID リフレッシュ周期 |
 | `ETW_HEALTH_CHECK_INTERVAL` | 30,000 ms | ETW ヘルスチェック周期 |
+| `ETW_RECEPTION_THREAD_WINDOW_MS` | 120,000 ms | 低遅延の ETW セッションの受信の確認 (ThreadStart。§15.3) |
+| `ETW_RECEPTION_PROCESS_WINDOW_MS` | 600,000 ms | 低遅延の ETW セッションの受信の確認 (ProcessStart。§15.3) |
 | `DEGRADED_SCAN_INTERVAL` | 20,000 ms | DEGRADED モードフォールバックスキャン周期 |
 | `CONFIG_DEBOUNCE_MS` | 2,000 ms | 設定変更デバウンス時間 |
 | `ERROR_LOG_SUPPRESS_MS` | 60,000 ms | エラーログ抑制ウィンドウ (同一 PID × エラーコード) |
@@ -481,6 +489,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | `verifyDelay1Ms` | `uint32_t` | 200 ms | `DEFERRED_VERIFY_1` |
 | `verifyDelay2Ms` | `uint32_t` | 1,000 ms | `DEFERRED_VERIFY_2` |
 | `verifyDelayFinalMs` | `uint32_t` | 3,000 ms | `DEFERRED_VERIFY_FINAL` |
+| `firstTrackingVerifyAtMs` | `std::array<uint32_t, kFirstTrackingVerifySteps>` | { 200, 950, 1950, 2950, 3950, 4950 } ms | `FIRST_TRACKING_VERIFY_AT_MS` |
 
 `policy_` は `engine_core.h` 内でインライン初期化されるため、`Initialize()` 内での明示的な構築処理は不要である。
 
@@ -503,9 +512,12 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
               │ One-shot SET +   │
               │ 遅延検証 3回     │
               │ (200ms/1s/3s)    │
+              │ 初回の追跡は6回  │
+              │ (200ms〜約5s)    │
+              │ 以前の設定は3回  │
               └────────┬─────────┘
                        │
-              3回検証パス (EcoQoS OFF)
+              遅延検証パス (EcoQoS OFF)
                        │
                        ▼
               ┌──────────────────┐
@@ -538,7 +550,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 #### AGGRESSIVE フェーズ
 
 - **トリガー**: プロセス検出時、または STABLE で violation 検知時 (< 3 回)
-- **動作**: 初回 PulseEnforceV6 実行後、Timer Queue による遅延検証を 3 段階で実施
+- **動作**: PulseEnforceV6 実行後、Timer Queue による遅延検証を実施。違反の後 (下の遷移条件) は次の 3 段階
   - Step 1: 200ms 後に `IsEcoQoSEnabled` チェック
   - Step 2: Step 1 完了から 800ms 後にチェック (起動から累計 ~1,000ms)
   - Step 3: Step 2 完了から 2,000ms 後にチェック (起動から累計 ~3,000ms、最終検証)
@@ -549,6 +561,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
   step 3: delayMs = DEFERRED_VERIFY_FINAL - DEFERRED_VERIFY_2  = 2000ms (相対)
   ```
   各 step は前の step のコールバック完了後に次の step をスケジュールするため、相対的な遅延となる。
+- **新しく追跡したプロセスの最初の強制の後** (`TrackedProcess::firstTrackingVerify`): 強制から 200ms・950ms・1,950ms・2,950ms・3,950ms・4,950ms の 6 段階 (`FIRST_TRACKING_VERIFY_AT_MS`。`engine_logic::FirstTrackingVerifyDelayMs`)。低遅延の ETW の設定 (§7.1) では、最初の強制がプロセスの起動の直後になる。以前の設定では起動の約 1〜2 秒後だったので、その後の 3 段階が起動から約 5 秒までを覆っていた。その時間を約 1 秒おきの確認で覆う (AGGRESSIVE の間は ETW Thread Start では確かめないので、起動の少し後に付けられた EcoQoS は次の確認で外す)。各時刻を整数秒の 50ms 前にしているのは、強制そのものの時間とタイマーの遅れを吸収するため。違反でやり直すときは、上の 3 段階に戻る (定常運転中の再強制の後に AGGRESSIVE を長くしない)。ただし、この 6 段階の途中で違反したときは、3 段階の後も、6 段階の時刻 (最初の強制から数える。`TrackedProcess::firstVerifyStartTime`) のうち残っているもので確かめ続ける。確認が終わるのは「最後の違反の 3 秒後」と「最初の強制の 4,950ms 後」の遅いほうで、途中で違反しても、起動から約 5 秒までの確認は短くならない。次の確認までの時間は `engine_logic::NextDeferredVerifyDelayMs` が決める (0 なら STABLE へ)。以前の設定に戻ったあと (§15.3) に追跡を始めたプロセスは、最初の強制が以前と同じく起動の約 1〜2 秒後なので、最初から上の 3 段階にする (`ProcessMonitor::UsesLegacySession`。6 段階で AGGRESSIVE を長くすると、ETW Thread Start での確認がその分遅れる)
 - **遷移条件**:
   - 全ステップ clean → **STABLE**
   - 検証中に EcoQoS ON → `violationCount++`, PulseEnforceV6 再実行, 検証シーケンスリセット (step 1 から再開)
@@ -556,7 +569,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 #### STABLE フェーズ
 
-- **トリガー**: AGGRESSIVE の 3 回検証パス、または PERSISTENT の 60s clean
+- **トリガー**: AGGRESSIVE の遅延検証パス (3 回。低遅延の設定で新しく追跡したプロセスの最初の強制の後は 6 回で、その途中で違反したときは 6 回の残りの時刻まで。以前の設定では最初の強制の後も 3 回)、または PERSISTENT の 60s clean
 - **動作**: アクティブなポーリングやタイマーなし。以下のイベントでのみ処理:
   - ETW Thread Start → `IsEcoQoSEnabledCached` チェック (200ms レートリミット: `ETW_STABLE_RATE_LIMIT`)
   - Safety Net (10s) → `IsEcoQoSEnabled` チェック
@@ -579,7 +592,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 | 遷移元 | 遷移先 | 条件 |
 |--------|--------|------|
-| AGGRESSIVE | STABLE | 3 段階の遅延検証すべて clean |
+| AGGRESSIVE | STABLE | 遅延検証すべて clean (3 段階。低遅延の設定で新しく追跡したプロセスの最初の強制の後は 6 段階で、その途中で違反したときは、3 段階の後に 6 段階の残りの時刻も。以前の設定では、最初の強制の後も 3 段階) |
 | AGGRESSIVE | PERSISTENT | violationCount >= 3 |
 | STABLE | AGGRESSIVE | violation 検知 (count < 3) |
 | STABLE | PERSISTENT | violation 検知 (count >= 3) |
@@ -728,19 +741,33 @@ STABLE / PERSISTENT での ETW_THREAD_START 処理で使用される。enforceme
 
 ### 7.1 ETW セッション構成
 
+共通の項目:
+
 | 項目 | 値 |
 |------|-----|
 | プロバイダ | Microsoft-Windows-Kernel-Process |
 | GUID | `{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}` |
-| キーワード | `0` (**v1.1.5:** `Microsoft-Windows-Kernel-Process` プロバイダは `keyword=0` でイベントを発行するため、非ゼロの `MatchAnyKeyword` は全イベントを除外する。`0` で全通過) |
 | レベル | `TRACE_LEVEL_INFORMATION` |
-| モード | `EVENT_TRACE_REAL_TIME_MODE` |
+| モード | `EVENT_TRACE_REAL_TIME_MODE` (+ 下の表の追加のビット) |
 | クロック | QPC (`ClientContext = 1`) |
 | セッション名 | `UnLeafProcessMonitor_<PID>` |
-| バッファサイズ | `128 KB` (**v1.1.5:** 64→128) |
-| 最小バッファ数 | `8` (**v1.1.5:** 4→8) |
-| 最大バッファ数 | `64` (**v1.1.5:** 32→64) |
-| フラッシュタイマー | `0` (リアルタイムコンシューマーモード) |
+
+セッションの設定 (`EtwSessionSettings`。`ProcessMonitor::kLowLatencySettings` と `kLegacySettings`):
+
+| 項目 | 低遅延の設定 (既定) | 以前の設定 (控え) |
+|------|-----|-----|
+| キーワード (`MatchAnyKeyword`) | `0x30` (PROCESS `0x10` \| THREAD `0x20`) | `0` (全イベント) |
+| バッファサイズ | `16 KB` | `128 KB` |
+| 最小・最大バッファ数 | `8`・`64` (最大 1 MB) | `8`・`64` (最大 8 MB) |
+| `LogFileMode` に足すビット | `EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` (`0x10000000`。CPU ごとに分けない) \| `EVENT_TRACE_USE_MS_FLUSH_TIMER` (`0x10`。`FlushTimer` をミリ秒で指定) | なし |
+| フラッシュタイマー | `25 ms` | `0` (ETW の既定。約 1 秒) |
+
+- **配信の遅れはセッションの設定で決まる**: リアルタイムのコンシューマーには、バッファが埋まるか吐き出されたときに届く。以前の設定は、バッファが大きく CPU ごとに分かれているため埋まらず、既定の吐き出し (約 1 秒) を待っていた。実機 (Windows 11 Build 26300、2026-12、両方のセッションを同時に 60 秒) で、低遅延の設定は同じ ProcessStart・ThreadStart を受け取り、配信の遅れは p50 18〜28 ms・p99 28〜38 ms (以前の設定は p50 0.9〜1.3 秒・p99 約 2 秒)。Kernel-Process のイベントは 98% 減り (1,036/s → 19/s)、lost は 0。25 ms の吐き出しで、PC 全体の待機時の DPC・割り込みの時間は増えていない (60 秒ずつ以前の設定と交互に 3 回。DPC は同じ、割り込みは揺れの中)。
+- **キーワードの注記の訂正**: v1.1.5 の「プロバイダは `keyword=0` でイベントを発行するため、非ゼロの `MatchAnyKeyword` は全イベントを除外する」(Build 26200 で観察) は、Build 26300 の測定では成り立たない。`0x30` で、`0` と同じ ProcessStart・ThreadStart が届く (上の測定)。以前の設定のバッファのまま `0x30` にすると、イベントが減ってバッファが埋まらず、配信がさらに約 0.5 秒遅れる。届かない OS では、受信の確認 (控え 2) で以前の設定に戻る。
+- **使う設定**: `Start()` は低遅延の設定を使う。`UseLegacySession()` の後は、Service が止まるまで以前の設定を使う (戻さない。次の `Start()` から)。キーワードとセッションの設定は常に一緒に切り替え、全イベントを小さいバッファで受け取る組み合わせは作らない。
+- **開始の控え (`Start()` の中)**: 低遅延の設定で `StartTraceW` が失敗したら (`ERROR_ACCESS_DENIED` を除く。古い OS が設定を受け付けない場合など)、以前の設定でやり直す (控え 0)。`EnableTraceEx2` が失敗したら、そのセッションを止めて、以前の設定で開始し直す (控え 1)。判定は `engine_logic::ShouldRetryEtwStartWithLegacy`。アクセス拒否は設定によらないので、今までどおりの失敗 (恒久) として扱う。どちらも ALERT を 1 行 (元の status) 出す。
+- **実行時の控え** (受信の確認、復帰の確認の失敗、取りこぼしが続くとき): EngineCore が `UseLegacySession()` を呼んで再起動する (控え 2〜4、§12.9)。
+- 開始のログは、使った設定を出す (`ETW: Process Monitor started (session settings: low-latency)` / `(… legacy)`)。
 
 ### 7.2 イベント処理
 
@@ -750,6 +777,8 @@ STABLE / PERSISTENT での ETW_THREAD_START 処理で使用される。enforceme
 | 2 | Process Stop | 受信するが処理しない (Wait コールバックで検知) |
 | 3 | Thread Start | `pEvent->EventHeader.ProcessId` → `threadCallback_` |
 
+- **種類ごとの受信の数**: Process Start と Thread Start を、解析とコールバックの前に、`processStartCount_`・`threadStartCount_` で数える (`GetProcessStartCount()`・`GetThreadStartCount()`。`Start()` で 0 に戻す)。受信の確認 (控え 2、§12.9) が使う。`GetProviderEventCount()` は種類で選ぶ前に数えるので、Process Stop だけでも増える。
+- 最初の Kernel-Process のイベントのキーワードと ID を、セッションごとに 1 回 DEBUG に出す (最初のコールバックは、トレースのヘッダーのことがある)。
 - Process Start イベントのパースは **TDH (Trace Data Helper)** を使用する。OS バージョンによりイベント構造が異なるため、静的パースではなく TDH による動的パースを採用。
 - ImageName は Unicode / ANSI の両方に対応し、フルパスからファイル名のみを抽出する。
 - 文字列プロパティの読み取りは `propSize` を上限とする bounded copy (§9.15-E)。TDH ペイロードが非終端 (truncated / 不正 provider) の場合でも領域外読みを防止する。未知の `InType` はスキップし、`wchar_t` として再解釈しない。
@@ -1938,7 +1967,8 @@ PerformPeriodicMaintenance(now)
   │   ├── 復帰確認中 (VERIFYING_RECOVERY) は再起動しない
   │   └── lastEtwHealthCheck_ = now
   │
-  ├── ETW 障害検知と復帰確認 (30s ごと。Phase A / Phase B。§15.3)
+  ├── ETW 障害検知と復帰確認 (30s ごと。Phase A / Phase B。低遅延のセッションの
+  │   受信と取りこぼしの確認 (以前の設定に戻す控え 2〜4) を含む。§15.3)
   │
   ├── DEGRADED_ETW からの再試行 (§15.3)
   │   ├── operationMode_ == DEGRADED_ETW && etwState_ != VERIFYING_RECOVERY
@@ -2133,6 +2163,11 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `ShouldExitPersistent` | `bool(uint64_t, uint64_t)` | PERSISTENT → STABLE 遷移判定 (60s clean) |
 | `NextPhaseOnViolation` | `ProcessPhase(uint32_t, const EnginePolicy&) noexcept` | 違反後フェーズ決定 |
 | `DeferredVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 遅延検証タイマー遅延計算 |
+| `FirstTrackingVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 低遅延の設定で新しく追跡したプロセスの最初の強制の後の遅延検証の遅延 (6 段階。§5.2) |
+| `NextDeferredVerifyDelayMs` | `uint32_t(bool, uint8_t, uint64_t, const EnginePolicy&) noexcept` | clean だった遅延検証の次の確認までの時間 (0 = 終わり。低遅延の設定での最初の強制の後は 6 段階、違反の後と以前の設定での最初の強制の後は 3 段階。最初の強制の後の途中で違反したときは、その 6 段階の残りの時刻まで。§5.2) |
+| `ShouldRetryEtwStartWithLegacy` | `bool(bool, EtwStartStage, bool) noexcept` | 低遅延の設定の開始・有効化の失敗で、以前の設定でやり直すか (控え 0・1。§7.1) |
+| `CheckEtwReception` | `EtwReception(const EtwReceptionInput&, uint64_t, uint64_t) noexcept` | 低遅延のセッションの受信の確認 (控え 2。§15.3) |
+| `UpdateEtwLostTrend` | `bool(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | セッションの取りこぼしが続いているか (控え 4。§15.3) |
 | `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 
@@ -2309,12 +2344,28 @@ PerformPeriodicMaintenance()
   │   && !processMonitor_.IsHealthy()
   │   └── RestartETW()
   │
-  ├── (30s ごと) Phase B: hot stall / cold dead (NORMAL のみ) → RestartETW()
+  ├── (30s ごと) Phase B (NORMAL のみ。VERIFYING_RECOVERY の間は行わない)
+  │   ├── 低遅延のセッションの確認 (CheckLowLatencyEtwSession。低遅延の設定のときだけ。§7.1)
+  │   │   ├── 控え 2: CheckEtwReception(セッションの開始からの時間, ProcessStart・ThreadStart の受信の数)
+  │   │   │   ├── NoThreadStart  (開始から 120s (ETW_RECEPTION_THREAD_WINDOW_MS) で ThreadStart が 0。
+  │   │   │   │                   スレッドは PC 全体で常に作られるので、受信の障害) → LOG_ALERT
+  │   │   │   └── NoProcessStart (開始から 600s (ETW_RECEPTION_PROCESS_WINDOW_MS) で ProcessStart が 0。
+  │   │   │                       10 分どのプロセスも起動しない静かな PC でも起きる。想定した動作) → LOG_INFO
+  │   │   ├── 控え 4: セッションの統計 (QuerySessionLoss: EventsLost・RealTimeBuffersLost) の
+  │   │   │   どちらかが、前回の確認から増える回が 2 回 (ETW_LOST_GROWING_CHECKS) 続いた
+  │   │   │   (UpdateEtwLostTrend。約 1 分、取りこぼしが続いた) → LOG_ALERT
+  │   │   │   (イベントが届き続けて控え 2 が働かない場合の取りこぼし。取りこぼしの通知 (Opcode 32) は
+  │   │   │   リアルタイムのバッファの損失を含まないので使わない)
+  │   │   └── どれかが成り立つ → UseLegacySession() (Service が止まるまで以前の設定) → RestartETW()
+  │   │       再起動の 3 分の待ち (ETW_RESTART_COOLDOWN_MS) は適用しない (一度だけ)。同じ回の
+  │   │       hot stall / cold dead の再起動はしない
+  │   └── hot stall / cold dead → RestartETW()
   │
   ├── (30s ごと) Phase A: etwState_ == VERIFYING_RECOVERY のとき
   │   engine_logic::DecideEtwRecoveryStep(Kernel-Process のイベントが増えたか,
   │                                       期限 (再起動から 30s) を過ぎたか,
-  │                                       対象が動いているか, 縮退からの試行か, 再起動の回数)
+  │                                       対象が動いているか, 縮退からの試行か, 再起動の回数,
+  │                                       低遅延の設定か)
   │   「増えたか」は GetProviderEventCount() (Kernel-Process のイベントだけを数える) を、
   │   再起動の直後の値と比べる。GetEventCount() はヘッダーなども数えるので、
   │   ヘッダーだけが届くセッションを復帰と見なしてしまう
@@ -2326,6 +2377,9 @@ PerformPeriodicMaintenance()
   │   ├── FallBackToDegraded → etwState_ = DEGRADED, operationMode_ = DEGRADED_ETW
   │   │                        (NORMAL からの 2 回目の失敗、または縮退からの試行の失敗。
   │   │                         縮退からの試行は、対象の有無によらず、2 回目の再起動をしない)
+  │   ├── RetryWithLegacySession → (控え 3。低遅延の設定で、上の 2 つになるとき)
+  │   │                        LOG_ALERT → UseLegacySession() → RestartETW()。再起動の回数は
+  │   │                        そのまま (これも失敗したら、上の規則のとおり)
   │   └── AssumeHealthy      → (NORMAL からの復帰で、対象が動いていない) etwState_ = HEALTHY
   │
   ├── operationMode_ == DEGRADED_ETW && etwState_ != VERIFYING_RECOVERY
@@ -2341,7 +2395,7 @@ PerformPeriodicMaintenance()
 RestartETW()
   ├── 停止の要求があれば何もしない (EngineCore::Stop() が最後に回収する。§12.8)
   ├── processMonitor_.Stop() → Sleep(50) → (停止の要求の再確認) → processMonitor_.Start()
-  ├── lastEtwRestartTime_ = 今 (成功・失敗とも)
+  ├── lastEtwRestartTime_ = 今 (成功・失敗とも)。etwLostTrend_ を消す (Start() が lost の数を 0 に戻す)
   ├── 成功 → etwState_ = VERIFYING_RECOVERY (期限 = 今 + ETW_RECOVERY_VERIFY_MS)
   │          (operationMode_ は変えない)
   └── 失敗 → etwState_ = DEGRADED, operationMode_ = DEGRADED_ETW
@@ -2350,6 +2404,8 @@ RestartETW()
 縮退からの再試行で、`NORMAL` に戻すのは、イベントの受信を確認してから。`Start()` の成功は、コンシューマーが起動したことだけで、受信を意味しない。確認の間は、`DEGRADED_ETW` のフォールバックのスキャンを続け、IPC の応答 (`engine.mode`) も `DEGRADED_ETW`、全体の `status` も `degraded` のまま (`VERIFYING_RECOVERY` は内部状態で、IPC には出さない)。
 
 アクセス拒否 (`StartTraceW` の status=5。ETW のセッションを開始する権限がない。非昇格での `debug` 起動など) は永続的な権限不足で、再試行では直らないので、試みない。再試行で直る見込みがあるのは、一時的な失敗 (ETW のセッション数の上限など) や、「開始はできたがイベントが届かない」状態。
+
+**以前のセッションの設定に戻す控え** (§7.1): どの控えも、キーワードとセッションの設定を一緒に以前の設定 (2026-12 より前の動作) へ戻し、Service が止まるまでそのままにする。0・1 は `ProcessMonitor::Start()` の中 (開始・有効化の失敗)、2〜4 は上の Phase B・Phase A。どれも 1 回だけ ALERT か INFO を出す (どの控えか、元の status か数)。cold dead は全イベント数 (ヘッダーを含む) で見るので受信の問題を検出できず、控え 2 がその穴を埋める。控え 2 の ProcessStart の窓では、本当に ProcessStart が届かない環境で、最長 10 分の間、新しい対象の検出を周期スキャン (最長 20 秒の遅れ) に頼る。
 
 ### 15.4 縮退運転 (OperationMode)
 
@@ -2652,10 +2708,11 @@ IsValidTargetEntry(entry)  ← パス
 
 | 定数名 | 値 (ms) | 説明 |
 |--------|---------|------|
-| `AGGRESSIVE_DURATION` | 3,000 | AGGRESSIVE 持続時間 |
+| `AGGRESSIVE_DURATION` | 3,000 | AGGRESSIVE 持続時間 (違反の後) |
 | `DEFERRED_VERIFY_1` | 200 | 遅延検証 Step 1 |
 | `DEFERRED_VERIFY_2` | 1,000 | 遅延検証 Step 2 |
 | `DEFERRED_VERIFY_FINAL` | 3,000 | 遅延検証 Step 3 (最終) |
+| `FIRST_TRACKING_VERIFY_AT_MS` | 200・950・1,950・2,950・3,950・4,950 | 低遅延の設定で新しく追跡したプロセスの最初の強制の後の遅延検証 (6 回。最後が最終。途中で違反したときも、残りの時刻で確かめる。以前の設定では使わない) |
 | `PERSISTENT_ENFORCE_INTERVAL` | 5,000 | PERSISTENT エンフォース間隔 |
 | `PERSISTENT_CLEAN_THRESHOLD` | 60,000 | PERSISTENT → STABLE 条件 |
 | `ETW_BOOST_RATE_LIMIT` | 1,000 | ETW ブーストレートリミット |
@@ -2694,6 +2751,9 @@ IsValidTargetEntry(entry)  ← パス
 | `ETW_RECOVERY_VERIFY_MS` | 30,000 | 再起動後に eventCount 増加を確認する猶予 ms。超過で retry/DEGRADED 遷移 (§9.18) |
 | `ETW_DEGRADED_RETRY_INTERVAL_MS` | 600,000 | `DEGRADED_ETW` 中に ETW の再起動を試みる間隔 ms (前回の試行、または起動から)。アクセス拒否では試みない (§15.3) |
 | `ETW_MIN_EVENTS_FOR_CHECK` | 100 | hot stall パス専用の誤検知防止閾値。cold dead パスには不要 (§9.18) |
+| `ETW_RECEPTION_THREAD_WINDOW_MS` | 120,000 | 低遅延のセッションで、開始からこの間 ThreadStart が 0 なら以前の設定に戻す ms (控え 2、§15.3) |
+| `ETW_RECEPTION_PROCESS_WINDOW_MS` | 600,000 | 低遅延のセッションで、開始からこの間 ProcessStart が 0 なら以前の設定に戻す ms (控え 2。静かな PC でも起きる、§15.3) |
+| `ETW_LOST_GROWING_CHECKS` | 2 | 低遅延のセッションで、`EventsLost` か `RealTimeBuffersLost` がこの回数続けて増えたら以前の設定に戻す (30s ごとの確認。控え 4、§15.3) |
 
 容量制限定数 (`size_t` 型):
 
@@ -2711,6 +2771,8 @@ IsValidTargetEntry(entry)  ← パス
 | `LOST_EVENT_THRESHOLD` | 10 | チェック間の lost event デルタ閾値 (超過で unhealthy) |
 | `TRACE_CHECK_CACHE_MS` | 1,000 | IsTraceSessionAliveLocked() の結果キャッシュ期間 (ms) |
 
+セッションの設定 (`kLowLatencySettings`・`kLegacySettings`) の値は §7.1。
+
 ### A.9 レジストリ定数 (registry_manager.h)
 
 | 定数名 | 値 |
@@ -2726,7 +2788,7 @@ IsValidTargetEntry(entry)  ← パス
 
 | 値 | 意味 |
 |----|------|
-| `AGGRESSIVE` | 起動時: One-shot SET + 遅延検証 (3s) |
+| `AGGRESSIVE` | 起動時: One-shot SET + 遅延検証 (約 5s。違反の後は 3s) |
 | `STABLE` | 定常状態: イベント駆動のみ |
 | `PERSISTENT` | 頑固 EcoQoS: 5s 間隔 SET |
 
@@ -3009,6 +3071,12 @@ IsValidTargetEntry(entry)  ← パス
 **縮退した ETW の再試行 (Engine)**
 
 - **縮退した ETW の再試行**: `DEGRADED_ETW` に入ると、サービスを再起動するまで ETW に戻らなかった。10 分ごとに再起動を試み、Kernel-Process のイベントの受信を確認したら `NORMAL` に戻る (復帰の確認は、ヘッダーなどを除いた `GetProviderEventCount()` で行う。NORMAL からの復帰の確認も同じ)。確認の間は縮退のまま (フォールバックのスキャンを続ける)。`operationMode_` を atomic にした (IPC スレッドが読む)。アクセス拒否 (権限不足) のときは試みない。30 秒ごとの旧ヘルスチェックの再起動は `RestartETW()` に一本化し、`etwState_` と `operationMode_` を同時に更新する (失敗時のログは `Restart failed - transitioning to DEGRADED_ETW` に変わる)。判断は `engine_logic::ShouldRetryEtwFromDegraded`・`DecideEtwRecoveryStep` (§7.3, §12.9, §15.3, §15.4)。この項目は、「ETW の開始・停止の後始末」の項を前提にする
+
+**ETW のイベントを約 1 秒早く受け取る (Engine)**
+
+- **セッションの設定を低遅延に**: 以前の設定 (全イベント、CPU ごとの 128 KB のバッファ、既定の吐き出し) では、バッファが埋まらず、イベントが約 1 秒 (p50 0.9〜1.3 秒) 遅れて届いていた。プロセスとスレッドのイベントだけ (キーワード `0x30`) を、CPU で分けない 16 KB のバッファで受け、25 ms ごとに吐き出すようにした (p50 18〜28 ms)。受け取るイベントは約 98% 減る。v1.1.5 の「非ゼロのキーワードは全イベントを除外する」という注記は、Build 26300 の測定では成り立たないので訂正した (届かない OS では控え 2 で戻る) (§7.1)
+- **以前の設定に戻す控え**: 開始・有効化の失敗 (控え 0・1)、ThreadStart が 120 秒・ProcessStart が 600 秒届かない (控え 2)、復帰の確認の失敗 (控え 3)、セッションの `EventsLost` か `RealTimeBuffersLost` が 2 回続けて増える (控え 4) のときは、キーワードとセッションの設定を一緒に以前の設定へ戻し、Service が止まるまでそのままにする。ProcessStart・ThreadStart の受信の数を種類ごとに数えるようにした (§7.1, §7.2, §15.3)
+- **新しいプロセスの遅延検証を約 5 秒まで**: 低遅延の設定では最初の強制が起動の直後になるので、新しく追跡したプロセスの最初の強制の後の遅延検証を、200ms・1 秒・3 秒の 3 回から、200ms と約 1 秒おきの 6 回 (4,950ms まで) にした。3 回のままでは、起動の 1.5 秒後や 3〜5 秒後に付けられた EcoQoS の解除が、以前の設定より遅くなる。違反の後のやり直しは、今までどおり 3 回。ただし 6 回の途中で違反したときは、その後も 4,950ms までの残りの時刻で確かめる。以前の設定に戻ったあとに追跡を始めたプロセスは、最初の強制の後も 3 回 (§4.4, §5.2)
 
 **設定ファイルの保存と読み込みの安全性 (Engine / 共通)**
 

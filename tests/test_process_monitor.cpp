@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <evntrace.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -121,6 +122,47 @@ bool WaitForCallbackOfNewProcess(SeenPids& seen) {
         if (WaitUntil([&] { return seen.Has(pid); }, 5000)) return true;
     }
     return false;
+}
+
+// Counts the ThreadStart callbacks for threads of this process.
+class OwnThreadStarts {
+public:
+    ThreadStartCallback Callback() {
+        return [this](DWORD, DWORD ownerPid) {
+            if (ownerPid == GetCurrentProcessId()) count_.fetch_add(1);
+        };
+    }
+    uint32_t Count() const { return count_.load(); }
+
+private:
+    std::atomic<uint32_t> count_{0};
+};
+
+// Creates a thread that ends at once and waits for it.
+void RunShortThread() {
+    HANDLE h = CreateThread(nullptr, 0, [](LPVOID) -> DWORD { return 0; }, nullptr, 0, nullptr);
+    if (h) {
+        WaitForSingleObject(h, 5000);
+        CloseHandle(h);
+    }
+}
+
+// The session as ETW reports it (by name)
+struct SessionInfo {
+    ULONG bufferSizeKb = 0;
+    ULONG logFileMode = 0;
+};
+bool QuerySessionByName(const std::wstring& name, SessionInfo& info) {
+    const size_t size = sizeof(EVENT_TRACE_PROPERTIES) + 2 * 1024 * sizeof(wchar_t);
+    std::vector<BYTE> buf(size, 0);
+    auto* props = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(buf.data());
+    props->Wnode.BufferSize = static_cast<ULONG>(size);
+    props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+    props->LogFileNameOffset = sizeof(EVENT_TRACE_PROPERTIES) + 1024 * sizeof(wchar_t);
+    if (ControlTraceW(0, name.c_str(), props, EVENT_TRACE_CONTROL_QUERY) != ERROR_SUCCESS) return false;
+    info.bufferSizeKb = props->BufferSize;
+    info.logFileMode = props->LogFileMode;
+    return true;
 }
 
 // Stops the session from outside: ProcessTrace returns and the consumer ends by itself.
@@ -278,4 +320,125 @@ TEST_F(ProcessMonitorTest, ProviderEventCountGrowsWithKernelProcessEvents) {
     // at different moments.
     EXPECT_GT(monitor.GetProviderEventCount(), 0u);
     EXPECT_LE(monitor.GetProviderEventCount(), monitor.GetEventCount());
+}
+
+// ============================================================
+// Session settings (low-latency, and the legacy ones to fall back to)
+// ============================================================
+
+// No ETW session is started here: no privilege needed.
+TEST(ProcessMonitorSettingsTest, LowLatencyAndLegacySettingsHaveTheMeasuredValues) {
+    const EtwSessionSettings& s = ProcessMonitor::kLowLatencySettings;
+    EXPECT_EQ(s.matchAnyKeyword, 0x30ull);   // PROCESS | THREAD
+    EXPECT_EQ(s.bufferSizeKb, 16u);
+    EXPECT_EQ(s.minimumBuffers, 8u);
+    EXPECT_EQ(s.maximumBuffers, 64u);
+    EXPECT_EQ(s.extraLogFileMode, static_cast<ULONG>(EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING | 0x10));  // | USE_MS_FLUSH_TIMER
+    EXPECT_EQ(s.flushTimer, 25u);
+
+    const EtwSessionSettings& l = ProcessMonitor::kLegacySettings;
+    EXPECT_EQ(l.matchAnyKeyword, 0ull);
+    EXPECT_EQ(l.bufferSizeKb, 128u);
+    EXPECT_EQ(l.minimumBuffers, 8u);
+    EXPECT_EQ(l.maximumBuffers, 64u);
+    EXPECT_EQ(l.extraLogFileMode, 0u);
+    EXPECT_EQ(l.flushTimer, 0u);
+}
+
+TEST(ProcessMonitorSettingsTest, NoSessionHasNoLossStatistics) {
+    ProcessMonitor monitor(UniquePrefix(L"NoLoss"));
+    uint32_t events = 0, buffers = 0;
+    EXPECT_FALSE(monitor.QuerySessionLoss(events, buffers));
+}
+
+TEST(ProcessMonitorSettingsTest, LowLatencyUntilSwitchedToLegacyForGood) {
+    ProcessMonitor monitor(UniquePrefix(L"SettingsSwitch"));
+    EXPECT_FALSE(monitor.UsesLegacySession());
+    monitor.UseLegacySession();
+    EXPECT_TRUE(monitor.UsesLegacySession());
+    monitor.UseLegacySession();
+    EXPECT_TRUE(monitor.UsesLegacySession());
+}
+
+// The low-latency session starts with its settings (no fall-back), and ProcessStart and
+// ThreadStart arrive and are counted by type.
+TEST_F(ProcessMonitorTest, LowLatencySessionDeliversProcessAndThreadStarts) {
+    SeenPids seen;          // declared first: they must outlive the monitor (and its consumer)
+    OwnThreadStarts threads;
+    ProcessMonitor monitor(UniquePrefix(L"LowLatency"));
+
+    ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback()));
+    EXPECT_FALSE(monitor.UsesLegacySession()) << "the low-latency settings were rejected";
+    SessionInfo info;
+    ASSERT_TRUE(QuerySessionByName(monitor.SessionName(), info));
+    EXPECT_EQ(info.bufferSizeKb, 16u);
+    EXPECT_NE(info.logFileMode & EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, 0u);
+
+    EXPECT_TRUE(WaitForCallbackOfNewProcess(seen)) << "no ProcessStart of a new process";
+    EXPECT_TRUE(WaitUntil([&] { return threads.Count() > 0; }, 10000, [] { RunShortThread(); }))
+        << "no ThreadStart of a new thread";
+    uint32_t eventsLost = 0, buffersLost = 0;
+    EXPECT_TRUE(monitor.QuerySessionLoss(eventsLost, buffersLost)) << "no statistics of the running session";
+    monitor.Stop();
+    EXPECT_FALSE(monitor.QuerySessionLoss(eventsLost, buffersLost));
+
+    // Compared once the consumer has been joined
+    EXPECT_GT(monitor.GetProcessStartCount(), 0u);
+    EXPECT_GT(monitor.GetThreadStartCount(), 0u);
+    EXPECT_LE(static_cast<uint64_t>(monitor.GetProcessStartCount()) + monitor.GetThreadStartCount(),
+              static_cast<uint64_t>(monitor.GetProviderEventCount()));
+}
+
+// A new thread's ThreadStart arrives well before the legacy settings' flush (about 1 s). The
+// median of 5 is compared with 500 ms, leaving room for a loaded CI runner.
+TEST_F(ProcessMonitorTest, LowLatencySessionDeliversAThreadStartQuickly) {
+    SeenPids seen;
+    OwnThreadStarts threads;
+    ProcessMonitor monitor(UniquePrefix(L"Latency"));
+
+    ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback()));
+    ASSERT_FALSE(monitor.UsesLegacySession()) << "the low-latency settings were rejected";
+    ASSERT_TRUE(WaitUntil([&] { return threads.Count() > 0; }, 10000, [] { RunShortThread(); }))
+        << "the session delivered no ThreadStart";
+
+    std::vector<long long> delaysMs;
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t before = threads.Count();
+        const auto t0 = std::chrono::steady_clock::now();
+        RunShortThread();
+        if (!WaitUntil([&] { return threads.Count() > before; }, 5000)) {
+            delaysMs.push_back(5000);
+            continue;
+        }
+        delaysMs.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    }
+    monitor.Stop();
+
+    std::sort(delaysMs.begin(), delaysMs.end());
+    EXPECT_LE(delaysMs[2], 500) << "median ThreadStart delay " << delaysMs[2] << " ms";
+}
+
+// After the switch, a new Start() uses the legacy settings, and they still deliver.
+TEST_F(ProcessMonitorTest, LegacySessionAfterTheSwitchStillDelivers) {
+    SeenPids seen;
+    OwnThreadStarts threads;
+    ProcessMonitor monitor(UniquePrefix(L"Legacy"));
+
+    ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback()));
+    monitor.Stop();
+    monitor.UseLegacySession();
+    ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback()));
+    EXPECT_TRUE(monitor.UsesLegacySession());
+    SessionInfo info;
+    ASSERT_TRUE(QuerySessionByName(monitor.SessionName(), info));
+    EXPECT_EQ(info.bufferSizeKb, 128u);
+    EXPECT_EQ(info.logFileMode & EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, 0u);
+
+    EXPECT_TRUE(WaitForCallbackOfNewProcess(seen)) << "no ProcessStart of a new process";
+    EXPECT_TRUE(WaitUntil([&] { return threads.Count() > 0; }, 10000, [] { RunShortThread(); }))
+        << "no ThreadStart of a new thread";
+    monitor.Stop();
+    EXPECT_GT(monitor.GetProcessStartCount(), 0u);
+    EXPECT_GT(monitor.GetThreadStartCount(), 0u);
 }

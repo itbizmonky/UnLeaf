@@ -25,6 +25,19 @@ using ProcessStartCallback = std::function<void(DWORD pid, DWORD parentPid,
 // Callback type for thread start events (used to detect EcoQoS re-enablement triggers)
 using ThreadStartCallback = std::function<void(DWORD threadId, DWORD ownerPid)>;
 
+// The settings of the monitor's ETW session: which Kernel-Process events it asks for, and how
+// they are buffered and flushed. The delivery delay to a real-time consumer is set by these
+// (a buffer is delivered when it is full or flushed), not by ETW itself.
+struct EtwSessionSettings {
+    const wchar_t* name;          // for the log
+    ULONGLONG matchAnyKeyword;    // EnableTraceEx2 MatchAnyKeyword (0 = every event)
+    ULONG     bufferSizeKb;       // multiple of 4 KB
+    ULONG     minimumBuffers;
+    ULONG     maximumBuffers;
+    ULONG     extraLogFileMode;   // added to EVENT_TRACE_REAL_TIME_MODE
+    ULONG     flushTimer;         // seconds, or ms with EVENT_TRACE_USE_MS_FLUSH_TIMER; 0 = ETW's default
+};
+
 // ETW-based process creation monitor
 class ProcessMonitor {
 public:
@@ -68,6 +81,29 @@ public:
 
     // Get lost event count (non-zero indicates ETW buffer pressure)
     uint32_t GetLostEventCount() const { return lostEventCount_.load(); }
+
+    // The current session's own losses (ControlTraceW query): events and real-time buffers it
+    // could not deliver. False when there is no session or the query fails.
+    bool QuerySessionLoss(uint32_t& eventsLost, uint32_t& realTimeBuffersLost) const;
+
+    // ProcessStart / ThreadStart events received in the current session (reset by Start()).
+    // Counted by event id, before any parsing or callback.
+    uint32_t GetProcessStartCount() const { return processStartCount_.load(); }
+    uint32_t GetThreadStartCount() const { return threadStartCount_.load(); }
+
+    // GetTickCount64() when the current session was started (0 before any Start())
+    ULONGLONG GetSessionStartTime() const { return startTime_.load(); }
+
+    // The session settings Start() uses: the low-latency ones until UseLegacySession() is
+    // called, then the legacy ones (the settings before the low-latency ones) for good.
+    // Start() switches by itself when the low-latency settings fail to start or enable (see
+    // Start()); the engine switches when the low-latency session does not deliver.
+    // Takes effect at the next Start().
+    void UseLegacySession() { legacySession_.store(true); }
+    bool UsesLegacySession() const { return legacySession_.load(); }
+
+    static const EtwSessionSettings kLowLatencySettings;
+    static const EtwSessionSettings kLegacySettings;
 
     bool IsSessionHealthy() const { return sessionHealthy_.load(); }
 
@@ -124,6 +160,11 @@ private:
     std::atomic<ULONGLONG> startTime_;        // Session start timestamp (for warmup grace period)
     std::atomic<uint32_t> eventCount_;        // Total events received
     std::atomic<uint32_t> providerEventCount_{0};  // Kernel-Process provider events (see GetProviderEventCount)
+    std::atomic<uint32_t> processStartCount_{0};   // see GetProcessStartCount
+    std::atomic<uint32_t> threadStartCount_{0};    // see GetThreadStartCount
+    std::atomic<bool>     legacySession_{false};   // see UseLegacySession
+    // One-shot diagnostic: the keyword and id of the session's first Kernel-Process event
+    std::atomic<bool>     firstProviderEventLogged_{false};
     std::atomic<uint32_t>  lostEventCount_;    // ETW lost event count (buffer overflow indicator)
     std::atomic<ULONGLONG> lastLostLogTime_;  // Last timestamp a lost-event DEBUG line was emitted (rate limiter)
     std::atomic<bool> sessionHealthy_;        // Session health flag
@@ -171,12 +212,8 @@ private:
     // regardless of which PID created them. Test prefixes must not start with it.
     static constexpr const wchar_t* kSessionNamePrefix = L"UnLeafProcessMonitor_";
 
-    // ETW session buffer configuration
-    // BufferSize must be a multiple of 4KB
-    static constexpr ULONG ETW_BUFFER_SIZE_KB = 128;  // KB per buffer (was 64; enlarged for MatchAnyKeyword=0 event volume)
-    static constexpr ULONG ETW_MIN_BUFFERS    = 8;    // Minimum buffer count (was 4)
-    static constexpr ULONG ETW_MAX_BUFFERS    = 64;   // Maximum buffer count (was 32; max 8MB total)
-    static constexpr ULONG ETW_FLUSH_TIMER    = 0;    // 0 = disabled; real-time consumer pulls directly
+    // Fills a properties buffer (PROPERTIES_BUFFER_SIZE bytes) for StartTraceW with `s`
+    static void FillSessionProperties(EVENT_TRACE_PROPERTIES* properties, const EtwSessionSettings& s);
 
     // Health check thresholds
     static constexpr ULONGLONG WARMUP_PERIOD_MS   = 120000;  // 120s grace period after session start

@@ -50,12 +50,29 @@ ProcessPhase NextPhaseOnViolation(uint32_t violationCount,
                                   const EnginePolicy& policy) noexcept;
 
 // Deferred verification one-shot timer delay (ms) for the given step.
+// Used after a violation (the sequence restarts with step 1).
 //   step 1 -> verifyDelay1Ms
 //   step 2 -> verifyDelay2Ms - verifyDelay1Ms
 //   step 3 -> verifyDelayFinalMs - verifyDelay2Ms
 //   other  -> 0  (caller should treat 0 as invalid and return early)
 uint32_t DeferredVerifyDelayMs(uint8_t step,
                                const EnginePolicy& policy) noexcept;
+
+// The same, after the first enforcement of a newly tracked process (firstTrackingVerifyAtMs):
+//   step 1 .. kFirstTrackingVerifySteps -> the gap to the step before (step 1: firstTrackingVerifyAtMs[0])
+//   other, or a time that does not increase -> 0
+uint32_t FirstTrackingVerifyDelayMs(uint8_t step, const EnginePolicy& policy) noexcept;
+
+// The delay (ms) before the next deferred check, after a clean check of doneStep; 0 = the sequence
+// is over (the process goes to STABLE):
+//   firstTracking (the sequence after the first enforcement of a newly tracked process):
+//     its schedule, FirstTrackingVerifyDelayMs(doneStep + 1), up to kFirstTrackingVerifySteps
+//   after a violation: DeferredVerifyDelayMs(doneStep + 1) up to kViolationVerifySteps; then, while a
+//     time of firstTrackingVerifyAtMs later than sinceFirstMs is left, the gap to the next one, so a
+//     violation during the first sequence does not end the checks before its last time
+//     (sinceFirstMs: the time since the first sequence was scheduled; large when long ago)
+uint32_t NextDeferredVerifyDelayMs(bool firstTracking, uint8_t doneStep, uint64_t sinceFirstMs,
+                                   const EnginePolicy& policy) noexcept;
 
 // A DEFERRED_VERIFICATION request is the current one only if the process still has a
 // deferred timer context and the request carries that context's sequence number. Any other
@@ -88,15 +105,18 @@ enum class EtwRecoveryStep {
     Confirmed,           // events increased: the session delivers
     RestartAgain,        // deadline passed with targets running: restart once more
     FallBackToDegraded,  // give up: ETW state DEGRADED, mode DEGRADED_ETW
-    AssumeHealthy        // deadline passed with no target running (nothing to tell by)
+    AssumeHealthy,       // deadline passed with no target running (nothing to tell by)
+    RetryWithLegacySession  // instead of RestartAgain / FallBackToDegraded for a low-latency
+                            // session: switch to the legacy session settings and restart
 };
 
 struct EtwRecoveryInput {
-    bool     eventsIncreased;  // the event count grew since the restart
-    bool     deadlinePassed;   // the verification window ended
-    bool     targetRunning;    // a target process is running
-    bool     fromDegraded;     // the restart was a retry from DEGRADED_ETW
-    uint32_t retryCount;       // restarts already done in this recovery, before this decision
+    bool     eventsIncreased = false;     // the event count grew since the restart
+    bool     deadlinePassed = false;      // the verification window ended
+    bool     targetRunning = false;       // a target process is running
+    bool     fromDegraded = false;        // the restart was a retry from DEGRADED_ETW
+    uint32_t retryCount = 0;              // restarts already done in this recovery, before this decision
+    bool     lowLatencySettings = false;  // the session uses the low-latency settings
 };
 
 // Rules: events increased -> Confirmed. Otherwise before the deadline -> Wait. After it:
@@ -104,7 +124,58 @@ struct EtwRecoveryInput {
 // or not; the mode stays DEGRADED_ETW until events are confirmed); a NORMAL-mode recovery
 // with no target running -> AssumeHealthy; with a target running -> FallBackToDegraded on
 // the second failure (retryCount + 1 >= 2), RestartAgain on the first.
+// A low-latency session gets RetryWithLegacySession where these rules give RestartAgain or
+// FallBackToDegraded: the legacy settings are tried before giving up (they are for good, so
+// this happens once).
 EtwRecoveryStep DecideEtwRecoveryStep(const EtwRecoveryInput& in) noexcept;
+
+// ProcessMonitor::Start() with the low-latency session settings failed at:
+enum class EtwStartStage {
+    StartTrace,     // StartTraceW
+    EnableProvider  // EnableTraceEx2 (the session was started, and is stopped again)
+};
+
+// Whether Start() starts again with the legacy session settings. Only after the low-latency
+// settings failed. An access denied StartTraceW is about privilege, which the settings do not
+// change: no retry (the failure stays the permanent one it is today).
+bool ShouldRetryEtwStartWithLegacy(bool lowLatencySettings, EtwStartStage stage,
+                                   bool accessDenied) noexcept;
+
+// The engine's check that a low-latency session receives (Phase B, every 30 s in NORMAL mode).
+enum class EtwReception {
+    Ok,
+    NoThreadStart,   // threads start all the time on a PC: none means the session does not receive
+    NoProcessStart   // none for long: may also be a quiet PC
+};
+
+struct EtwReceptionInput {
+    bool     lowLatencySettings = false;
+    uint64_t sessionAgeMs = 0;    // since the session was started
+    uint32_t processStarts = 0;   // ProcessStart events received in the session
+    uint32_t threadStarts = 0;    // ThreadStart events received in the session
+};
+
+// NoThreadStart once the session is threadWindowMs old without a ThreadStart, NoProcessStart
+// once it is processWindowMs old without a ProcessStart (NoThreadStart wins when both hold),
+// Ok otherwise. Always Ok for the legacy settings.
+EtwReception CheckEtwReception(const EtwReceptionInput& in, uint64_t threadWindowMs,
+                               uint64_t processWindowMs) noexcept;
+
+// Losses of a low-latency session, from its own statistics, checked every 30 s (Phase B).
+struct EtwSessionLoss {
+    uint32_t eventsLost = 0;           // EVENT_TRACE_PROPERTIES::EventsLost
+    uint32_t realTimeBuffersLost = 0;  // EVENT_TRACE_PROPERTIES::RealTimeBuffersLost
+};
+struct EtwLostTrend {
+    EtwSessionLoss last{};       // the counts at the previous check (0 after a restart)
+    uint32_t growingChecks = 0;  // checks in a row in which a count grew
+};
+
+// Takes the session's loss counts at this check. True once either count grew in
+// `checksToFallBack` checks in a row: events keep being lost. A check without growth starts the
+// count again. For the legacy settings the trend is cleared and the result is false.
+bool UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings, const EtwSessionLoss& now,
+                        uint32_t checksToFallBack) noexcept;
 
 // A path target as configured: its canonical registered path and the exe name of that path
 // (lower-cased the way the engine compares names).

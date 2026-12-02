@@ -45,7 +45,7 @@ enum class EnforcementRequestType : uint8_t {
 struct EnforcementRequest {
     DWORD pid;
     EnforcementRequestType type;
-    uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s
+    uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s (after the first enforcement of a new process: 1..6; after a violation during those, more steps at their remaining times)
     uint32_t timerSeq;       // For DEFERRED_VERIFICATION: sequence number of the timer that sent it
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
@@ -222,6 +222,13 @@ struct TrackedProcess {
 
     bool needsPolicyRetry;               // true = fullPath unresolved at tracking time, SafetyNet will retry
 
+    // The current deferred verification is the one after the first enforcement (the longer schedule,
+    // FIRST_TRACKING_VERIFY_AT_MS; not with the legacy ETW settings). A violation restarts it with the
+    // shorter one, which then goes on at the remaining times of the longer one (counted from
+    // firstVerifyStartTime).
+    bool firstTrackingVerify;
+    ULONGLONG firstVerifyStartTime;  // When that longer one was scheduled (0 = it was not)
+
     TrackedProcess()
         : pid(0), parentPid(0), fullPath(), waitHandle(nullptr), isChild(false)
         , phase(ProcessPhase::AGGRESSIVE), phaseStartTime(0)
@@ -234,7 +241,8 @@ struct TrackedProcess {
         , deferredTimer(nullptr), persistentTimer(nullptr)
         , persistentTimerContext(nullptr)
         , deferredTimerContext(nullptr)
-        , needsPolicyRetry(false) {}
+        , needsPolicyRetry(false)
+        , firstTrackingVerify(false), firstVerifyStartTime(0) {}
 };
 
 // Deferred verification timer context (defined after TrackedProcess for shared_ptr)
@@ -312,8 +320,9 @@ private:
     // Process pending removal queue (called from EngineControlLoop only)
     void ProcessPendingRemovals();
 
-    // Schedule deferred verification timer (AGGRESSIVE phase)
-    void ScheduleDeferredVerification(DWORD pid, uint8_t step);
+    // Schedule deferred verification timer (AGGRESSIVE phase). givenDelayMs: the delay when not 0
+    // (NextDeferredVerifyDelayMs), else the step's delay in the schedule of the sequence
+    void ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs = 0);
 
     // Cancel all timers for a process (cleanup)
     // timersToDelete / ctxToDelete are accumulator vectors; deletion happens outside lock
@@ -439,6 +448,10 @@ private:
     // Sets etwState_ = VERIFYING_RECOVERY (Start success) or DEGRADED (Start failure).
     // ★ etwState_ と operationMode_ は常に同時更新する。
     bool RestartETW();
+
+    // Phase B checks of a low-latency ETW session (see ETW_RECEPTION_THREAD_WINDOW_MS). When one
+    // fails: the legacy session settings for good, and RestartETW(). Returns true when it restarted.
+    bool CheckLowLatencyEtwSession(ULONGLONG now);
 
     // Check if parent is being tracked
     bool IsTrackedParent(DWORD parentPid) const;
@@ -599,6 +612,7 @@ private:
     uint32_t  etwRecoveryRetryCount_          = 0;    // 復帰失敗回数（2回でDEGRADED）
     ULONGLONG etwRestartVerificationDeadline_ = 0;    // 0=検証待ちなし, >0=確認デッドライン
     uint32_t  etwVerificationBaseCount_       = 0;    // Start() 直後の Kernel-Process イベント数の固定ベース
+    engine_logic::EtwLostTrend etwLostTrend_{};       // losses of a low-latency session (cleared by RestartETW)
 
     // Last degraded mode scan time
     ULONGLONG lastDegradedScanTime_;
@@ -686,16 +700,27 @@ private:
         static_cast<uint64_t>(ECOQOS_CACHE_DURATION),
         static_cast<uint32_t>(DEFERRED_VERIFY_1),
         static_cast<uint32_t>(DEFERRED_VERIFY_2),
-        static_cast<uint32_t>(DEFERRED_VERIFY_FINAL)
+        static_cast<uint32_t>(DEFERRED_VERIFY_FINAL),
+        FIRST_TRACKING_VERIFY_AT_MS
     };
 
     // === Event-Driven Timing Constants ===
 
     // AGGRESSIVE Phase: Deferred verification timings (One-shot + verify, not polling)
-    static constexpr ULONGLONG AGGRESSIVE_DURATION = 3000;       // Total AGGRESSIVE phase duration
+    static constexpr ULONGLONG AGGRESSIVE_DURATION = 3000;       // Total AGGRESSIVE phase duration (after a violation)
     static constexpr ULONGLONG DEFERRED_VERIFY_1 = 200;          // First verification at 200ms
     static constexpr ULONGLONG DEFERRED_VERIFY_2 = 1000;         // Second verification at 1s
     static constexpr ULONGLONG DEFERRED_VERIFY_FINAL = 3000;     // Final verification at 3s
+    // After the first enforcement of a newly tracked process, in ms after it: at 200 ms, then about
+    // every second up to about 5 s. With the low-latency ETW settings the first enforcement runs almost
+    // at the process start, so these checks cover the time that the later first enforcement of the
+    // legacy delivery used to cover. Each is 50 ms before the full second, to absorb the enforcement
+    // itself and the timers' slack. A violation restarts the sequence with the three above (as before):
+    // during AGGRESSIVE thread starts are not checked, so it is kept as short as before there. After a
+    // violation during these checks, the three are followed by the times of these still ahead. With the
+    // legacy ETW settings (after a fallback) a newly tracked process gets the three, as before.
+    static constexpr std::array<uint32_t, engine_logic::kFirstTrackingVerifySteps> FIRST_TRACKING_VERIFY_AT_MS{
+        200, 950, 1950, 2950, 3950, 4950 };
 
     // PERSISTENT Phase: Long-interval enforcement (not polling)
     static constexpr ULONGLONG PERSISTENT_ENFORCE_INTERVAL = 5000;  // 5s enforcement interval
@@ -799,6 +824,14 @@ private:
     // ETW_DEGRADED_RETRY_INTERVAL_MS: DEGRADED_ETW 中に ETW の再起動を試みる間隔 (前回の試行、
     //   または起動から)。アクセス拒否 (権限不足) のときは試みない。
     static constexpr ULONGLONG ETW_DEGRADED_RETRY_INTERVAL_MS = 600000;  // 10 分
+    // Checks of a low-latency ETW session (Phase B, §15.3): no ThreadStart within
+    // ETW_RECEPTION_THREAD_WINDOW_MS or no ProcessStart within ETW_RECEPTION_PROCESS_WINDOW_MS of
+    // the session start (the second can also be a quiet PC), or the session's lost events or lost
+    // real-time buffers growing in ETW_LOST_GROWING_CHECKS checks in a row -> the legacy session settings for good, and a
+    // restart (ETW_RESTART_COOLDOWN_MS does not apply: this happens once).
+    static constexpr ULONGLONG ETW_RECEPTION_THREAD_WINDOW_MS  = 120000;  // 2 分
+    static constexpr ULONGLONG ETW_RECEPTION_PROCESS_WINDOW_MS = 600000;  // 10 分
+    static constexpr uint32_t  ETW_LOST_GROWING_CHECKS         = 2;
     static_assert(ETW_COLD_DEAD_THRESHOLD_MS > ETW_RESTART_COOLDOWN_MS,
         "ETW_COLD_DEAD_THRESHOLD_MS must exceed COOLDOWN to avoid race at cold-dead detection");
 
