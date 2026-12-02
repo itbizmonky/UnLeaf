@@ -1530,6 +1530,23 @@ reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\UnLe
 - WER LocalDumps を使う場合は `CrashDump=0` (既定) のままにする。内蔵フィルタを有効にすると、WER に記録される例外が二重障害の `0xC0000005` になり、元の例外コードが分かりにくくなる
 - シンボル: ダンプの解析にはそのバイナリに対応した `UnLeaf_Service.pdb` が必要。`build.ps1` は `build` ディレクトリを削除して再生成するため、配備したバイナリの PDB はリリースごとに別途保管すること
 
+### 11.7 測定用のトレース (`UNLEAF_PERF_TRACE`)
+
+時間がどこで使われているかを測るための、開発用のトレース。CMake のオプション `UNLEAF_PERF_TRACE` (既定 OFF) で有効にする。**配布するビルドでは必ず OFF にする。** OFF のときは、マクロ `PERF_ONLY(x)` が何にも展開されず、コードもデータも追加されない (`src/service/perf_trace.h`)。
+
+ON のときは、Service が `[PERF]` で始まる INFO の行を書く (ログを INFO 以上にしておく)。
+
+| 行 | いつ | 内容 |
+|---|---|---|
+| `track` | 新しいプロセスの ETW_PROCESS_START を処理するたび | ETW のイベントの時刻、配信の遅れ (受信 − 発生)、待ち行列の時間、`ApplyOptimization` の各段 (open・path・registry・enforce (うちスレッド処理と件数)・job・wait・map・defer) の時間、プロセス単位の EcoQoS を外した時刻、完了の時刻 |
+| `enf` | `ApplyOptimization` の外の `PulseEnforceV6` のたび | 要求の種類、時刻、プロセス単位の EcoQoS を外した時刻 (スレッド処理の前)、所要時間、スレッド処理の時間と件数 |
+| `verify` | 遅延検証のたび | 段 (1 から)、時刻、EcoQoS の状態 |
+| `scan` | `InitialScan` (`full`)・`ScanRunningProcessesForMissedTargets` (`backstop`)・`InitialScanForDegradedMode` (`degraded`) のたび | 一覧の取得と表の作成、準備、子孫の探索の合計 (探索で索引を作る場合は、その構築の時間も)、ルートの数、全体、プロセス数 |
+| `cpu`・`etw ids`・`deliver` | 60 秒ごと (制御スレッド) | コンシューマー・制御スレッド・プロセスの CPU 時間 (累計。コンシューマーは動いているスレッドの分で、ETW の再開で新しいスレッドになると 0 から数え直す。始まったコンシューマーの数も出す。動いていないときは -1)、Kernel-Process のイベントの ID ごとの件数、ProcessStart・ThreadStart の配信の遅れのヒストグラム (その 60 秒の分)、lost |
+
+- ETW のコールバックでは、原子カウンターを増やすだけで、ログは書かない (ログの書き込みはロックを取るため)。時刻は `GetSystemTimePreciseAsFileTime`。イベントの時刻 (`EventHeader.TimeStamp`) は、コンシューマーが生の時刻を求めないので FILETIME で届く。
+- 行は、ログの書き込みとイベントの計数のぶん、負荷に混ざる。CPU や撲滅の速さの合否には使わず、内訳の調査にだけ使う。
+
 ---
 
 # 第3部: 詳細設計 (Detailed Design)
@@ -2930,6 +2947,10 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**測定用のトレース (Engine、開発用)**
+
+- **`UNLEAF_PERF_TRACE` (CMake、既定 OFF)**: 新しいプロセスの処理の各段、強制、遅延検証、スキャン、60 秒ごとの CPU 時間と ETW の配信の遅れを、`[PERF]` の INFO 行に書く。OFF (配布するビルド) では何も変わらない (§11.7)
 
 **設定した対象だけにレジストリの設定を書く (Engine)**
 

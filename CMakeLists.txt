@@ -120,6 +120,7 @@ set(SERVICE_HEADERS
     src/service/engine_core.h
     src/service/process_monitor.h
     src/service/ipc_server.h
+    src/service/perf_trace.h        # 測定用のトレース (UNLEAF_PERF_TRACE、既定 OFF)
 )
 
 # リソースファイル (アイコン・バージョン情報)
@@ -160,6 +161,13 @@ option(UNLEAF_RACE_DEBUG "Enable race detection logging for crash diagnosis" OFF
 if(UNLEAF_RACE_DEBUG)
     target_compile_definitions(UnLeaf_Service PRIVATE UNLEAF_RACE_DEBUG)
     message(STATUS "UNLEAF_RACE_DEBUG: ON — race detection logging enabled")
+endif()
+
+# 測定用のタイミングトレース ([PERF] の INFO 行。測定専用、配布するビルドでは必ず OFF)
+option(UNLEAF_PERF_TRACE "Enable the measurement-only timing trace ([PERF] log lines); never for release builds" OFF)
+if(UNLEAF_PERF_TRACE)
+    target_compile_definitions(UnLeaf_Service PRIVATE UNLEAF_PERF_TRACE)
+    message(STATUS "UNLEAF_PERF_TRACE: ON — measurement trace enabled (not for release)")
 endif()
 
 # =============================================================================

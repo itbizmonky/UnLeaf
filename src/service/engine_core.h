@@ -6,6 +6,7 @@
 #include "../common/config.h"
 #include "../common/logger.h"
 #include "process_monitor.h"
+#include "perf_trace.h"
 #include "../common/registry_manager.h"
 #include "../engine/engine_logic.h"
 #include <tlhelp32.h>
@@ -49,6 +50,11 @@ struct EnforcementRequest {
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
+#ifdef UNLEAF_PERF_TRACE
+    // Measurement trace only: the times of the ETW event this request was built for (0 if not in a callback)
+    uint64_t perfEventFt = perf::tl_eventFt;
+    uint64_t perfRecvFt  = perf::tl_recvFt;
+#endif
 
     EnforcementRequest() : pid(0), type(EnforcementRequestType::ETW_PROCESS_START),
                            verifyStep(0), timerSeq(0), parentPid(0) {}

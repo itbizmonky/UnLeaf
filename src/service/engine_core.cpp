@@ -899,10 +899,12 @@ void EngineCore::ProcessEnforcementQueue() {
 // Dispatch a single enforcement request
 void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
     LOG_RACE(L"DISP-start pid=%lu tid=%lu type=%d", req.pid, GetCurrentThreadId(), (int)req.type);
+    PERF_ONLY(perf::ReqTypeScope perfReqType(static_cast<int>(req.type));)
     // ETW_PROCESS_START: new process detected — not yet in trackedProcesses_.
     // ApplyOptimization acquires trackedCs_ internally; call outside any lock.
     if (req.type == EnforcementRequestType::ETW_PROCESS_START) {
         if (stopRequested_.load()) return;
+        PERF_ONLY(perf::TrackBegin(req.pid, req.perfEventFt, req.perfRecvFt);)
         if (IsTrackedParent(req.parentPid)) {
             ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath);
         } else if (IsTargetName(req.imageName)) {
@@ -910,6 +912,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
         } else if (HasPathTargets()) {
             TryApplyByPath(req.pid, req.imageName);
         }
+        PERF_ONLY(perf::TrackEnd();)
         return;
     }
 
@@ -1010,6 +1013,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 tp.deferredTimer = nullptr;
 
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
+                PERF_ONLY(perf::Verify(req.pid, req.verifyStep, ecoQoSOn);)
 
                 if (!ecoQoSOn) {
                     // Clean - check if this is final verification
@@ -1327,9 +1331,11 @@ void EngineCore::HandleSafetyNetCheck() {
 // Triggered by CRITICAL drop detection or 30s backstop. Budget = scan count (not apply count).
 // lastScannedPid_ is monotonically increasing (std::max) to prevent permanent starvation.
 void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
+    PERF_ONLY(perf::ScanBegin(L"backstop");)
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     ScopedSnapshot scoped = MakeScopedSnapshot(snap);
+    PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
@@ -1384,6 +1390,7 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
     if (scanned < maxScan) {
         lastScannedPid_ = 0;
     }
+    PERF_ONLY(perf::ScanEnd(static_cast<size_t>(scanned));)
 }
 
 // §9.18 #4: Lightweight Toolhelp32 probe for ETW stall detection.
@@ -2126,6 +2133,9 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
             lastMemLogTime_ = now;
         }
     }
+
+    // Measurement trace only (UNLEAF_PERF_TRACE): thread CPU times, ETW events by id, delivery delays
+    PERF_ONLY(perf::Periodic(now, processMonitor_.GetLostEventCount());)
 }
 
 // === v6.0 Enhanced Pulse Enforcement with NtSetInformationProcess ===
@@ -2142,6 +2152,7 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
     LARGE_INTEGER qpcStart, qpcEnd, qpcFreq;
     QueryPerformanceCounter(&qpcStart);
     QueryPerformanceFrequency(&qpcFreq);
+    PERF_ONLY(perf::EnforceBegin();)
 
     // Step 1: Exit background mode (unconditional)
     SetPriorityClass(hProcess, PROCESS_MODE_BACKGROUND_END);
@@ -2187,6 +2198,7 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
         ecoQoSSuccess = r.ok;
         enforceError  = r.error;
     }
+    PERF_ONLY(perf::ProcessCleared(ecoQoSSuccess);)
 
     // Step 4: Set HIGH priority (unconditional - critical for OS resistance)
     // Even if EcoQoS control failed, priority helps prevent OS auto-EcoQoS
@@ -2194,7 +2206,10 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
 
     // Step 5: Thread throttling (INTENSIVE phase only)
     if (isIntensive) {
-        DisableThreadThrottling(pid, true);
+        PERF_ONLY(perf::WalkBegin();)
+        const int walkedThreads = DisableThreadThrottling(pid, true);
+        PERF_ONLY(perf::WalkEnd(walkedThreads);)
+        (void)walkedThreads;
     }
 
     // Error handling
@@ -2211,6 +2226,7 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
         while (elapsed32 > prevMax &&
                !enforceLatencyMaxUs_.compare_exchange_weak(prevMax, elapsed32, std::memory_order_relaxed)) {}
         enforceFailCount_.fetch_add(1, std::memory_order_relaxed);
+        PERF_ONLY(perf::EnforceEnd(pid, false);)
 
         return false;
     }
@@ -2232,6 +2248,7 @@ bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         lastEnforceTimeMs_.store(static_cast<uint64_t>(ms), std::memory_order_relaxed);
     }
+    PERF_ONLY(perf::EnforceEnd(pid, true);)
 
     return true;
 }
@@ -2766,10 +2783,12 @@ void EngineCore::UpdatePhase(DWORD pid, ULONGLONG now) {
 void EngineCore::InitialScanForDegradedMode() {
     // DEGRADED_ETW mode fallback: scan all processes
     // This is only called when ETW is unavailable
+    PERF_ONLY(perf::ScanBegin(L"degraded");)
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return;
 
     ScopedSnapshot scopedSnapshot = MakeScopedSnapshot(snapshot);
+    PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 
     std::set<std::wstring> localNameTargets;
     std::set<std::wstring> localPathTargets;
@@ -2785,9 +2804,11 @@ void EngineCore::InitialScanForDegradedMode() {
 
     PROCESSENTRY32W pe32;
     pe32.dwSize = sizeof(PROCESSENTRY32W);
+    PERF_ONLY(size_t perfProcesses = 0;)
 
     if (Process32FirstW(scopedSnapshot.get(), &pe32)) {
         do {
+            PERF_ONLY(++perfProcesses;)
             DWORD pid = pe32.th32ProcessID;
             const std::wstring name(pe32.szExeFile);
             DWORD parentPid = pe32.th32ParentProcessID;
@@ -2819,10 +2840,12 @@ void EngineCore::InitialScanForDegradedMode() {
             }
         } while (Process32NextW(scopedSnapshot.get(), &pe32));
     }
+    PERF_ONLY(perf::ScanEnd(perfProcesses);)
 }
 
 void EngineCore::InitialScan() {
     // Scan for existing target processes at startup
+    PERF_ONLY(perf::ScanBegin(L"full");)
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return;
 
@@ -2843,6 +2866,7 @@ void EngineCore::InitialScan() {
             processMap[pe32.th32ProcessID] = { pe32.szExeFile, pe32.th32ParentProcessID };
         } while (Process32NextW(scopedSnapshot.get(), &pe32));
     }
+    PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 
     // Collect descendants recursively.
     // Cycle guard: th32ParentProcessID is not validated by Toolhelp, so PID reuse can make
@@ -2877,6 +2901,7 @@ void EngineCore::InitialScan() {
         localPathFileNames = pathTargetFileNames_;
         pathTargetsActive  = !localPathTargets.empty();
     }
+    PERF_ONLY(perf::ScanMark(perf::kScanPrep);)
 
     // Phase A: name-based scan (unchanged behavior)
     for (const auto& [pid, info] : processMap) {
@@ -2889,7 +2914,9 @@ void EngineCore::InitialScan() {
 
             // Collect and optimize descendants
             std::vector<std::pair<DWORD, std::wstring>> descendants;
+            PERF_ONLY(perf::DescBegin();)
             collectDescendants(pid, descendants);
+            PERF_ONLY(perf::DescEnd();)
 
             for (const auto& [childPid, childName] : descendants) {
                 if (!IsTracked(childPid)) {
@@ -2925,7 +2952,9 @@ void EngineCore::InitialScan() {
 
                 // Collect and optimize descendants
                 std::vector<std::pair<DWORD, std::wstring>> descendants;
+                PERF_ONLY(perf::DescBegin();)
                 collectDescendants(pid, descendants);
+                PERF_ONLY(perf::DescEnd();)
                 for (const auto& [childPid, childName] : descendants) {
                     if (!IsTracked(childPid)) {
                         ApplyOptimization(childPid, childName, true, pid);
@@ -2934,6 +2963,7 @@ void EngineCore::InitialScan() {
             }
         }
     }
+    PERF_ONLY(perf::ScanEnd(processMap.size());)
 }
 
 bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isChild,
@@ -2960,6 +2990,7 @@ bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isC
     }
 
     ScopedHandle scopedHandle = MakeScopedHandle(hProcess);
+    PERF_ONLY(perf::Mark(perf::kOpen);)
 
     // Resolve full path: detect NT device paths from ETW and route appropriately
     auto isNtDevicePath = [](const std::wstring& p) {
@@ -2989,6 +3020,7 @@ bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isC
             LOG_DEBUG(diagBuf);
         }
     }
+    PERF_ONLY(perf::Mark(perf::kPath);)
 
     return ApplyOptimizationWithHandle(pid, name, isChild, parentPid,
                                         std::move(scopedHandle), resolvedPath);
@@ -3027,8 +3059,10 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
             LOG_DEBUG(diagBuf);
         }
     }
+    PERF_ONLY(perf::Mark(perf::kRegistry);)
 
     bool success = PulseEnforceV6(scopedHandle.get(), pid, true);
+    PERF_ONLY(perf::Mark(perf::kEnforce);)
 
     // Log the optimization with path
     wchar_t optBuf[512];
@@ -3059,6 +3093,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
             inJob = true;  // Already in parent's Job
         }
     }
+    PERF_ONLY(perf::Mark(perf::kJob);)
 
     // Create tracked process entry
     auto tracked = std::make_shared<TrackedProcess>();
@@ -3108,6 +3143,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
         }
     }
     // If SYNCHRONIZE fails, process exit will be detected by handle invalidation
+    PERF_ONLY(perf::Mark(perf::kWait);)
 
     // Add to tracked map
     // §9.02: Candidate selection only; all cleanup delegated to RemoveTrackedProcess().
@@ -3180,9 +3216,11 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
             SetEvent(hWakeupEvent_);
         }
     }
+    PERF_ONLY(perf::Mark(perf::kMap);)
 
     // Schedule deferred verification
     ScheduleDeferredVerification(pid, 1);
+    PERF_ONLY(perf::Mark(perf::kDeferred);)
 
     return success;
 }

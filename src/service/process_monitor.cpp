@@ -2,6 +2,7 @@
 
 #include "process_monitor.h"
 #include "../common/logger.h"
+#include "perf_trace.h"
 #include <tdh.h>
 
 // Fallback: EVENT_TRACE_TYPE_LOST_EVENT may not be defined in all SDK versions
@@ -320,6 +321,7 @@ void ProcessMonitor::ReclaimLocked() {
 }
 
 void ProcessMonitor::ConsumerThread() {
+    PERF_ONLY(perf::ConsumerScope perfConsumer;)
     // Setup trace logfile structure
     EVENT_TRACE_LOGFILEW logfile = {};
     logfile.LoggerName = const_cast<LPWSTR>(sessionName_.c_str());
@@ -376,6 +378,7 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
     // different points. Acquire pairs with the release store in Start()/Stop().
     ProcessMonitor* self = instance_.load(std::memory_order_acquire);
     if (!self) return;
+    PERF_ONLY(perf::OnEtwEvent(pEvent);)
 
     // Once Stop() has set stopRequested_, any events delivered by ETW during
     // the ProcessTrace drain phase are ignored, so no further callback side
