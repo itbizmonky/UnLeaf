@@ -372,6 +372,22 @@ private:
                                  std::vector<HANDLE>& timersToDelete,
                                  std::vector<DeferredVerifyContext*>& ctxToDelete);
 
+    // The thread-level check of a priority change: the thread's EcoQoS off if it is on (no priority
+    // change). Nothing when the state cannot be read here (threadQosQueryable_). recheck: counted as
+    // found by a re-check.
+    void CheckThreadOnPriorityChange(DWORD pid, DWORD tid, bool recheck);
+
+    // Adds (pid, tid) to the re-checks after a lowered priority (control thread)
+    void AddPriorityRecheck(DWORD pid, DWORD tid, ULONGLONG now);
+
+    // One round of the re-checks when its tick is due, or the rest of an unfinished round (control
+    // thread, every pass of the control loop whatever woke it)
+    void ProcessPriorityRechecks();
+
+    // The thread-level rescue of the safety net: the threads of the next tracked processes
+    // (kRescueProcessesPerSafetyNet), EcoQoS off where it is on (control thread)
+    void RescueThreadThrottling();
+
     // Start persistent enforcement timer
     void StartPersistentTimer(DWORD pid);
 
@@ -714,6 +730,30 @@ private:
     // Priority change checks (Stats line "prio")
     std::atomic<uint64_t> prioEvents_{0};    // priority change requests checked (tracked processes)
     std::atomic<uint64_t> prioOn_{0};        // ... that found process-level EcoQoS ON
+    std::atomic<uint64_t> prioThreadCleared_{0};  // threads whose EcoQoS was cleared (events, re-checks)
+    std::atomic<uint64_t> prioQueryFailed_{0};    // thread states that could not be read (nothing written)
+    std::atomic<uint64_t> prioSetFailed_{0};      // threads whose EcoQoS could not be cleared
+    std::atomic<uint64_t> prioRechecks_{0};       // re-check entries checked
+    std::atomic<uint64_t> prioRecheckFound_{0};   // EcoQoS found ON by a re-check (process or thread)
+    std::atomic<uint64_t> prioRecheckDropped_{0}; // entries dropped for the list's size limit
+    std::atomic<uint64_t> prioRescued_{0};        // threads whose EcoQoS the rescue cleared
+
+    // Whether a thread's power throttling can be read here (CanQueryThreadThrottling at Start()).
+    // When not, thread-level EcoQoS is cleared only by the enforcement, as before.
+    bool threadQosQueryable_ = false;
+
+    // Re-checks after a lowered priority (engine_logic::PriorityRecheck). Control thread only.
+    std::vector<engine_logic::PriorityRecheck> priorityRechecks_;
+    ULONGLONG nextRecheckTickMs_ = 0;      // when the next round is due
+    bool      recheckRoundUnfinished_ = false;  // a round stopped at the enforcement limit
+    size_t    recheckCursor_ = 0;          // the next entry of the unfinished round
+    ULONGLONG recheckRoundMs_ = 0;         // when the current round started
+    // Processes checked in the current round: pid, and whether it was enforced (its threads too)
+    std::vector<std::pair<DWORD, bool>> recheckCheckedPids_;
+
+    // Thread-level rescue: the last pid of the previous batch
+    DWORD rescueLastPid_ = 0;
+    static constexpr size_t kRescueProcessesPerSafetyNet = 8;
 
     // Enforcement telemetry counters
     std::atomic<uint32_t> enforceCount_{0};

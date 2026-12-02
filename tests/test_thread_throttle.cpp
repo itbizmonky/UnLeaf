@@ -6,7 +6,11 @@
 #include <vector>
 #include "service/thread_throttle.h"
 
+using unleaf::CanQueryThreadThrottling;
+using unleaf::ClearThreadThrottlingForProcessIfOn;
+using unleaf::ClearThreadThrottlingIfOn;
 using unleaf::DisableThreadThrottlingForProcess;
+using unleaf::ThreadQosCheck;
 using unleaf::ThreadWalkMethod;
 using unleaf::ThreadWalkMode;
 
@@ -134,4 +138,103 @@ TEST_F(ThreadThrottleTest, NoProcessIsNoError) {
     const auto missing = DisableThreadThrottlingForProcess(0xFFFFFFF1u, true);
     EXPECT_EQ(missing.threads, 0);
     EXPECT_EQ(missing.method, ThreadWalkMethod::Toolhelp);
+}
+
+// ============================================================
+// Clearing thread-level EcoQoS only where it is on (priority change checks, rescue)
+// ============================================================
+
+namespace {
+
+THREAD_POWER_THROTTLING_STATE ReadThreadQos(HANDLE h) {
+    THREAD_POWER_THROTTLING_STATE s{};
+    s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    GetThreadInformation(h, ThreadPowerThrottling, &s, sizeof(s));
+    return s;
+}
+
+void LeaveThreadQosToSystem(HANDLE h) {   // ControlMask 0
+    THREAD_POWER_THROTTLING_STATE s{};
+    s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    ASSERT_TRUE(SetThreadInformation(h, ThreadPowerThrottling, &s, sizeof(s)));
+}
+
+}  // namespace
+
+TEST(ThreadQosClearTest, QueryIsAvailableWhereThreadPowerThrottlingIs) {
+    if (!ThreadEcoQoSSupported()) GTEST_SKIP() << "no thread power throttling on this Windows";
+    EXPECT_TRUE(CanQueryThreadThrottling());
+}
+
+TEST(ThreadQosClearTest, ClearsAThreadWithEcoQoSAndKeepsItsPriority) {
+    if (!ThreadEcoQoSSupported()) GTEST_SKIP() << "no thread power throttling on this Windows";
+    Waiters w(1);
+    ASSERT_EQ(w.Threads().size(), 1u);
+    HANDLE h = w.Threads()[0];
+    ASSERT_TRUE(SetThreadPriority(h, THREAD_PRIORITY_LOWEST));
+    SetThreadEcoQoS(h, true);
+
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), GetThreadId(h)), ThreadQosCheck::Cleared);
+    EXPECT_TRUE(ThreadEcoQoSExplicitlyOff(h));
+    EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_LOWEST);
+
+    // Already off: nothing to do
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), GetThreadId(h)), ThreadQosCheck::NotOn);
+}
+
+// A thread left to the system (ControlMask 0) is not turned into an explicit setting
+TEST(ThreadQosClearTest, AThreadLeftToTheSystemIsNotWritten) {
+    if (!ThreadEcoQoSSupported()) GTEST_SKIP() << "no thread power throttling on this Windows";
+    Waiters w(1);
+    HANDLE h = w.Threads()[0];
+    LeaveThreadQosToSystem(h);
+
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), GetThreadId(h)), ThreadQosCheck::NotOn);
+    EXPECT_EQ(ReadThreadQos(h).ControlMask, 0u);
+}
+
+// A thread of another process (or no thread) is not touched, and a failure on one thread does not
+// keep the next one from being cleared
+TEST(ThreadQosClearTest, AnotherProcessOrNoThreadIsNotTouchedAndTheNextIsStillCleared) {
+    if (!ThreadEcoQoSSupported()) GTEST_SKIP() << "no thread power throttling on this Windows";
+    Waiters w(1);
+    HANDLE h = w.Threads()[0];
+    SetThreadEcoQoS(h, true);
+
+    // The thread exists, but not in process 4
+    EXPECT_EQ(ClearThreadThrottlingIfOn(4, GetThreadId(h)), ThreadQosCheck::NoThread);
+    EXPECT_FALSE(ThreadEcoQoSExplicitlyOff(h));
+    // Thread ids are multiples of 4: this one never exists
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), 0xFFFFFFF1u), ThreadQosCheck::NoThread);
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), 0), ThreadQosCheck::NoThread);
+
+    EXPECT_EQ(ClearThreadThrottlingIfOn(GetCurrentProcessId(), GetThreadId(h)), ThreadQosCheck::Cleared);
+    EXPECT_TRUE(ThreadEcoQoSExplicitlyOff(h));
+}
+
+// The rescue clears only the threads with EcoQoS on, and changes no priority
+TEST(ThreadQosClearTest, ProcessWalkClearsOnlyTheThreadsWithEcoQoS) {
+    if (!ThreadEcoQoSSupported()) GTEST_SKIP() << "no thread power throttling on this Windows";
+    Waiters on(4), system(3);
+    ASSERT_EQ(on.Threads().size(), 4u);
+    ASSERT_EQ(system.Threads().size(), 3u);
+    for (HANDLE h : on.Threads()) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); SetThreadEcoQoS(h, true); }
+    for (HANDLE h : system.Threads()) LeaveThreadQosToSystem(h);
+
+    const auto r = ClearThreadThrottlingForProcessIfOn(GetCurrentProcessId());
+
+    EXPECT_TRUE(r.walked);
+    EXPECT_GE(r.threads, 8);    // the 7 waiters and at least this thread
+    EXPECT_GE(r.cleared, 4);
+    EXPECT_EQ(r.queryFailed, 0);
+    for (HANDLE h : on.Threads()) {
+        EXPECT_TRUE(ThreadEcoQoSExplicitlyOff(h));
+        EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    for (HANDLE h : system.Threads()) EXPECT_EQ(ReadThreadQos(h).ControlMask, 0u);
+}
+
+TEST(ThreadQosClearTest, ProcessWalkOfNoProcessDoesNothing) {
+    EXPECT_FALSE(ClearThreadThrottlingForProcessIfOn(0).walked);
+    EXPECT_FALSE(ClearThreadThrottlingForProcessIfOn(0xFFFFFFF1u).walked);
 }

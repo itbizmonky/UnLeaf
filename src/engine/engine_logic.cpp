@@ -336,6 +336,60 @@ bool IsPriorityLowered(uint32_t oldPriority, uint32_t newPriority) noexcept {
     return newPriority < oldPriority;
 }
 
+size_t MergePriorityRecheck(std::vector<PriorityRecheck>& list, uint32_t pid, uint32_t tid,
+                            uint64_t nowMs, uint64_t windowMs, size_t maxEntries) {
+    const uint64_t endMs = nowMs + windowMs;
+    for (auto& e : list) {
+        if (e.pid == pid && e.tid == tid) {
+            if (endMs > e.endMs) e.endMs = endMs;
+            return kNoEntryDropped;
+        }
+    }
+    size_t dropped = kNoEntryDropped;
+    if (maxEntries == 0) return kNoEntryDropped;
+    if (list.size() >= maxEntries) {
+        dropped = 0;
+        for (size_t i = 1; i < list.size(); ++i) {
+            if (list[i].endMs < list[dropped].endMs) dropped = i;
+        }
+        list.erase(list.begin() + static_cast<std::ptrdiff_t>(dropped));
+    }
+    list.push_back({ pid, tid, endMs });
+    return dropped;
+}
+
+uint32_t PriorityRecheckWaitMs(bool listEmpty, bool roundUnfinished, uint64_t nowMs,
+                               uint64_t nextTickMs) noexcept {
+    if (roundUnfinished) return 0;
+    if (listEmpty) return kWaitForever;
+    if (nowMs >= nextTickMs) return 0;
+    const uint64_t wait = nextTickMs - nowMs;
+    return wait >= kWaitForever ? kWaitForever - 1 : static_cast<uint32_t>(wait);
+}
+
+size_t PruneExpiredPriorityRechecks(std::vector<PriorityRecheck>& list, uint64_t tickMs) {
+    const size_t before = list.size();
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [tickMs](const PriorityRecheck& e) { return e.endMs <= tickMs; }),
+               list.end());
+    return before - list.size();
+}
+
+std::vector<uint32_t> NextRescueBatch(const std::vector<uint32_t>& sortedPids, uint32_t lastPid,
+                                      size_t count) {
+    std::vector<uint32_t> out;
+    if (sortedPids.empty() || count == 0) return out;
+    const size_t n = sortedPids.size();
+    const size_t take = count < n ? count : n;
+    size_t start = static_cast<size_t>(
+        std::upper_bound(sortedPids.begin(), sortedPids.end(), lastPid) - sortedPids.begin());
+    out.reserve(take);
+    for (size_t i = 0; i < take; ++i) {
+        out.push_back(sortedPids[(start + i) % n]);
+    }
+    return out;
+}
+
 void DedupNonCritical(const NonCriticalItem* items, size_t count,
                       std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
                       std::pmr::memory_resource* scratch) {

@@ -365,6 +365,17 @@ void EngineCore::Start() {
     startTime_ = now;
     ResetEvent(stopEvent_);
 
+    // Thread-level EcoQoS: read before writing, so only where a thread's state can be read
+    threadQosQueryable_ = CanQueryThreadThrottling();
+    if (!threadQosQueryable_) {
+        LOG_INFO(L"[THREAD_QOS] thread power throttling query unavailable, thread-level clearing limited to enforcement");
+    }
+    priorityRechecks_.clear();
+    recheckRoundUnfinished_ = false;
+    recheckCursor_ = 0;
+    recheckCheckedPids_.clear();
+    rescueLastPid_ = 0;
+
     // Start ETW with both process and thread callbacks
     bool etwStarted = processMonitor_.Start(
         [this](DWORD pid, DWORD parentPid, const std::wstring& imageName,
@@ -695,7 +706,12 @@ void EngineCore::EngineControlLoop() {
     static thread_local uint32_t spinCount = 0;
 
     while (!stopRequested_.load()) {
-        DWORD waitResult = WaitForMultipleObjects(WAIT_COUNT, waitHandles, FALSE, INFINITE);
+        // The re-checks after a lowered priority set the wait (INFINITE when there are none): no
+        // timer or handle of their own
+        const DWORD waitMs = engine_logic::PriorityRecheckWaitMs(
+            priorityRechecks_.empty(), recheckRoundUnfinished_, GetTickCount64(), nextRecheckTickMs_);
+        DWORD waitResult = WaitForMultipleObjects(WAIT_COUNT, waitHandles, FALSE,
+                                                  waitMs == engine_logic::kWaitForever ? INFINITE : waitMs);
 
         if (waitResult == WAIT_OBJECT_0 + WAIT_STOP)
             break;
@@ -756,8 +772,13 @@ void EngineCore::EngineControlLoop() {
                 break;
 
             default:
+                // WAIT_TIMEOUT: a re-check round is due (handled below)
                 break;
         }
+
+        // The re-checks after a lowered priority, on every pass whatever woke the loop: a busy queue
+        // that keeps signalling never holds them back
+        ProcessPriorityRechecks();
 
         // Process debounced config change
         if (configChangePending_ && now - lastConfigCheckTime_ >= CONFIG_DEBOUNCE_MS) {
@@ -999,8 +1020,14 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             prioEvents_.fetch_add(1, std::memory_order_relaxed);
             if (ecoQoSOn) {
                 prioOn_.fetch_add(1, std::memory_order_relaxed);
+                // The enforcement clears the EcoQoS of every thread of the process too
                 EnforceOnPriorityChange(tp, req.pid, now, L"priority change", timersToDelete, ctxToDelete);
+            } else {
+                CheckThreadOnPriorityChange(req.pid, req.tid, false);
             }
+            // Whatever was found: EcoQoS may come a little later, or on the other level right after
+            // one was cleared. Both levels are checked again for a while.
+            AddPriorityRecheck(req.pid, req.tid, now);
             tp.lastCheckTime = now;
             // STABLE / PERSISTENT: this is a check of the state as the thread event checks are (a
             // waiting re-check of a thread start stays, and reads the state again when it comes)
@@ -1313,6 +1340,10 @@ void EngineCore::HandleSafetyNetCheck() {
             }
         }
     }
+
+    // Thread-level EcoQoS that no priority change pointed to (an event lost, or EcoQoS put on a
+    // thread without lowering its priority)
+    RescueThreadThrottling();
 
     if (pidsToCheck.empty() && policyRetries.empty()) return;
 
@@ -1753,6 +1784,150 @@ void EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLON
             tp.lastViolationTime = now;
             break;
         }
+    }
+}
+
+// The thread-level check of a priority change (trackedCs_ may be held)
+void EngineCore::CheckThreadOnPriorityChange(DWORD pid, DWORD tid, bool recheck) {
+    if (!threadQosQueryable_ || tid == 0) return;
+    switch (ClearThreadThrottlingIfOn(pid, tid)) {
+        case ThreadQosCheck::Cleared:
+            prioThreadCleared_.fetch_add(1, std::memory_order_relaxed);
+            if (recheck) prioRecheckFound_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case ThreadQosCheck::QueryFailed:
+            prioQueryFailed_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case ThreadQosCheck::SetFailed:
+            prioSetFailed_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+    }
+}
+
+// Adds (pid, tid) to the re-checks (control thread)
+void EngineCore::AddPriorityRecheck(DWORD pid, DWORD tid, ULONGLONG now) {
+    if (priorityRechecks_.empty() && !recheckRoundUnfinished_) {
+        nextRecheckTickMs_ = now + engine_logic::kPriorityRecheckTickMs;
+    }
+    const size_t dropped = engine_logic::MergePriorityRecheck(
+        priorityRechecks_, pid, tid, now, engine_logic::kPriorityRecheckWindowMs,
+        engine_logic::kPriorityRecheckMaxEntries);
+    if (dropped != engine_logic::kNoEntryDropped) {
+        prioRecheckDropped_.fetch_add(1, std::memory_order_relaxed);
+        // An unfinished round goes on from the same entry
+        if (recheckRoundUnfinished_ && dropped < recheckCursor_) --recheckCursor_;
+    }
+}
+
+// One round of the re-checks (control thread)
+void EngineCore::ProcessPriorityRechecks() {
+    ULONGLONG now = GetTickCount64();
+    if (!recheckRoundUnfinished_) {
+        if (priorityRechecks_.empty() || now < nextRecheckTickMs_) return;
+        recheckRoundUnfinished_ = true;
+        recheckCursor_ = 0;
+        recheckRoundMs_ = now;
+        recheckCheckedPids_.clear();
+    }
+
+    std::vector<HANDLE>               timersToDelete;
+    std::vector<DeferredVerifyContext*> ctxToDelete;
+    uint32_t enforced = 0;
+    bool stoppedAtLimit = false;
+    {
+        CSLockGuard lock(trackedCs_);
+        while (recheckCursor_ < priorityRechecks_.size()) {
+            if (stopRequested_.load()) break;
+            engine_logic::PriorityRecheck& e = priorityRechecks_[recheckCursor_];
+            auto it = trackedProcesses_.find(e.pid);
+            if (it == trackedProcesses_.end() || !it->second->processHandle.get()) {
+                e.endMs = 0;   // no longer tracked: removed at the end of the round, unchecked
+                ++recheckCursor_;
+                continue;
+            }
+            TrackedProcess& tp = *it->second;
+
+            // The process level: once per process in a round, read again (not from the cache)
+            bool processEnforced = false;
+            bool processChecked = false;
+            for (const auto& c : recheckCheckedPids_) {
+                if (c.first == e.pid) { processChecked = true; processEnforced = c.second; break; }
+            }
+            if (!processChecked) {
+                tp.ecoQosCached = false;
+                const ProcessPhase phaseBefore = tp.phase;
+                const bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
+                if (ecoQoSOn && enforced >= engine_logic::kPriorityRecheckMaxEnforcePerTick) {
+                    stoppedAtLimit = true;   // this entry and the rest: the next round, after the queue
+                    break;
+                }
+                prioRechecks_.fetch_add(1, std::memory_order_relaxed);
+                if (ecoQoSOn) {
+                    prioOn_.fetch_add(1, std::memory_order_relaxed);
+                    prioRecheckFound_.fetch_add(1, std::memory_order_relaxed);
+                    EnforceOnPriorityChange(tp, e.pid, now, L"priority change re-check",
+                                            timersToDelete, ctxToDelete);
+                    ++enforced;
+                    processEnforced = true;
+                }
+                tp.lastCheckTime = now;
+                // Thread start requests queued before this read are covered by it. The rate limit of
+                // the thread start checks is left alone: rounds come every 100 ms, and would keep
+                // putting those checks off to their re-check timers.
+                if (phaseBefore != ProcessPhase::AGGRESSIVE) {
+                    tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;
+                }
+                recheckCheckedPids_.emplace_back(e.pid, processEnforced);
+            } else {
+                prioRechecks_.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            // The thread level: unless the enforcement just cleared every thread of the process
+            if (!processEnforced) {
+                CheckThreadOnPriorityChange(e.pid, e.tid, true);
+            }
+            ++recheckCursor_;
+        }
+    }
+
+    if (!stoppedAtLimit && recheckCursor_ >= priorityRechecks_.size()) {
+        // Every entry was checked in this round: the ones whose end has come had their last check
+        engine_logic::PruneExpiredPriorityRechecks(priorityRechecks_, recheckRoundMs_);
+        recheckRoundUnfinished_ = false;
+        recheckCursor_ = 0;
+        nextRecheckTickMs_ = recheckRoundMs_ + engine_logic::kPriorityRecheckTickMs;
+    }
+
+    for (size_t i = 0; i < timersToDelete.size(); ++i) {
+        if (!DeleteTimerQueueTimer(timerQueue_, timersToDelete[i], INVALID_HANDLE_VALUE)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) { shutdownWarnings_.fetch_add(1); }
+        }
+        delete ctxToDelete[i];
+    }
+}
+
+// The thread-level rescue of the safety net (control thread)
+void EngineCore::RescueThreadThrottling() {
+    if (!threadQosQueryable_) return;
+    CSLockGuard lock(trackedCs_);
+    std::vector<uint32_t> pids;
+    pids.reserve(trackedProcesses_.size());
+    for (const auto& [pid, tp] : trackedProcesses_) {   // std::map: ascending pids
+        if (tp->processHandle.get()) pids.push_back(pid);
+    }
+    const std::vector<uint32_t> batch =
+        engine_logic::NextRescueBatch(pids, rescueLastPid_, kRescueProcessesPerSafetyNet);
+    // Under the lock: the tracked process's handle keeps its pid from being reused meanwhile
+    for (uint32_t pid : batch) {
+        if (stopRequested_.load()) break;
+        const ThreadRescueResult r = ClearThreadThrottlingForProcessIfOn(pid);
+        prioRescued_.fetch_add(static_cast<uint64_t>(r.cleared), std::memory_order_relaxed);
+        prioQueryFailed_.fetch_add(static_cast<uint64_t>(r.queryFailed), std::memory_order_relaxed);
+        prioSetFailed_.fetch_add(static_cast<uint64_t>(r.setFailed), std::memory_order_relaxed);
+        rescueLastPid_ = pid;
     }
 }
 
@@ -2233,11 +2408,21 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         }
         // The checks of priority changes (cumulative), in every phase: also while all are STABLE
         if (count > 0) {
-            wchar_t prioBuf[192];
-            swprintf_s(prioBuf, L"Stats: prio(ev:%llu on:%llu dedup:%u)",
+            wchar_t prioBuf[320];
+            swprintf_s(prioBuf,
+                       L"Stats: prio(ev:%llu on:%llu thr:%llu noq:%llu setf:%llu re:%llu reOn:%llu "
+                       L"drop:%llu rescue:%llu dedup:%u list:%zu)",
                        prioEvents_.load(std::memory_order_relaxed),
                        prioOn_.load(std::memory_order_relaxed),
-                       prioDeduped_.load(std::memory_order_relaxed));
+                       prioThreadCleared_.load(std::memory_order_relaxed),
+                       prioQueryFailed_.load(std::memory_order_relaxed),
+                       prioSetFailed_.load(std::memory_order_relaxed),
+                       prioRechecks_.load(std::memory_order_relaxed),
+                       prioRecheckFound_.load(std::memory_order_relaxed),
+                       prioRecheckDropped_.load(std::memory_order_relaxed),
+                       prioRescued_.load(std::memory_order_relaxed),
+                       prioDeduped_.load(std::memory_order_relaxed),
+                       priorityRechecks_.size());
             LOG_DEBUG(prioBuf);
         }
         lastStatsLogTime_ = now;

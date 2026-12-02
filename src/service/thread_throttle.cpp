@@ -102,6 +102,26 @@ int WalkToolhelp(DWORD pid, bool aggressive) {
     return handled;
 }
 
+// Reads the thread's power throttling and clears EcoQoS only when it is on
+ThreadQosCheck ClearIfOn(HANDLE hThread) {
+    UnleafThreadThrottleState state{};
+    state.Version = UNLEAF_THREAD_THROTTLE_VERSION;
+    if (!GetThreadInformation(hThread, static_cast<THREAD_INFORMATION_CLASS>(UNLEAF_THREAD_POWER_THROTTLING),
+                              &state, sizeof(state))) {
+        return ThreadQosCheck::QueryFailed;
+    }
+    if ((state.StateMask & UNLEAF_THREAD_THROTTLE_EXECUTION_SPEED) == 0) {
+        return ThreadQosCheck::NotOn;
+    }
+    UnleafThreadThrottleState off{};
+    off.Version = UNLEAF_THREAD_THROTTLE_VERSION;
+    off.ControlMask = UNLEAF_THREAD_THROTTLE_EXECUTION_SPEED;
+    off.StateMask = 0;
+    return SetThreadInformation(hThread, static_cast<THREAD_INFORMATION_CLASS>(UNLEAF_THREAD_POWER_THROTTLING),
+                                &off, sizeof(off))
+        ? ThreadQosCheck::Cleared : ThreadQosCheck::SetFailed;
+}
+
 } // namespace
 
 ThreadWalkResult DisableThreadThrottlingForProcess(DWORD pid, bool aggressive, ThreadWalkMode mode) {
@@ -119,6 +139,58 @@ ThreadWalkResult DisableThreadThrottlingForProcess(DWORD pid, bool aggressive, T
     result.threads = WalkToolhelp(pid, aggressive);
     result.method = ThreadWalkMethod::Toolhelp;
     return result;
+}
+
+ThreadQosCheck ClearThreadThrottlingIfOn(DWORD pid, DWORD tid) {
+    if (pid == 0 || tid == 0) return ThreadQosCheck::NoThread;
+    HANDLE hThread = OpenThread(kThreadAccess, FALSE, tid);
+    if (!hThread) return ThreadQosCheck::NoThread;
+    ThreadQosCheck r = ThreadQosCheck::NoThread;
+    if (GetProcessIdOfThread(hThread) == pid) {
+        r = ClearIfOn(hThread);
+    }
+    CloseHandle(hThread);
+    return r;
+}
+
+ThreadRescueResult ClearThreadThrottlingForProcessIfOn(DWORD pid) {
+    ThreadRescueResult result;
+    if (pid == 0) return result;
+    const NtGetNextThreadFn next = NtGetNextThreadOrNull();
+    if (!next) return result;
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!hProcess) return result;
+
+    HANDLE current = nullptr;
+    for (;;) {
+        HANDLE hThread = nullptr;
+        const LONG status = next(hProcess, current, kThreadAccess, 0, 0, &hThread);
+        if (current) CloseHandle(current);
+        current = nullptr;
+        if (status == kStatusNoMoreEntries) { result.walked = true; break; }
+        if (status < 0 || !hThread) break;   // stops here; the next rescue round comes back to it
+        ++result.threads;
+        switch (ClearIfOn(hThread)) {
+            case ThreadQosCheck::Cleared:     ++result.cleared; break;
+            case ThreadQosCheck::QueryFailed: ++result.queryFailed; break;
+            case ThreadQosCheck::SetFailed:   ++result.setFailed; break;
+            default: break;
+        }
+        current = hThread;
+    }
+    CloseHandle(hProcess);
+    return result;
+}
+
+bool CanQueryThreadThrottling() {
+    HANDLE hThread = OpenThread(kThreadAccess, FALSE, GetCurrentThreadId());
+    if (!hThread) return false;
+    UnleafThreadThrottleState state{};
+    state.Version = UNLEAF_THREAD_THROTTLE_VERSION;
+    const bool ok = GetThreadInformation(hThread, static_cast<THREAD_INFORMATION_CLASS>(UNLEAF_THREAD_POWER_THROTTLING),
+                                         &state, sizeof(state)) != FALSE;
+    CloseHandle(hThread);
+    return ok;
 }
 
 } // namespace unleaf

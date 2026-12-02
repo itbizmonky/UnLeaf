@@ -1181,3 +1181,95 @@ TEST(IsPriorityLoweredTest, OnlyALowerNewPriority) {
     EXPECT_FALSE(IsPriorityLowered(8, 8));
     EXPECT_FALSE(IsPriorityLowered(4, 13));
 }
+
+// ============================================================
+// Re-checks after a lowered priority
+// ============================================================
+
+namespace {
+using engine_logic::kNoEntryDropped;
+using engine_logic::kWaitForever;
+using engine_logic::MergePriorityRecheck;
+using engine_logic::NextRescueBatch;
+using engine_logic::PriorityRecheck;
+using engine_logic::PriorityRecheckWaitMs;
+using engine_logic::PruneExpiredPriorityRechecks;
+}  // namespace
+
+TEST(PriorityRecheckTest, AddsANewEntryAndOnlyExtendsAnExistingOne) {
+    std::vector<PriorityRecheck> list;
+    EXPECT_EQ(MergePriorityRecheck(list, 8, 100, 1000, 1200, 1024), kNoEntryDropped);
+    EXPECT_EQ(MergePriorityRecheck(list, 8, 104, 1050, 1200, 1024), kNoEntryDropped);
+    ASSERT_EQ(list.size(), 2u);
+    EXPECT_EQ(list[0].endMs, 2200u);
+
+    EXPECT_EQ(MergePriorityRecheck(list, 8, 100, 1500, 1200, 1024), kNoEntryDropped);
+    ASSERT_EQ(list.size(), 2u);
+    EXPECT_EQ(list[0].endMs, 2700u);   // extended, not added
+
+    // An older time never shortens it
+    MergePriorityRecheck(list, 8, 100, 1100, 1200, 1024);
+    EXPECT_EQ(list[0].endMs, 2700u);
+}
+
+TEST(PriorityRecheckTest, AFullListDropsTheEntryWithTheNearestEnd) {
+    std::vector<PriorityRecheck> list;
+    MergePriorityRecheck(list, 8, 1, 3000, 1200, 3);
+    MergePriorityRecheck(list, 8, 2, 1000, 1200, 3);   // the nearest end
+    MergePriorityRecheck(list, 8, 3, 2000, 1200, 3);
+    EXPECT_EQ(MergePriorityRecheck(list, 8, 4, 4000, 1200, 3), 1u);
+    ASSERT_EQ(list.size(), 3u);
+    EXPECT_EQ(list[0].tid, 1u);
+    EXPECT_EQ(list[1].tid, 3u);
+    EXPECT_EQ(list[2].tid, 4u);
+}
+
+TEST(PriorityRecheckTest, WaitOfTheControlLoop) {
+    EXPECT_EQ(PriorityRecheckWaitMs(true, false, 1000, 0), kWaitForever);   // nothing to re-check
+    EXPECT_EQ(PriorityRecheckWaitMs(false, false, 1000, 1100), 100u);      // before the tick
+    EXPECT_EQ(PriorityRecheckWaitMs(false, false, 1100, 1100), 0u);        // at the tick
+    EXPECT_EQ(PriorityRecheckWaitMs(false, false, 1250, 1100), 0u);        // past it
+    EXPECT_EQ(PriorityRecheckWaitMs(false, true, 1000, 5000), 0u);         // an unfinished round
+    EXPECT_EQ(PriorityRecheckWaitMs(true, true, 1000, 5000), 0u);
+}
+
+// The round after the end of an entry is its last check, also when the end falls between two ticks
+TEST(PriorityRecheckTest, AnEntryIsRemovedAfterTheRoundThatPassesItsEnd) {
+    std::vector<PriorityRecheck> list{ {8, 1, 1230}, {8, 2, 1300}, {8, 3, 0}, {8, 4, 5000} };
+    EXPECT_EQ(PruneExpiredPriorityRechecks(list, 1200), 1u);   // only the one marked 0
+    ASSERT_EQ(list.size(), 3u);
+    EXPECT_EQ(PruneExpiredPriorityRechecks(list, 1300), 2u);   // 1230 (checked at 1300) and 1300
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_EQ(list[0].tid, 4u);
+}
+
+// ============================================================
+// NextRescueBatch
+// ============================================================
+
+TEST(NextRescueBatchTest, TakesTheNextPidsInOrderAndWraps) {
+    const std::vector<uint32_t> pids{ 4, 8, 12, 16, 20 };
+    EXPECT_EQ(NextRescueBatch(pids, 0, 2), (std::vector<uint32_t>{ 4, 8 }));
+    EXPECT_EQ(NextRescueBatch(pids, 8, 2), (std::vector<uint32_t>{ 12, 16 }));
+    EXPECT_EQ(NextRescueBatch(pids, 16, 2), (std::vector<uint32_t>{ 20, 4 }));
+    EXPECT_EQ(NextRescueBatch(pids, 20, 8), (std::vector<uint32_t>{ 4, 8, 12, 16, 20 }));   // each once
+    EXPECT_TRUE(NextRescueBatch({}, 0, 8).empty());
+}
+
+// Over ceil(N / count) calls every pid of a stable list comes once
+TEST(NextRescueBatchTest, ACycleCoversEveryPidInCeilNOverCountCalls) {
+    std::vector<uint32_t> pids;
+    for (uint32_t i = 1; i <= 19; ++i) pids.push_back(i * 4);
+    std::multiset<uint32_t> seen;
+    uint32_t last = 0;
+    for (int call = 0; call < 3; ++call) {   // ceil(19 / 8) = 3
+        for (uint32_t p : NextRescueBatch(pids, last, 8)) { seen.insert(p); last = p; }
+    }
+    for (uint32_t p : pids) EXPECT_GE(seen.count(p), 1u) << p;
+}
+
+// A pid that went away, or a new one, does not stop the walk
+TEST(NextRescueBatchTest, GoesOnWhenTheListChanges) {
+    EXPECT_EQ(NextRescueBatch({ 4, 12, 16 }, 8, 2), (std::vector<uint32_t>{ 12, 16 }));   // 8 is gone
+    EXPECT_EQ(NextRescueBatch({ 4, 8, 10, 12 }, 8, 2), (std::vector<uint32_t>{ 10, 12 }));
+}

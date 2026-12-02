@@ -294,6 +294,47 @@ bool ReadPriorityChange(const PriorityChangeLayout& layout, const uint8_t* data,
 // only raises priorities, so it never triggers itself.
 bool IsPriorityLowered(uint32_t oldPriority, uint32_t newPriority) noexcept;
 
+// --- Re-checks after a lowered priority ---
+// An application may put EcoQoS on a little after it lowers a priority, or put it on one level
+// (process, thread) right after UnLeaf cleared the other. For kPriorityRecheckWindowMs after the
+// last lowered priority of a thread, both levels are checked again every kPriorityRecheckTickMs
+// (all entries in one wakeup of the control loop: no wakeup per entry).
+struct PriorityRecheck {
+    uint32_t pid;
+    uint32_t tid;
+    uint64_t endMs;   // after its first tick at or after this time it is removed (0: remove now)
+};
+
+constexpr uint32_t kPriorityRecheckTickMs            = 100;
+constexpr uint32_t kPriorityRecheckWindowMs          = 1200;
+constexpr size_t   kPriorityRecheckMaxEntries        = 1024;
+constexpr uint32_t kPriorityRecheckMaxEnforcePerTick = 8;   // the rest waits for the next round
+constexpr uint32_t kWaitForever                      = 0xFFFFFFFFu;   // INFINITE
+constexpr size_t   kNoEntryDropped                   = static_cast<size_t>(-1);
+
+// Adds (pid, tid) ending at nowMs + windowMs, or, when it is there already, only moves its end
+// later. When the list is full (maxEntries), the entry with the nearest end is dropped first; its
+// index (before the drop) is returned, else kNoEntryDropped.
+size_t MergePriorityRecheck(std::vector<PriorityRecheck>& list, uint32_t pid, uint32_t tid,
+                            uint64_t nowMs, uint64_t windowMs, size_t maxEntries);
+
+// The control loop's wait for the re-checks (ms): kWaitForever when the list is empty and no round
+// is unfinished; 0 when a round is unfinished (enforcements left for the next round) or the tick is
+// due; else the time to the tick.
+uint32_t PriorityRecheckWaitMs(bool listEmpty, bool roundUnfinished, uint64_t nowMs,
+                               uint64_t nextTickMs) noexcept;
+
+// After a round that started at tickMs (every entry was checked in it): removes the entries whose
+// end is at or before tickMs, so the round after the end of an entry was its last check. Returns
+// how many were removed.
+size_t PruneExpiredPriorityRechecks(std::vector<PriorityRecheck>& list, uint64_t tickMs);
+
+// The thread-level rescue of the safety net: the next `count` pids after `lastPid` in ascending
+// order, wrapping to the smallest, each at most once (all of them when there are fewer). Over
+// ceil(N / count) calls every pid of a stable list of N comes once.
+std::vector<uint32_t> NextRescueBatch(const std::vector<uint32_t>& sortedPids, uint32_t lastPid,
+                                      size_t count);
+
 // The kinds of NON-CRITICAL requests (droppable, high frequency), for DedupNonCritical.
 enum class NonCriticalKind : uint8_t {
     ThreadStart,     // a thread start in a tracked process: one check per process is enough

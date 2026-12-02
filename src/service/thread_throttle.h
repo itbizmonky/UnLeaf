@@ -39,4 +39,40 @@ struct ThreadWalkResult {
 ThreadWalkResult DisableThreadThrottlingForProcess(DWORD pid, bool aggressive,
                                                    ThreadWalkMode mode = ThreadWalkMode::Auto);
 
+// --- Thread-level EcoQoS off only where it is on (no priority change) ---
+// These read a thread's power throttling first and write only when EcoQoS is on (EXECUTION_SPEED in
+// StateMask): ControlMask EXECUTION_SPEED, StateMask 0, as the enforcement does. A thread left to the
+// system (ControlMask 0) is never changed, and nothing is written when the state cannot be read.
+// Thread priorities are not changed (an application's lowered priority stays).
+
+enum class ThreadQosCheck {
+    NotOn,        // read: EcoQoS is not on; nothing written
+    Cleared,      // read: it was on; written off
+    QueryFailed,  // the state could not be read; nothing written
+    SetFailed,    // it was on, but writing failed
+    NoThread      // the thread could not be opened, or belongs to another process now
+};
+
+// One thread: `tid`, only if it still belongs to `pid` (thread ids are reused). The thread is opened
+// with THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION (reading needs the full query right; the
+// limited one fails on Windows 11 Build 26300).
+ThreadQosCheck ClearThreadThrottlingIfOn(DWORD pid, DWORD tid);
+
+struct ThreadRescueResult {
+    bool walked = false;   // the process's thread list could be walked
+    int threads = 0;       // threads looked at
+    int cleared = 0;
+    int queryFailed = 0;
+    int setFailed = 0;
+};
+
+// Every thread of process `pid`, from the process's own thread list (NtGetNextThread). No PC-wide
+// snapshot: when the list cannot be walked nothing is done. PRECONDITION: as for
+// DisableThreadThrottlingForProcess, the caller holds a handle to the process.
+ThreadRescueResult ClearThreadThrottlingForProcessIfOn(DWORD pid);
+
+// Whether a thread's power throttling can be read here: tried once on the calling thread, opened the
+// same way as above. False on a Windows without thread power throttling, or one that refuses the read.
+bool CanQueryThreadThrottling();
+
 } // namespace unleaf
