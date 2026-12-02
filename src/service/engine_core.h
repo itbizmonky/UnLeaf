@@ -48,6 +48,7 @@ struct EnforcementRequest {
     uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s (after the first enforcement of a new process: 1..6; after a violation during those, more steps at their remaining times); 0 = the re-check of a thread start event that came within the rate limit (kThreadEventRecheckStep)
     uint32_t timerSeq;       // For DEFERRED_VERIFICATION: sequence number of the timer that sent it
     uint64_t queueSeq = 0;   // The order it was queued in (EngineCore::enqueueSeq_; 1 from the first)
+    DWORD tid = 0;           // ETW_PRIORITY_CHANGE: the thread whose priority was lowered (0 = none)
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
@@ -687,8 +688,9 @@ private:
     std::atomic<uint32_t> persistentEnforceApplied_{0};
     std::atomic<uint32_t> persistentEnforceSkipped_{0};
 
-    // Queue deduplication counter
+    // Queue deduplication counters
     std::atomic<uint32_t> etwThreadDeduped_{0};
+    std::atomic<uint32_t> prioDeduped_{0};   // priority change requests merged (same PID and TID)
 
     // Enforcement telemetry counters
     std::atomic<uint32_t> enforceCount_{0};

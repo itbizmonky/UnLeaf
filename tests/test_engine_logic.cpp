@@ -1035,3 +1035,69 @@ TEST(CollectDescendantPidsTest, LongChainNeedsNoRecursion) {
     EXPECT_EQ(out.front(), 8u);
     EXPECT_EQ(out.back(), depth * 4 + 4);
 }
+
+// ============================================================
+// DedupNonCritical
+// ============================================================
+
+namespace {
+using engine_logic::DedupCounts;
+using engine_logic::DedupNonCritical;
+using engine_logic::KeptRequest;
+using engine_logic::NonCriticalItem;
+using engine_logic::NonCriticalKind;
+
+constexpr NonCriticalKind kThr = NonCriticalKind::ThreadStart;
+constexpr NonCriticalKind kPrio = NonCriticalKind::PriorityChange;
+
+std::vector<KeptRequest> Dedup(const std::vector<NonCriticalItem>& in, DedupCounts& counts) {
+    std::pmr::vector<KeptRequest> out;
+    DedupNonCritical(in.data(), in.size(), out, counts);
+    return std::vector<KeptRequest>(out.begin(), out.end());
+}
+}  // namespace
+
+// The kept request carries the latest number of its PID: a check that covers the first request may
+// not cover a later one. Keeping the first number (the former bug risk) fails this test.
+TEST(DedupNonCriticalTest, ThreadStartsOnePerPidWithTheLatestNumber) {
+    DedupCounts c;
+    const auto out = Dedup({ {kThr, 8, 0, 1}, {kThr, 12, 0, 2}, {kThr, 8, 0, 5}, {kThr, 8, 0, 3} }, c);
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].index, 0u);
+    EXPECT_EQ(out[0].seq, 5u);
+    EXPECT_EQ(out[1].index, 1u);
+    EXPECT_EQ(out[1].seq, 2u);
+    EXPECT_EQ(c.threadStartMerged, 2u);
+    EXPECT_EQ(c.priorityChangeMerged, 0u);
+}
+
+TEST(DedupNonCriticalTest, PriorityChangesOnePerPidAndTid) {
+    DedupCounts c;
+    const auto out = Dedup({ {kPrio, 8, 100, 1}, {kPrio, 8, 104, 2}, {kPrio, 8, 100, 3}, {kPrio, 12, 100, 4} }, c);
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].index, 0u);
+    EXPECT_EQ(out[0].seq, 3u);
+    EXPECT_EQ(out[1].index, 1u);
+    EXPECT_EQ(out[2].index, 3u);
+    EXPECT_EQ(c.priorityChangeMerged, 1u);
+    EXPECT_EQ(c.threadStartMerged, 0u);
+}
+
+TEST(DedupNonCriticalTest, TheTwoKindsAreNeverMergedAndTheOrderIsKept) {
+    DedupCounts c;
+    const auto out = Dedup({ {kPrio, 8, 100, 1}, {kThr, 8, 0, 2}, {kThr, 8, 0, 3}, {kPrio, 8, 100, 4} }, c);
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].index, 0u);   // the priority change came first
+    EXPECT_EQ(out[0].seq, 4u);
+    EXPECT_EQ(out[1].index, 1u);
+    EXPECT_EQ(out[1].seq, 3u);
+    EXPECT_EQ(c.threadStartMerged, 1u);
+    EXPECT_EQ(c.priorityChangeMerged, 1u);
+}
+
+TEST(DedupNonCriticalTest, EmptyInputClearsTheOutput) {
+    DedupCounts c;
+    std::pmr::vector<KeptRequest> out{ {7, 7} };
+    DedupNonCritical(nullptr, 0, out, c);
+    EXPECT_TRUE(out.empty());
+}

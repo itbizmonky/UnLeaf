@@ -282,4 +282,37 @@ std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t ro
     return out;
 }
 
+void DedupNonCritical(const NonCriticalItem* items, size_t count,
+                      std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
+                      std::pmr::memory_resource* scratch) {
+    out.clear();
+    if (!scratch) scratch = std::pmr::get_default_resource();
+    // key -> index in `out`. Ordered maps: a monotonic arena never gets back the memory a hash
+    // table's rehash would leave behind.
+    std::pmr::map<uint32_t, size_t> threadStarts(scratch);
+    std::pmr::map<uint64_t, size_t> priorityChanges(scratch);
+    for (size_t i = 0; i < count; ++i) {
+        const NonCriticalItem& it = items[i];
+        size_t* kept = nullptr;
+        bool inserted = false;
+        if (it.kind == NonCriticalKind::ThreadStart) {
+            auto r = threadStarts.try_emplace(it.pid, out.size());
+            kept = &r.first->second;
+            inserted = r.second;
+            if (!inserted) ++counts.threadStartMerged;
+        } else {
+            const uint64_t key = (static_cast<uint64_t>(it.pid) << 32) | it.tid;
+            auto r = priorityChanges.try_emplace(key, out.size());
+            kept = &r.first->second;
+            inserted = r.second;
+            if (!inserted) ++counts.priorityChangeMerged;
+        }
+        if (inserted) {
+            out.push_back({ i, it.seq });
+        } else if (it.seq > out[*kept].seq) {
+            out[*kept].seq = it.seq;
+        }
+    }
+}
+
 } // namespace engine_logic

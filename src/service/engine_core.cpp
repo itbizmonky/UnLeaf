@@ -869,24 +869,27 @@ void EngineCore::ProcessEnforcementQueue() {
     std::byte arenaBuf[8 * 1024];
     std::pmr::monotonic_buffer_resource arena(arenaBuf, sizeof(arenaBuf), &counting);
 
-    std::pmr::vector<EnforcementRequest> deduped(&arena);
-    std::pmr::map<DWORD, size_t> seenEtwPids(&arena);  // PID -> index in deduped
-    for (auto& req : nonCritical) {
-        // All items in nonCritical are ETW_THREAD_START; dedup by PID, keeping the latest queueSeq
-        // (a check that covers the first may not cover a later one: IsThreadEventCoveredByCheck)
-        auto seen = seenEtwPids.find(req.pid);
-        if (seen != seenEtwPids.end()) {
-            auto& kept = deduped[seen->second];
-            if (req.queueSeq > kept.queueSeq) kept.queueSeq = req.queueSeq;
-            etwThreadDeduped_.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        seenEtwPids.emplace(req.pid, deduped.size());
-        deduped.push_back(std::move(req));
+    // Thread starts: one per PID; priority changes: one per (PID, TID). Each kept request carries
+    // the latest queueSeq of its key (a check that covers the first may not cover a later one:
+    // IsThreadEventCoveredByCheck).
+    std::pmr::vector<engine_logic::NonCriticalItem> items(&arena);
+    items.reserve(nonCritical.size());
+    for (const auto& req : nonCritical) {
+        items.push_back({ req.type == EnforcementRequestType::ETW_THREAD_START
+                              ? engine_logic::NonCriticalKind::ThreadStart
+                              : engine_logic::NonCriticalKind::PriorityChange,
+                          req.pid, req.tid, req.queueSeq });
     }
+    std::pmr::vector<engine_logic::KeptRequest> kept(&arena);
+    engine_logic::DedupCounts merged;
+    engine_logic::DedupNonCritical(items.data(), items.size(), kept, merged, &arena);
+    etwThreadDeduped_.fetch_add(merged.threadStartMerged, std::memory_order_relaxed);
+    prioDeduped_.fetch_add(merged.priorityChangeMerged, std::memory_order_relaxed);
 
-    for (const auto& req : deduped) {
+    for (const auto& k : kept) {
         if (stopRequested_.load()) break;
+        EnforcementRequest& req = nonCritical[k.index];
+        req.queueSeq = k.seq;
         DispatchEnforcementRequest(req);
     }
 

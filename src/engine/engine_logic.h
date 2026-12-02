@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <map>
+#include <memory_resource>
 #include <string>
 #include <set>
 #include <unordered_map>
@@ -250,5 +251,39 @@ ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes);
 // included) stops at cycles (parent links can be circular when a pid is reused), so every
 // reachable descendant comes once and the root never does. Iterative: no recursion depth limit.
 std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid);
+
+// The kinds of NON-CRITICAL requests (droppable, high frequency), for DedupNonCritical.
+enum class NonCriticalKind : uint8_t {
+    ThreadStart,     // a thread start in a tracked process: one check per process is enough
+    PriorityChange   // a thread's priority was lowered: the thread-level check is per thread
+};
+
+struct NonCriticalItem {
+    NonCriticalKind kind;
+    uint32_t pid;
+    uint32_t tid;    // PriorityChange: the thread; ThreadStart: not used
+    uint64_t seq;    // the order it was queued in (1 from the first)
+};
+
+// A request kept by DedupNonCritical: its index in the input, and the latest seq of the requests
+// merged into it.
+struct KeptRequest {
+    size_t index;
+    uint64_t seq;
+};
+
+struct DedupCounts {
+    uint32_t threadStartMerged = 0;     // thread start requests merged into an earlier one
+    uint32_t priorityChangeMerged = 0;  // priority change requests merged into an earlier one
+};
+
+// Merges the NON-CRITICAL requests of one batch: ThreadStart one per pid, PriorityChange one per
+// (pid, tid); the two kinds are never merged with each other. The kept request is the first one of
+// its key (the order of the first appearances is kept), with the latest seq of its key: a check that
+// covers an earlier request may not cover a later one (IsThreadEventCoveredByCheck). `out` is
+// cleared first. `scratch` holds the temporary lookup (the caller's arena).
+void DedupNonCritical(const NonCriticalItem* items, size_t count,
+                      std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
+                      std::pmr::memory_resource* scratch = std::pmr::get_default_resource());
 
 } // namespace engine_logic
