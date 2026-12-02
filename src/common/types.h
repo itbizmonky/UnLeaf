@@ -124,8 +124,9 @@ struct UnleafThreadThrottleState {
     ULONG StateMask;
 };
 
-// ThreadInformationClass value for SetThreadInformation
-constexpr int UNLEAF_THREAD_POWER_THROTTLING = 4;
+// ThreadInformationClass value for SetThreadInformation (SDK: ThreadPowerThrottling = 3;
+// 4 is ThreadInformationClassMax, which the call rejects)
+constexpr int UNLEAF_THREAD_POWER_THROTTLING = 3;
 
 // Structure matching Windows PROCESS_POWER_THROTTLING_STATE
 struct UnleafThrottleState {

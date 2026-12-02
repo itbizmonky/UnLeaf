@@ -35,6 +35,40 @@ private:
     std::vector<HANDLE> threads_;
 };
 
+// Setting and reading thread power throttling are not on every supported Windows. Where either is
+// missing only the EcoQoS part of these tests is left out; the walk, the counts and the priorities
+// are still checked.
+bool ThreadEcoQoSSupported() {
+    static const bool supported = [] {
+        THREAD_POWER_THROTTLING_STATE s{};
+        s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;   // ControlMask 0: left to the system
+        if (!SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &s, sizeof(s))) return false;
+        THREAD_POWER_THROTTLING_STATE g{};
+        g.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        return GetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &g, sizeof(g)) != FALSE;
+    }();
+    return supported;
+}
+
+void SetThreadEcoQoS(HANDLE h, bool on) {
+    if (!ThreadEcoQoSSupported()) return;
+    THREAD_POWER_THROTTLING_STATE s{};
+    s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    s.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    s.StateMask = on ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    ASSERT_TRUE(SetThreadInformation(h, ThreadPowerThrottling, &s, sizeof(s)));
+}
+
+// true: explicitly off (ControlMask set, StateMask clear), as the walk leaves it
+bool ThreadEcoQoSExplicitlyOff(HANDLE h) {
+    if (!ThreadEcoQoSSupported()) return true;   // nothing to check
+    THREAD_POWER_THROTTLING_STATE s{};
+    s.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    if (!GetThreadInformation(h, ThreadPowerThrottling, &s, sizeof(s))) return false;
+    return (s.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED) &&
+           !(s.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+}
+
 // The walk with aggressive=true raises every thread of the process, the test runner's too.
 class ThreadThrottleTest : public ::testing::Test {
 protected:
@@ -46,6 +80,7 @@ protected:
 void ExpectEveryWaiterHandled(const Waiters& w) {
     for (HANDLE h : w.Threads()) {
         EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_ABOVE_NORMAL);
+        EXPECT_TRUE(ThreadEcoQoSExplicitlyOff(h));
     }
 }
 
@@ -54,7 +89,7 @@ void ExpectEveryWaiterHandled(const Waiters& w) {
 TEST_F(ThreadThrottleTest, PerProcessWalkHandlesEveryThreadOfTheProcess) {
     Waiters w(8);
     ASSERT_EQ(w.Threads().size(), 8u);
-    for (HANDLE h : w.Threads()) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+    for (HANDLE h : w.Threads()) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); SetThreadEcoQoS(h, true); }
 
     const auto r = DisableThreadThrottlingForProcess(GetCurrentProcessId(), /*aggressive=*/true);
 
@@ -66,7 +101,7 @@ TEST_F(ThreadThrottleTest, PerProcessWalkHandlesEveryThreadOfTheProcess) {
 TEST_F(ThreadThrottleTest, SnapshotFallbackHandlesEveryThreadOfTheProcess) {
     Waiters w(8);
     ASSERT_EQ(w.Threads().size(), 8u);
-    for (HANDLE h : w.Threads()) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+    for (HANDLE h : w.Threads()) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); SetThreadEcoQoS(h, true); }
 
     const auto r = DisableThreadThrottlingForProcess(GetCurrentProcessId(), /*aggressive=*/true, ThreadWalkMode::ToolhelpOnly);
 
@@ -78,10 +113,15 @@ TEST_F(ThreadThrottleTest, SnapshotFallbackHandlesEveryThreadOfTheProcess) {
 TEST_F(ThreadThrottleTest, ConservativeModeRaisesOnlyLowPriorityThreads) {
     Waiters normal(3), low(3);
     for (HANDLE h : low.Threads()) SetThreadPriority(h, THREAD_PRIORITY_LOWEST);
+    for (HANDLE h : normal.Threads()) SetThreadEcoQoS(h, true);
 
     DisableThreadThrottlingForProcess(GetCurrentProcessId(), /*aggressive=*/false);
 
-    for (HANDLE h : normal.Threads()) EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_NORMAL);
+    // The priority is raised only for low threads; EcoQoS is cleared on every thread.
+    for (HANDLE h : normal.Threads()) {
+        EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_NORMAL);
+        EXPECT_TRUE(ThreadEcoQoSExplicitlyOff(h));
+    }
     for (HANDLE h : low.Threads()) EXPECT_EQ(GetThreadPriority(h), THREAD_PRIORITY_ABOVE_NORMAL);
 }
 

@@ -2624,7 +2624,7 @@ IsValidTargetEntry(entry)  ← パス
 |--------|-----|------|
 | `UNLEAF_THREAD_THROTTLE_VERSION` | 1 | THREAD_POWER_THROTTLING_STATE Version |
 | `UNLEAF_THREAD_THROTTLE_EXECUTION_SPEED` | 0x1 | 実行速度制御フラグ |
-| `UNLEAF_THREAD_POWER_THROTTLING` | 4 | ThreadInformationClass |
+| `UNLEAF_THREAD_POWER_THROTTLING` | 3 | ThreadInformationClass (SDK の `ThreadPowerThrottling`。`static_assert` で一致を確かめる) |
 
 ### A.5 リトライ・制限定数 (types.h)
 
@@ -2998,6 +2998,7 @@ IsValidTargetEntry(entry)  ← パス
 **強制ごとのスレッドの一覧の取得を軽く (Engine)**
 
 - **そのプロセスのスレッドだけをたどる**: EcoQoS を外すたびに、PC 全体のスレッドの一覧 (`TH32CS_SNAPTHREAD`、数千スレッドで 1 回約 30 ms) を取っていた。`NtGetNextThread` で、そのプロセスのスレッドだけをたどるようにした (100 スレッド前後で 1 回 0.2〜0.5 ms)。使えないとき (保護されたプロセスなど) は、今までの一覧に戻る。スレッドごとの処理 (電力の抑制の解除、優先度の引き上げ) は変わらない (§6.1 Step 5)
+- **スレッド単位の EcoQoS が外れていなかった不具合の修正 (v1.0.0 から)**: `SetThreadInformation` に渡す情報の種類の値が 4 (SDK の `ThreadInformationClassMax`) になっていて、呼び出しが毎回失敗していた (結果を見ていないので気づかなかった)。正しい値 3 (`ThreadPowerThrottling`) にした。アプリが自分のスレッドに付けた EcoQoS も、これで外れる (優先度の引き上げは今までも効いていた) (A.5)
 
 **サービス登録まわり (Engine / Manager)**
 

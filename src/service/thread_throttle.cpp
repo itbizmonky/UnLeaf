@@ -15,6 +15,10 @@ using NtGetNextThreadFn = LONG (NTAPI*)(HANDLE processHandle, HANDLE threadHandl
 constexpr LONG  kStatusNoMoreEntries = static_cast<LONG>(0x8000001AL);   // STATUS_NO_MORE_ENTRIES: the end of the list
 constexpr DWORD kThreadAccess        = THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION;
 
+// A wrong class makes SetThreadInformation fail silently (the result is not checked), so pin it to the SDK.
+static_assert(UNLEAF_THREAD_POWER_THROTTLING == static_cast<int>(ThreadPowerThrottling),
+              "UNLEAF_THREAD_POWER_THROTTLING must be the SDK's ThreadPowerThrottling");
+
 NtGetNextThreadFn NtGetNextThreadOrNull() {
     static const NtGetNextThreadFn fn = [] {
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
