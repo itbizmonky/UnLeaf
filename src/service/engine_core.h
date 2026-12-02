@@ -660,6 +660,8 @@ private:
     std::atomic<uint32_t> enforceFailCount_{0};
     std::atomic<uint64_t> enforceLatencySumUs_{0};
     std::atomic<uint32_t> enforceLatencyMaxUs_{0};
+    // Thread walks that had to use the PC-wide snapshot (see DisableThreadThrottlingForProcess)
+    std::atomic<uint32_t> threadWalkFallbackCount_{0};
 
     // Error counters (independent of log suppression)
     std::atomic<uint32_t> error5Count_{0};   // ERROR_ACCESS_DENIED

@@ -2,6 +2,7 @@
 
 #include "engine_core.h"
 #include "../common/process_throttle.h"
+#include "thread_throttle.h"
 #include <algorithm>
 #include <functional>
 #include <chrono>
@@ -2056,10 +2057,11 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         swprintf_s(diagBuf,
             L"[DIAG] wait(reg:%llu unreg:%llu fail:%llu delta:%lld) "
             L"tracked=%zu watchMap=%zu deferCtx=%zu errSup=%zu handles=%u "
-            L"etwEvents=%u etwLost=%u etwAge=%s mode=%s",
+            L"etwEvents=%u etwLost=%u etwAge=%s mode=%s twFallback=%u",
             regCnt, unregCnt, unregFail, waitDelta,
             trackedSz, watchMapSz, deferCtxCnt, errSupSz, handleCount,
-            etwEvents, etwLostDelta, etwAgeBuf, modeStr);
+            etwEvents, etwLostDelta, etwAgeBuf, modeStr,
+            threadWalkFallbackCount_.load(std::memory_order_relaxed));
         LOG_DEBUG(diagBuf);
 
         lastDiagLogTime_ = now;
@@ -2378,63 +2380,16 @@ bool EngineCore::PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive) {
     return true;
 }
 
-// Consolidated thread throttling
+// Thread-level throttling off and priority boost for the threads of `pid` (A5). The threads come from
+// the process's own list (NtGetNextThread), not from a PC-wide snapshot, which cost ~30 ms per call
+// with ~6,000 threads on the PC; the snapshot is kept as the fallback. Every caller (PulseEnforceV6,
+// PulseEnforce) holds a handle to the process, so its pid cannot be reused meanwhile.
 int EngineCore::DisableThreadThrottling(DWORD pid, bool aggressive) {
-    if (pid == 0) return 0;
-
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
-
-    int threadCount = 0;
-    THREADENTRY32 te32;
-    te32.dwSize = sizeof(THREADENTRY32);
-
-    // Stack-allocated throttle state (no dynamic allocation)
-    UnleafThreadThrottleState threadState;
-    threadState.Version = UNLEAF_THREAD_THROTTLE_VERSION;
-    threadState.ControlMask = UNLEAF_THREAD_THROTTLE_EXECUTION_SPEED;
-    threadState.StateMask = 0;  // Disable throttling
-
-    if (Thread32First(snapshot, &te32)) {
-        do {
-            if (te32.th32OwnerProcessID == pid) {
-                HANDLE hThread = OpenThread(
-                    THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
-                    FALSE, te32.th32ThreadID);
-
-                if (hThread) {
-                    // Disable thread-level power throttling
-                    SetThreadInformation(hThread,
-                        static_cast<THREAD_INFORMATION_CLASS>(UNLEAF_THREAD_POWER_THROTTLING),
-                        &threadState, sizeof(threadState));
-
-                    // Priority boost logic
-                    int currentPriority = GetThreadPriority(hThread);
-                    if (currentPriority != THREAD_PRIORITY_ERROR_RETURN) {
-                        if (aggressive) {
-                            // Boost any thread below ABOVE_NORMAL
-                            if (currentPriority < THREAD_PRIORITY_ABOVE_NORMAL) {
-                                SetThreadPriority(hThread, THREAD_PRIORITY_ABOVE_NORMAL);
-                            }
-                        } else {
-                            // Conservative: only boost very low priority threads
-                            if (currentPriority == THREAD_PRIORITY_IDLE ||
-                                currentPriority == THREAD_PRIORITY_LOWEST ||
-                                currentPriority == THREAD_PRIORITY_BELOW_NORMAL) {
-                                SetThreadPriority(hThread, THREAD_PRIORITY_ABOVE_NORMAL);
-                            }
-                        }
-                    }
-
-                    CloseHandle(hThread);
-                    threadCount++;
-                }
-            }
-        } while (Thread32Next(snapshot, &te32));
+    const ThreadWalkResult r = DisableThreadThrottlingForProcess(pid, aggressive);
+    if (r.method == ThreadWalkMethod::Toolhelp) {
+        threadWalkFallbackCount_.fetch_add(1, std::memory_order_relaxed);
     }
-
-    CloseHandle(snapshot);
-    return threadCount;
+    return r.threads;
 }
 
 void EngineCore::UpdateEnforceState(DWORD pid, ULONGLONG now, bool success) {

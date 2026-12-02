@@ -635,11 +635,21 @@ PulseEnforceV6 は「ゼロトラスト」原則に基づく。現在の EcoQoS 
   │
   │  Step 5: Thread Throttling (isIntensive == true のみ)
   │  └── DisableThreadThrottling(pid, aggressive=true)
+  │       │   → DisableThreadThrottlingForProcess (thread_throttle.cpp)
   │       │
-  │       ├── CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+  │       ├── 主の方式: OpenProcess(PROCESS_QUERY_INFORMATION, pid) の一時ハンドル +
+  │       │   ntdll!NtGetNextThread で、そのプロセスのスレッドだけをたどる
+  │       │   (スレッドのハンドルを直接得る。PC 全体の一覧は取らない)
+  │       │   前提: 呼び出し元がそのプロセスのハンドルを持つので、PID は再利用されない
   │       │
-  │       └── 各スレッド (ownerPid == pid):
-  │           ├── OpenThread(SET_INFORMATION | QUERY_INFORMATION)
+  │       ├── 控えの方式 (NtGetNextThread が取れない / PROCESS_QUERY_INFORMATION で開けない
+  │       │   (保護されたプロセス、昇格していない実行) / 途中でエラー):
+  │       │   CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)。開いたスレッドは
+  │       │   GetProcessIdOfThread で持ち主が pid のときだけ使う (ID の再利用への備え)。
+  │       │   使った回数は [DIAG] の twFallback
+  │       │
+  │       └── 各スレッド:
+  │           ├── (控えの方式のみ) OpenThread(SET_INFORMATION | QUERY_INFORMATION)
   │           ├── SetThreadInformation(ThreadPowerThrottling)
   │           │   UnleafThreadThrottleState { Version=1, ControlMask=0x1, StateMask=0 }
   │           ├── GetThreadPriority(hThread)
@@ -2984,6 +2994,10 @@ IsValidTargetEntry(entry)  ← パス
 
 - **強制のエラーコード**: `SetProcessInformation` の失敗のエラーコードを、スレッドの走査のあとに読んでいたため、常に 18 になり、ヘルス JSON の `access_denied`・`invalid_parameter` は 0 のままだった。失敗の直後に取るようにした (`SetProcessThrottleOff()`)。強制の動作は変わらない: 生きているプロセスのハンドルは、エラーの種類によらず捨てない (以前の、ハンドルを捨てる分岐は、取り違えのため到達しておらず、到達すると保護が終了まで外れるので取り除いた)。実装されていなかった指数バックオフの記述と `nextRetryTime`・`RETRY_BACKOFF_BASE_MS` を削除した (§15.1, §15.2)
 - **発火した遅延検証のタイマー**: 削除されず、追跡したプロセスごとに最大 3 個が、サービスの停止まで残っていた。ロックの外で削除するようにした。タイマーと要求を連番で照合し、古い要求は捨てる (以前は、古い要求が新しいタイマーの context を解放していた) (§13 DeferredVerifyContext)
+
+**強制ごとのスレッドの一覧の取得を軽く (Engine)**
+
+- **そのプロセスのスレッドだけをたどる**: EcoQoS を外すたびに、PC 全体のスレッドの一覧 (`TH32CS_SNAPTHREAD`、数千スレッドで 1 回約 30 ms) を取っていた。`NtGetNextThread` で、そのプロセスのスレッドだけをたどるようにした (100 スレッド前後で 1 回 0.2〜0.5 ms)。使えないとき (保護されたプロセスなど) は、今までの一覧に戻る。スレッドごとの処理 (電力の抑制の解除、優先度の引き上げ) は変わらない (§6.1 Step 5)
 
 **サービス登録まわり (Engine / Manager)**
 

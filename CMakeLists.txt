@@ -113,9 +113,11 @@ set(SERVICE_SOURCES
     src/engine/engine_logic.cpp
     src/service/process_monitor.cpp
     src/service/ipc_server.cpp
+    src/service/thread_throttle.cpp   # スレッド単位の電力の抑制の解除 (そのプロセスのスレッドだけをたどる)
 )
 
 set(SERVICE_HEADERS
+    src/service/thread_throttle.h
     src/service/service_main.h
     src/service/engine_core.h
     src/service/process_monitor.h
@@ -284,8 +286,10 @@ if(UNLEAF_BUILD_TESTS)
         tests/test_engine_logic.cpp
         tests/test_engine_policy.cpp
         tests/test_process_monitor.cpp
+        tests/test_thread_throttle.cpp
         src/engine/engine_logic.cpp
         src/service/process_monitor.cpp
+        src/service/thread_throttle.cpp
         ${COMMON_SOURCES}
         ${COMMON_HEADERS}
     )
