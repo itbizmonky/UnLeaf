@@ -156,7 +156,7 @@ UnLeaf のコアは **3 スレッド + OS スレッドプール** で構成さ�
 
 **UnLeaf が作成するスレッド**:
 - **`engineControlThread_`**: `EngineControlLoop()` を実行する単一制御スレッド。WFMO で 5 つのハンドルを待機し、全ての状態変更をこのスレッド上でシリアルに処理する
-- **ETW ConsumerThread**: `ProcessTrace()` のブロッキングコールを実行する。OS がコールバック (`OnProcessStart` / `OnThreadStart`) を呼び出し、`EnqueueRequest()` 経由で engineControlThread_ にリクエストを送る
+- **ETW ConsumerThread**: `ProcessTrace()` のブロッキングコールを実行する。OS がコールバック (`OnProcessStart` / `OnThreadStart` / `OnPriorityChange`) を呼び出し、`EnqueueRequest()` 経由で engineControlThread_ にリクエストを送る
 - **IPC ServerThread**: Named Pipe の接続待機とコマンド処理を行う
 
 **OS が管理するスレッド** (UnLeaf は生成しない):
@@ -167,6 +167,7 @@ UnLeaf のコアは **3 スレッド + OS スレッドプール** で構成さ�
 
 ```
 ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadStart()
+                                         / OnPriorityChange()
                                               │
                                               ▼
                                         EnqueueRequest()
@@ -329,6 +330,34 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   └─────────────────────┘
 ```
 
+### 3.4 優先度の低下 → 両方の単位の確認
+
+```
+  ┌─────────────────────┐
+  │ ETW: CpuBase        │   スレッドの優先度の変更 (キーワード 0x80)
+  │ PriorityChange (7)  │   下がったときだけ通す
+  └──────────┬──────────┘
+             ▼
+  ┌─────────────────────┐
+  │ OnPriorityChange()  │   追跡中の PID だけ (フェーズによらない)
+  │ → EnqueueRequest    │   ETW_PRIORITY_CHANGE (pid, tid)
+  └──────────┬──────────┘
+             ▼
+  ┌─────────────────────┐
+  │ プロセス単位        │   IsEcoQoSEnabledCached (キューに入った後に
+  │ IsEcoQoSEnabled?    │   読んだキャッシュだけ使う)
+  │   ON  → 強制        │   フェーズごとの処理 (§5.2)
+  │   OFF → スレッド単位│   そのスレッドだけ、ON なら外す (§6.2.2)
+  └──────────┬──────────┘
+             ▼
+  ┌─────────────────────┐
+  │ 確かめ直し          │   100ms ごとに 1.2 秒、両方の単位を読み直す
+  │ (pid, tid) を登録   │   (WFMO の待ち時間で回す。§5.2)
+  └─────────────────────┘
+
+  控え: Safety Net (10s) ごとに 8 プロセスずつ、全スレッドのスレッド単位の EcoQoS を外す (§12.6)
+```
+
 ---
 
 # 第2部: 基本設計 (Basic Design)
@@ -403,7 +432,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | 型 | `std::deque<EnforcementRequest>` × 2 (`criticalQueue_` / `nonCriticalQueue_`) |
 | 保護 | `queueCs_` (CriticalSection) |
 | 分類 CRITICAL | ETW_PROCESS_START / DEFERRED_VERIFICATION / PERSISTENT_ENFORCE / SAFETY_NET |
-| 分類 NON-CRITICAL | ETW_THREAD_START (高頻度・SOFT_LIMIT でドロップ可) |
+| 分類 NON-CRITICAL | ETW_THREAD_START / ETW_PRIORITY_CHANGE (高頻度・SOFT_LIMIT でドロップ可) |
 | 生産者 | ETW コールバック、Timer Queue コールバック |
 | 消費者 | EngineControlThread (`ProcessEnforcementQueue`) |
 | 通知 | `enforcementRequestEvent_` (Auto-Reset Event、両キュー空→非空遷移時のみ) |
@@ -419,7 +448,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
         ▼
   EnqueueRequest()
         │  CSLockGuard(queueCs_)
-        │  isCritical = (type != ETW_THREAD_START)
+        │  isCritical = (type != ETW_THREAD_START && type != ETW_PRIORITY_CHANGE)
         │  NON-CRITICAL: SOFT_LIMIT or TOTAL_LIMIT → drop (enforcementDropCount_++)
         │  CRITICAL: HARD_LIMIT → drop (criticalDropCount_++)
         │  CRITICAL + TOTAL超過: nonCritical追い出し or 最古CRITICAL eviction
@@ -440,7 +469,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 ```
 
 - `EnqueueRequest()` は **両キューが空だった場合のみ** `SetEvent()` を呼ぶ。これにより不要なイベントシグナルを抑制する。
-- `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。
+- `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
 #### 4.3.2 pendingRemovalPids_ (プロセス終了通知キュー)
 
@@ -573,6 +602,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
   - 全ステップ clean → **STABLE**
   - 検証中に EcoQoS ON → `violationCount++`, PulseEnforceV6 再実行, 検証シーケンスリセット (step 1 から再開)
   - `violationCount >= 3` → **PERSISTENT** (全タイマーキャンセル後、persistent タイマー開始)
+- AGGRESSIVE の間も、優先度の低下では確認する (ETW Thread Start は見ない)。EcoQoS が ON なら、遅延検証での違反と同じに扱う (下の「優先度の低下での確認」)
 
 #### STABLE フェーズ
 
@@ -580,6 +610,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **動作**: アクティブなポーリングや周期タイマーなし。以下のイベントでのみ処理 (one-shot タイマーは、レートリミット内のスレッドのイベントの確かめ直しにだけ使う):
   - ETW Thread Start → `IsEcoQoSEnabledCached` チェック (200ms レートリミット: `ETW_STABLE_RATE_LIMIT`)。リミット内に届いたイベントは捨てずに、リミットが明ける時刻 (前回の確認 + 200ms) に 1 回だけ確かめ直す (下の「レートリミット内のイベントの確かめ直し」)
   - Safety Net (10s) → `IsEcoQoSEnabled` チェック
+  - ETW CpuBasePriorityChange (優先度の低下) → レートリミットなしで確認 (下の「優先度の低下での確認」)
 - **遷移条件**:
   - EcoQoS violation 検知 → `violationCount++`
   - `violationCount < 3` → **AGGRESSIVE** (再検証)
@@ -592,6 +623,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
   - `CreateTimerQueueTimer` による 5 秒周期の recurring タイマー
   - 毎回 `IsEcoQoSEnabled` → ON なら `PulseEnforceV6`
   - ETW Thread Start でも即時ブースト (1s rate limit: `lastEtwEnforceTime`)。リミット内に届いたイベントは、リミットが明ける時刻に 1 回だけ確かめ直す
+  - 優先度の低下でも確認する (レートリミットなし。下の「優先度の低下での確認」)
 - **遷移条件**:
   - 60 秒間 violation なし (`PERSISTENT_CLEAN_THRESHOLD`) → **STABLE**
 
@@ -601,6 +633,25 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **動作**: リミット内に届いたら、残りの時間 (`engine_logic::ThreadEventRecheckDelayMs`) で one-shot タイマー (`deferredTimer`) を段 0 (`engine_logic::kThreadEventRecheckStep`) で予約する。すでに予約があれば何もしない (1 プロセスにつき 1 つ。待つ間のイベントはその 1 回にまとめる)。発火した要求 (`DEFERRED_VERIFICATION`、段 0) は、キャッシュを無効にして状態を読み直し、イベントでの確認と同じ処理をする (STABLE: 違反なら AGGRESSIVE か PERSISTENT へ、PERSISTENT: 強制)。確認の時刻 (`lastEtwEnforceTime`) も更新する。リミットの外のイベントで確かめるときは、待っている確かめ直しを取り消す (その確認が覆う)。要求キューは CRITICAL (確かめ直しを含む) をスレッドのイベントより先に処理するので、確かめ直しより前にキューに入ったイベントが、確かめ直しの後に処理されることがある。そこで、要求にキューに入った順の番号 (`EnforcementRequest::queueSeq`。`enqueueSeq_`) を付け、状態を読む直前の番号を記録する (`TrackedProcess::ecoQosCacheQueueSeq` → `threadEventCheckSeq`)。それ以下の番号のスレッドのイベントは、読む前にキューに入っていたので、確認済みとして扱う (`engine_logic::IsThreadEventCoveredByCheck`)。キューから取り出した後、読む前に入ったものも同じ。同じプロセスのイベントをまとめるとき (ProcessEnforcementQueue の重複の除去) は、最も新しい番号を残す。これがないと、確かめ直しの後に処理された古いイベントが、もう 1 回の確かめ直しを予約し、その確認がリミットの起点を後ろにずらす。
 - **タイマーの枠**: STABLE と PERSISTENT では、one-shot タイマーの枠は空か、この確かめ直しだけが入る。STABLE から AGGRESSIVE・PERSISTENT へ移るとき (イベント・確かめ直し・Safety Net での違反) は、先に枠を切り離してから (`DetachDeferredTimer`) 遅延検証の段 1 や持続タイマーを予約する (ロックを持ったまま `ScheduleDeferredVerification` が古いタイマーを消すことはない)。取り消した・作り直したタイマーの要求は、照合 (§13.2) で捨てる。AGGRESSIVE に移るときは必ず新しいタイマー (段 1) になるので、照合を通る段 0 の要求が AGGRESSIVE で来ることはない (来ても何もしない)。
 - **遅れ**: 確かめ直しの予約の待ちは、リミットの残り (STABLE 最大 200ms、PERSISTENT 最大 1 秒)。実際の解除の時刻には、これに ETW の配信、タイマーの発火、要求キューでの処理の遅れが加わる (タイマーのコールバックは要求をキューに積むだけで、状態は制御スレッドが読む)。確認の数は今までどおりリミットごとに 1 回で、増えるのは続けて作られたスレッドのあとの最後の 1 回と、タイマーの作成と削除だけ。
+
+#### 優先度の低下での確認 (全フェーズ)
+
+- **理由**: EcoQoS の付け外しそのものを知らせるイベントはない。EcoQoS を付けるアプリは、同時にスレッドの優先度を下げる (実測、Build 26300、2026-12: 実際の使用 40 分のプロセス単位の付与 13 回すべてが、同じ 50ms のうちに優先度の低下を伴った。試験の付与 12 回すべてに id 7 が届いた)。その優先度の変更 (Kernel-Process の `CpuBasePriorityChange`、id 7。§7.2) を合図に、プロセス単位とスレッド単位の EcoQoS を確かめる。これまでは、スレッドの生成 (STABLE・PERSISTENT) や遅延検証・周期の確認・Safety Net まで、付けられた EcoQoS に気づかなかった。優先度の低下を伴わない EcoQoS は、今までどおりそれらの確認で外す。
+- **受け付け** (`OnPriorityChange`、ETW のスレッド): 優先度が下がったものだけ (`engine_logic::IsPriorityLowered`)。PID 0・4 と追跡していない PID は捨てる。フェーズによらず `ETW_PRIORITY_CHANGE` (NON-CRITICAL。PID とスレッド ID を持つ) をキューに積む。同じ (PID, スレッド ID) の要求は 1 件にまとめる (§4.3.1)。
+- **プロセス単位**: キャッシュ (§6.2.1) は、この要求がキューに入った後に読んだものだけ使う (`IsThreadEventCoveredByCheck(req.queueSeq, ecoQosCacheQueueSeq)`。それより前のキャッシュは、優先度が下がる前の状態のことがある)。レートリミットはない (確認は安く、強制は ON を見つけたときだけ。外せなかったときは、下の「失敗の後の保留」の時間を置いて、まだ ON ならやり直す)。ON のときの処理はフェーズで変わる (`EnforceOnPriorityChange`):
+  - STABLE: ETW Thread Start で見つけた違反と同じ (`HandleStableViolation`。PulseEnforceV6、`violationCount++`、AGGRESSIVE の段 1 か PERSISTENT)。ログは `[VIOLATION] … via priority change -> AGGRESSIVE` / `[PERSISTENT] … via priority change`。
+  - AGGRESSIVE: 遅延検証で見つけた違反と同じ (`violationCount++`、PulseEnforceV6、`NextPhaseOnViolation`、タイマーを取り消して段 1 からやり直すか PERSISTENT)。ログは `[ETW_BOOST] … priority change EcoQoS=ON`。
+  - PERSISTENT: 5 秒の周期の確認で見つけたときと同じ (PulseEnforceV6、`lastViolationTime = now`)。
+  - 強制 (PulseEnforceV6 の Step 5) はそのプロセスの全スレッドのスレッド単位の EcoQoS も外すので、そのときスレッド単位の確認はしない。
+  - **失敗の後の保留**: 強制でプロセス単位の EcoQoS を外せなかったとき (アクセスの拒否など。`PulseEnforceV6` が false) は、その時刻を記録し (`TrackedProcess::prioEnforceFailTime`)、そのプロセスの優先度の低下での強制 (イベントと確かめ直し) を 1 秒 (`kPriorityEnforceRetryHoldMs`) 控える (`engine_logic::IsPriorityEnforceHeld`)。外せない同じ EcoQoS に、イベントや確かめ直しのたびに全スレッドをたどり直さないため。控えている間も、そのスレッドの確認 (スレッド単位) と、フェーズのほかの確認 (遅延検証、5 秒の周期、Safety Net、スレッドの生成) は続く。どの経路の強制 (遅延検証、5 秒の周期、Safety Net、スレッドの生成、優先度の低下) でも、外せたら記録を消す (強制の前に読んだ状態のキャッシュも、強制の後は使わない)。控えた強制は、確かめ直しの 1 回りの強制の上限に数えない。ON を見つけて控えた確認は、キューにあるスレッドの生成の要求を確認済みにしない (`threadEventCheckSeq`・`lastEtwEnforceTime` を進めない。それらの要求は、今までどおりの強制やレートリミットの確かめ直しに進む)。数は `prioEnforceFailed_`・`prioEnforceHeld_`。
+- **スレッド単位**: プロセス単位が OFF なら、そのスレッドだけを確かめ、ON なら外す (`ClearThreadThrottlingIfOn`。§6.2.2)。優先度は変えない (アプリが下げた優先度は戻さない。ユーザーの決定)。
+- **確かめ直し**: EcoQoS は優先度の少し後に付くことがあり、片方の単位を外した直後にもう片方が付くこともある。そこで、見つけたかどうかによらず、その (PID, スレッド ID) を確かめ直しの一覧 (`priorityRechecks_`、制御スレッドだけが触る) に入れる (`engine_logic::MergePriorityRecheck`。同じ組は期限を延ばす。最大 1,024 件で、あふれたら期限の最も近いものを捨てる。捨てた数は `prioRecheckDropped_`)。期限は最後の低下から 1.2 秒 (`kPriorityRecheckWindowMs`)。
+  - **回り方**: 100ms (`kPriorityRecheckTickMs`) ごとに 1 回り、一覧の全件を確かめる (`ProcessPriorityRechecks`)。専用のタイマーやハンドルは使わず、制御ループの WFMO の待ち時間 (`engine_logic::PriorityRecheckWaitMs`) で起きる (§12.3)。プロセス単位は、1 回りにつき PID ごとに 1 回、キャッシュを捨てて読み直す。そのプロセスを強制した回りでは、スレッド単位は確かめない。1 回りの強制は 8 プロセスまで (`kPriorityRecheckMaxEnforcePerTick`)。超えたら残りは次の回り (待ち 0。キューの要求を先に処理する) に回す。追跡が外れた PID の項目は確かめずに消す。
+  - **終わり**: 1 回りが全件を確かめ終えたら、その回りの開始の時刻で期限が来た項目を消す (`engine_logic::PruneExpiredPriorityRechecks`)。期限の後の最初の回りが最後の確認になる。
+  - **ほかの確認との関係**: 確かめ直しで読んだ状態は、それより前にキューに入った ETW Thread Start の要求を覆う (`threadEventCheckSeq` を進める。AGGRESSIVE と、ON を見つけて強制を控えたときは進めない)。ETW Thread Start のレートリミットの起点 (`lastEtwEnforceTime`) は進めない (100ms ごとの回りが、スレッドの生成での確認を確かめ直しのタイマーに回し続けないように)。優先度の低下の要求そのものの確認は、STABLE・PERSISTENT で起点を進める。
+- **Safety Net での救済**: 優先度の低下のイベントを取りこぼしたときや、優先度を下げずにスレッドに EcoQoS を付けたときのために、Safety Net (10 秒) ごとに追跡中のプロセスを PID の順に 8 つずつ (`kRescueProcessesPerSafetyNet`、`engine_logic::NextRescueBatch` で前回の続きから) 選び、全スレッドのスレッド単位の EcoQoS を、ON のものだけ外す (`ClearThreadThrottlingForProcessIfOn`。§12.6)。追跡するプロセスが変わらなければ、N プロセスを約 ceil(N/8)×10 秒で一巡する (これは走査の周期で、解除の上限ではない。解除には、そのプロセスのスレッドをたどれること、そのスレッドを読み書きできることが要る。失敗したプロセスやスレッドは飛ばして次へ進む)。その間にプロセスを強制すれば、そのときにも外れる。スレッドの状態を読めない環境では救済しない。
+- **スレッドの状態を読めない環境**: `Start()` で一度だけ、Service 自身のスレッドで読めるかを確かめる (`CanQueryThreadThrottling`)。読めなければ、スレッド単位の確認・確かめ直しのスレッド単位・救済はしない (スレッド単位は強制の Step 5 だけ)。INFO `[THREAD_QOS] thread power throttling query unavailable, thread-level clearing limited to enforcement` を 1 回出す。読めない・書けないのが対象のスレッドだけのときは、そのスレッドを飛ばす (数は `prioQueryFailed_`・`prioSetFailed_`)。
+- **数**: 60 秒ごとの `Stats: prio(...)` (§12.9) と `[DIAG]` の `prioEv`・`prioLow` (§7.2)。
 
 ### 5.3 遷移条件まとめ
 
@@ -728,7 +779,31 @@ IsEcoQoSEnabledCached(tp, now)
   └── キャッシュミス → IsEcoQoSEnabled() → キャッシュ更新
 ```
 
-STABLE / PERSISTENT での ETW_THREAD_START 処理で使用される。enforcement 後はキャッシュを無効化する (`ecoQosCached = false`)。
+STABLE / PERSISTENT での ETW_THREAD_START 処理と、全フェーズでの ETW_PRIORITY_CHANGE の処理で使用される (後者は、要求がキューに入った後に読んだキャッシュだけ使う。§5.2)。enforcement 後はキャッシュを無効化する (`ecoQosCached = false`)。優先度の低下の確かめ直しは、キャッシュを無効にしてから読む。
+
+### 6.2.2 スレッド単位の EcoQoS の確認と解除 (`thread_throttle.cpp`)
+
+優先度の低下での確認 (§5.2) が使う。強制の Step 5 (§6.1) と違い、読んでから書き、優先度は変えない。
+
+```
+ClearThreadThrottlingIfOn(pid, tid)  → ThreadQosCheck
+  ├── OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, tid)
+  │     失敗、または GetProcessIdOfThread != pid (スレッド ID の再利用) → NoThread
+  ├── GetThreadInformation(ThreadPowerThrottling)
+  │     失敗 → QueryFailed (書かない)
+  ├── StateMask に EXECUTION_SPEED がない → NotOn (書かない。ControlMask 0 = OS 任せのスレッドも)
+  └── SetThreadInformation(ThreadPowerThrottling, ControlMask=EXECUTION_SPEED, StateMask=0)
+        成功 → Cleared / 失敗 → SetFailed
+
+ClearThreadThrottlingForProcessIfOn(pid)  → ThreadRescueResult {walked, threads, cleared, queryFailed, setFailed}
+  └── NtGetNextThread でそのプロセスのスレッドだけをたどり、各スレッドに上と同じ処理
+      (PC 全体の一覧への控えはない。たどれなければ何もしない。呼び出し側がプロセスのハンドルを持つ)
+
+CanQueryThreadThrottling()
+  └── 呼び出したスレッド自身を上と同じ権限で開いて読めるか (Start() で 1 回)
+```
+
+- 読むには `THREAD_QUERY_INFORMATION` が要る (`THREAD_QUERY_LIMITED_INFORMATION` では Windows 11 Build 26300 で失敗する)。
 
 ### 6.3 Windows バージョン分岐
 
@@ -770,13 +845,14 @@ STABLE / PERSISTENT での ETW_THREAD_START 処理で使用される。enforceme
 
 | 項目 | 低遅延の設定 (既定) | 以前の設定 (控え) |
 |------|-----|-----|
-| キーワード (`MatchAnyKeyword`) | `0x30` (PROCESS `0x10` \| THREAD `0x20`) | `0` (全イベント) |
+| キーワード (`MatchAnyKeyword`) | `0xB0` (PROCESS `0x10` \| THREAD `0x20` \| CPU_PRIORITY `0x80`) | `0` (全イベント) |
 | バッファサイズ | `16 KB` | `128 KB` |
 | 最小・最大バッファ数 | `8`・`64` (最大 1 MB) | `8`・`64` (最大 8 MB) |
 | `LogFileMode` に足すビット | `EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` (`0x10000000`。CPU ごとに分けない) \| `EVENT_TRACE_USE_MS_FLUSH_TIMER` (`0x10`。`FlushTimer` をミリ秒で指定) | なし |
 | フラッシュタイマー | `25 ms` | `0` (ETW の既定。約 1 秒) |
 
 - **配信の遅れはセッションの設定で決まる**: リアルタイムのコンシューマーには、バッファが埋まるか吐き出されたときに届く。以前の設定は、バッファが大きく CPU ごとに分かれているため埋まらず、既定の吐き出し (約 1 秒) を待っていた。実機 (Windows 11 Build 26300、2026-12、両方のセッションを同時に 60 秒) で、低遅延の設定は同じ ProcessStart・ThreadStart を受け取り、配信の遅れは p50 18〜28 ms・p99 28〜38 ms (以前の設定は p50 0.9〜1.3 秒・p99 約 2 秒)。Kernel-Process のイベントは 98% 減り (1,036/s → 19/s)、lost は 0。25 ms の吐き出しで、PC 全体の待機時の DPC・割り込みの時間は増えていない (60 秒ずつ以前の設定と交互に 3 回。DPC は同じ、割り込みは揺れの中)。
+- **CPU_PRIORITY (`0x80`)**: スレッドの優先度の変更 (id 7・8) のため (2026-12 に追加。§5.2 の優先度の低下での確認)。上の配信の遅れとイベントの数の測定は、`0x30` のときのもの。`0x80` を加えた測定 (同じ PC) では、id 7 は約 90/s、配信の p99 39 ms、待機の負荷の差は揺れの中、lost 0。以前の設定 (`0`) でも id 7 は届く。
 - **キーワードの注記の訂正**: v1.1.5 の「プロバイダは `keyword=0` でイベントを発行するため、非ゼロの `MatchAnyKeyword` は全イベントを除外する」(Build 26200 で観察) は、Build 26300 の測定では成り立たない。`0x30` で、`0` と同じ ProcessStart・ThreadStart が届く (上の測定)。以前の設定のバッファのまま `0x30` にすると、イベントが減ってバッファが埋まらず、配信がさらに約 0.5 秒遅れる。届かない OS では、受信の確認 (控え 2) で以前の設定に戻る。
 - **使う設定**: `Start()` は低遅延の設定を使う。`UseLegacySession()` の後は、Service が止まるまで以前の設定を使う (戻さない。次の `Start()` から)。キーワードとセッションの設定は常に一緒に切り替え、全イベントを小さいバッファで受け取る組み合わせは作らない。
 - **開始の控え (`Start()` の中)**: 低遅延の設定で `StartTraceW` が失敗したら (`ERROR_ACCESS_DENIED` を除く。古い OS が設定を受け付けない場合など)、以前の設定でやり直す (控え 0)。`EnableTraceEx2` が失敗したら、そのセッションを止めて、以前の設定で開始し直す (控え 1)。判定は `engine_logic::ShouldRetryEtwStartWithLegacy`。アクセス拒否は設定によらないので、今までどおりの失敗 (恒久) として扱う。どちらも ALERT を 1 行 (元の status) 出す。
@@ -790,8 +866,11 @@ STABLE / PERSISTENT での ETW_THREAD_START 処理で使用される。enforceme
 | 1 | Process Start | `ParseProcessStartEvent` → PID, ParentPID, ImageName 抽出 → `processCallback_` |
 | 2 | Process Stop | 受信するが処理しない (Wait コールバックで検知) |
 | 3 | Thread Start | `pEvent->EventHeader.ProcessId` → `threadCallback_` |
+| 7 | CpuBasePriorityChange | ProcessID・ThreadID・OldPriority・NewPriority を読み、下がったときだけ `priorityCallback_` (§5.2) |
+| 8 | CpuPriorityChange | 受信するが処理しない |
 
 - **種類ごとの受信の数**: Process Start と Thread Start を、解析とコールバックの前に、`processStartCount_`・`threadStartCount_` で数える (`GetProcessStartCount()`・`GetThreadStartCount()`。`Start()` で 0 に戻す)。受信の確認 (控え 2、§12.9) が使う。`GetProviderEventCount()` は種類で選ぶ前に数えるので、Process Stop だけでも増える。
+- **CpuBasePriorityChange (id 7) の読み方**: フィールドの位置と大きさは、イベントのバージョンとヘッダーの種類 (32/64 ビット) ごとに、最初のイベントで TDH (`TdhGetEventInformation`) から一度だけ学ぶ (`priorityLayouts_`、4 つまで。`engine_logic::ParsePriorityChangeLayout`。名前は大文字小文字を区別せず、大きさは 1・2・4 バイトの整数だけ)。以後は、その位置からリトルエンディアンで、ペイロードの長さを確かめて読む (`engine_logic::ReadPriorityChange`)。Build 26300 では ProcessID (UINT32)・ThreadID (UINT32)・OldPriority (UINT8)・NewPriority (UINT8) が 0・4・8・9 バイト目。学べなかったバージョンは使わず、INFO を 1 行出す。受信の数は `GetPriorityEventCount()`、下がった数は `GetPriorityLoweredCount()` (`[DIAG]` の `prioEv`・`prioLow`)。コールバックは `Start(..., priorityCallback)` で渡す (EngineCore は `Start()` と `RestartETW()` の両方で渡す)。
 - 最初の Kernel-Process のイベントのキーワードと ID を、セッションごとに 1 回 DEBUG に出す (最初のコールバックは、トレースのヘッダーのことがある)。
 - Process Start イベントのパースは **TDH (Trace Data Helper)** を使用する。OS バージョンによりイベント構造が異なるため、静的パースではなく TDH による動的パースを採用。
 - ImageName は Unicode / ANSI の両方に対応し、フルパスからファイル名のみを抽出する。
@@ -1660,7 +1739,9 @@ EngineControlLoop()
   │
   ├── while (!stopRequested_)
   │   │
-  │   ├── WaitForMultipleObjects(5, handles, FALSE, INFINITE)
+  │   ├── waitMs = PriorityRecheckWaitMs(一覧が空か, 回りの途中か, now, 次の回りの時刻)
+  │   │     (優先度の低下の確かめ直しがなければ INFINITE、回りの途中なら 0。§5.2)
+  │   ├── WaitForMultipleObjects(5, handles, FALSE, waitMs)
   │   │
   │   ├── WAIT_FAILED → ログ出力 + break
   │   │
@@ -1686,6 +1767,8 @@ EngineControlLoop()
   │   │   └── WAIT_PROCESS_EXIT
   │   │       wakeupProcessExit_++
   │   │       ProcessPendingRemovals()
+  │   │
+  │   ├── ProcessPriorityRechecks()  (毎回。回りの時刻が来ていなければ何もしない。§5.2)
   │   │
   │   ├── Debounced config reload
   │   │   configChangePending_ && (now - lastConfigCheckTime_ >= 2s)
@@ -1834,6 +1917,13 @@ HandleSafetyNetCheck()
   │   └── STABLE フェーズのプロセス PID を収集
   │       (AGGRESSIVE は遅延検証中、PERSISTENT はタイマー稼働中なのでスキップ)
   │
+  ├── RescueThreadThrottling()  (スレッド単位の救済。§5.2)
+  │   ├── スレッドの状態を読めない環境 → 何もしない
+  │   └── CSLockGuard(trackedCs_)
+  │       ├── ハンドルのある追跡中の PID を昇順に集め、NextRescueBatch で前回の続きから 8 つ
+  │       └── 各 PID: ClearThreadThrottlingForProcessIfOn(pid)
+  │           (ロックの中: 追跡中のプロセスのハンドルが、その間 PID の再利用を防ぐ)
+  │
   ├── pidsToCheck.empty() && policyRetries.empty() → return
   │
   ├── 各 PID について:
@@ -1919,6 +2009,30 @@ DispatchEnforcementRequest(DEFERRED_VERIFICATION, 段 0)  (照合を通ったも
 ```
 
 Thread Start イベントは非常に頻繁に発火するため、`trackedProcesses_.find()` による O(1) フィルタが重要。非追跡プロセスのスレッド生成を即座にスキップする。
+
+#### OnPriorityChange (ETW CpuBasePriorityChange コールバック)
+
+```
+OnPriorityChange(pid, threadId)   ← ProcessMonitor が、優先度が下がったときだけ呼ぶ
+  │
+  ├── stopRequested_ → return
+  ├── pid == 0 / 4 → return
+  ├── !IsTracked(pid) → return
+  └── EnqueueRequest(ETW_PRIORITY_CHANGE, pid, tid)   (フェーズによらない)
+```
+
+```
+DispatchEnforcementRequest(ETW_PRIORITY_CHANGE) [EngineControlLoop 上で実行。全フェーズ]
+  │
+  ├── !IsThreadEventCoveredByCheck(req.queueSeq, ecoQosCacheQueueSeq) → キャッシュを無効に
+  ├── IsEcoQoSEnabledCached
+  │   └── ON  → EnforceOnPriorityChange (フェーズごと。外せなかった強制の後の 1 秒は控える。§5.2)
+  ├── OFF、または控えた → CheckThreadOnPriorityChange → ClearThreadThrottlingIfOn(pid, tid)
+  ├── AddPriorityRecheck(pid, tid, now)   (見つけたかどうかによらない)
+  ├── lastCheckTime = now
+  └── STABLE / PERSISTENT (処理の前のフェーズ) で、ON を見つけて控えたのでなければ
+      → lastEtwEnforceTime = now, threadEventCheckSeq を進める
+```
 
 ### 12.8 Stop() 9ステップ シャットダウンシーケンス
 
@@ -2042,6 +2156,11 @@ PerformPeriodicMaintenance(now)
       └── 条件: count > 0 && (aggressiveCount > 0 || persistentCount > 0)
           (全プロセスが STABLE の場合はログを出力しない)
           Stats: N tracked (A:x S:y P:z), M jobs, viol=V, wakeup(...)
+      └── 優先度の低下の数 (累計。count > 0 なら、全プロセスが STABLE でも出す。DEBUG)
+          Stats: prio(ev:処理した要求 (まとめた後) on:プロセス単位で ON thr:スレッド単位を外した noq:読めない
+                 setf:書けない re:確かめ直し reOn:確かめ直しで見つけた drop:一覧からあふれた
+                 rescue:救済で外したスレッド efail:外せなかった強制 held:失敗の後に控えた強制
+                 dedup:まとめた要求 list:今の一覧の件数)
 ```
 
 ### 12.10 InitialScan() の詳細
@@ -2215,8 +2334,17 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 | `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
+| `DedupNonCritical` | `void(const NonCriticalItem*, size_t, pmr::vector<KeptRequest>&, DedupCounts&, pmr::memory_resource*)` | NON-CRITICAL の要求の重複の除去 (スレッドの生成は PID、優先度の低下は (PID, スレッド ID) ごとに 1 件。最初の出現の順で、番号は最も新しいもの。§4.3.1) |
+| `ParsePriorityChangeLayout` | `PriorityChangeLayout(const vector<PriorityChangeField>&)` | TDH のフィールドの名前と大きさから、CpuBasePriorityChange の 4 つのフィールドの位置を決める (詰めて並ぶ 1・2・4 バイトの整数だけ有効。§7.2) |
+| `ReadPriorityChange` | `bool(const PriorityChangeLayout&, const uint8_t*, size_t, PriorityChange&)` | 学んだ位置からペイロードを読む (リトルエンディアン、長さを確かめる。§7.2) |
+| `IsPriorityLowered` | `bool(uint32_t, uint32_t) noexcept` | 優先度が下がったか (新 < 旧。§5.2) |
+| `MergePriorityRecheck` | `size_t(vector<PriorityRecheck>&, uint32_t, uint32_t, uint64_t, uint64_t, size_t)` | 確かめ直しの一覧に (PID, スレッド ID) を入れるか期限を延ばす。あふれたら期限の最も近いものを捨て、その位置を返す (なければ `kNoEntryDropped`。§5.2) |
+| `PriorityRecheckWaitMs` | `uint32_t(bool, bool, uint64_t, uint64_t) noexcept` | 制御ループの待ち時間 (一覧が空で回りの途中でなければ `kWaitForever`、回りの途中か回りの時刻が来ていれば 0、それ以外は次の回りまで。§12.3) |
+| `PruneExpiredPriorityRechecks` | `size_t(vector<PriorityRecheck>&, uint64_t)` | 期限 (`endMs`) が回りの開始の時刻以下の項目を消す (§5.2) |
+| `IsPriorityEnforceHeld` | `bool(uint64_t, uint64_t, uint64_t) noexcept` | 優先度の低下での強制を控えるか (前回の失敗から保留の時間の中。失敗がなければ偽。§5.2) |
+| `NextRescueBatch` | `vector<uint32_t>(const vector<uint32_t>&, uint32_t, size_t)` | 昇順の PID から、前回の最後の PID の次から指定の数を選ぶ (末尾で先頭に戻る。§12.6) |
 
-全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (101 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
+全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (120 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
 
 ---
 
@@ -2779,6 +2907,17 @@ IsValidTargetEntry(entry)  ← パス
 | `MEM_LOG_INTERVAL_LONG` | 60,000 | [MEM] ログ間隔 (起動後 30 分以降) |
 | `MEM_LOG_WARMUP_MS` | 1,800,000 | [MEM] ウォームアップ期間 (30 分) |
 
+優先度の低下の確かめ直しと救済 (§5.2):
+
+| 定数名 | 値 | 説明 |
+|--------|-----|------|
+| `kPriorityRecheckTickMs` (engine_logic.h) | 100 ms | 確かめ直しの 1 回りの間隔 |
+| `kPriorityRecheckWindowMs` (engine_logic.h) | 1,200 ms | 最後の優先度の低下から確かめ直す時間 |
+| `kPriorityRecheckMaxEntries` (engine_logic.h) | 1,024 | 確かめ直しの一覧の上限 (あふれたら期限の最も近いものを捨てる) |
+| `kPriorityRecheckMaxEnforcePerTick` (engine_logic.h) | 8 | 1 回りで強制するプロセスの上限 (残りは次の回り) |
+| `kPriorityEnforceRetryHoldMs` (engine_logic.h) | 1,000 ms | プロセス単位を外せなかった強制の後、そのプロセスの優先度の低下での強制を控える時間 |
+| `kRescueProcessesPerSafetyNet` (engine_core.h) | 8 | Safety Net ごとにスレッド単位の救済をするプロセスの数 |
+
 エンフォースメントキュー制限 (`§9.14-A`):
 
 | 定数名 | 値 | 説明 |
@@ -2846,6 +2985,7 @@ IsValidTargetEntry(entry)  ← パス
 | `DEFERRED_VERIFICATION` | タイマーベース遅延検証 (段 1 から)。段 0 はレートリミット内のスレッドのイベントの確かめ直し |
 | `PERSISTENT_ENFORCE` | PERSISTENT 周期エンフォース |
 | `SAFETY_NET` | 保険チェック |
+| `ETW_PRIORITY_CHANGE` | ETW でスレッドの優先度の低下を検知 (NON-CRITICAL。PID とスレッド ID。§5.2) |
 
 #### WaitIndex (engine_core.h)
 
@@ -3064,6 +3204,17 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**付けられた EcoQoS をすぐ外す (Engine)**
+
+- **優先度の低下で確かめる**: EcoQoS を付けるアプリは、同時にスレッドの優先度を下げる (実測)。ETW のキーワードに CPU_PRIORITY (`0x80`) を加え (低遅延の設定は `0xB0`)、追跡中のプロセスのスレッドの優先度が下がったら、フェーズによらず、レートリミットなしでプロセス単位の EcoQoS を確かめる。ON なら、フェーズに応じて強制する (STABLE は違反、AGGRESSIVE は遅延検証での違反、PERSISTENT は周期の確認と同じ扱い)。これまでは、次のスレッドの生成、遅延検証、5 秒の周期、Safety Net の 10 秒まで、付けられたことに気づかなかった (§3.4, §5.2, §7.1, §7.2, §12.7)
+- **スレッド単位の EcoQoS も外す**: プロセス単位が OFF なら、優先度を下げたスレッドを読み、EcoQoS が ON のときだけ外す。優先度は変えない (アプリが下げた優先度は戻さない)。OS 任せのスレッド (ControlMask 0) には書かない。スレッドの状態を読めない環境では、強制のときのスレッドの処理だけにする (§6.2.2)
+- **確かめ直し**: EcoQoS は優先度の少し後に付くことがあるので、優先度を下げたスレッドとそのプロセスを、100ms ごとに 1.2 秒、両方の単位で確かめ直す。制御ループの待ち時間で回し、タイマーやスレッドは増やさない (§5.2, §12.3)
+- **Safety Net での救済**: 優先度の低下のイベントがないときのために、Safety Net ごとに追跡中のプロセスを 8 つずつ選び、全スレッドのスレッド単位の EcoQoS を外す (§12.6)
+- **重複の除去を純粋関数に**: NON-CRITICAL の要求の重複の除去を `engine_logic::DedupNonCritical` に移し、優先度の低下は (PID, スレッド ID) ごとにまとめる (§4.3.1)
+- **外せなかったときの保留**: 強制でプロセス単位の EcoQoS を外せなかったプロセスは、優先度の低下での強制を 1 秒控える (そのスレッドの確認とフェーズのほかの確認は続く。どの経路でも外せたら保留を解く) (§5.2)
+- **ログ**: 60 秒ごとの `Stats: prio(...)`、`[DIAG]` の `prioEv`・`prioLow`、スレッドの状態を読めない環境の INFO `[THREAD_QOS] ...` (§5.2, §12.9)
+- **制限**: 追跡していないプロセスは対象外。優先度の低下を伴わない EcoQoS は、プロセス単位ならこれまでどおりほかの確認 (STABLE では Safety Net の最大約 10 秒) で外す。スレッド単位なら Safety Net の救済で外す。救済は追跡中のプロセスを 10 秒ごとに 8 つずつ見るので、プロセスの数 N に応じて一巡に約 ceil(N/8)×10 秒かかり、外せるのはスレッドを読み書きできるときだけ (スレッドの状態を読めない環境では救済しない)。タスク マネージャーの表示の更新 (1 秒ごと) の間に一瞬見えることはある
 
 **測定用のトレース (Engine、開発用)**
 
