@@ -299,6 +299,61 @@ TEST(NextDeferredVerifyDelayMsTest, RemainingTimesAreStrictlyLater) {
 }
 
 // ============================================================
+// ThreadEventRecheckDelayMs
+// ============================================================
+// A thread start event within the rate limit of the last check is re-checked when the limit ends
+
+TEST(ThreadEventRecheckDelayMsTest, OutsideTheLimitChecksNow) {
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(1000, 1000), 0u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(200, 200), 0u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(5000, 1000), 0u);
+    // Never checked (lastEtwEnforceTime 0): the time since is the tick count, large
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(UINT64_MAX, 1000), 0u);
+}
+
+TEST(ThreadEventRecheckDelayMsTest, WithinTheLimitWaitsForTheRest) {
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(0, 1000), 1000u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(985, 1000), 15u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(999, 1000), 1u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(0, 200), 200u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(199, 200), 1u);
+}
+
+TEST(ThreadEventRecheckDelayMsTest, NoLimitNeverWaits) {
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(0, 0), 0u);
+    EXPECT_EQ(engine_logic::ThreadEventRecheckDelayMs(123, 0), 0u);
+}
+
+// A thread start request processed after the re-check (the re-check is CRITICAL and goes first) but
+// queued before it read the state (also after the queue was taken, before the read) is covered and
+// schedules no further re-check
+TEST(IsThreadEventCoveredByCheckTest, QueuedBeforeTheReadIsCovered) {
+    EXPECT_TRUE(engine_logic::IsThreadEventCoveredByCheck(5, 7));
+    EXPECT_TRUE(engine_logic::IsThreadEventCoveredByCheck(7, 7));    // the last one queued before the read
+}
+
+// Queued after the read: the event may come after the state that was read, so it is checked
+TEST(IsThreadEventCoveredByCheckTest, QueuedAfterTheReadOrNeverCheckedIsNot) {
+    EXPECT_FALSE(engine_logic::IsThreadEventCoveredByCheck(8, 7));
+    EXPECT_FALSE(engine_logic::IsThreadEventCoveredByCheck(1, 0));   // never checked
+    EXPECT_FALSE(engine_logic::IsThreadEventCoveredByCheck(0, 7));   // not queued (no number)
+}
+
+// The re-check's step is not a deferred verification step: both schedules give it no delay
+TEST(ThreadEventRecheckDelayMsTest, RecheckStepIsNotADeferredVerificationStep) {
+    static_assert(engine_logic::kThreadEventRecheckStep == 0);
+    const EnginePolicy policy{};
+    EXPECT_EQ(DeferredVerifyDelayMs(engine_logic::kThreadEventRecheckStep, policy), 0u);
+    EXPECT_EQ(FirstTrackingVerifyDelayMs(engine_logic::kThreadEventRecheckStep, policy), 0u);
+    for (uint8_t step = 1; step <= engine_logic::kFirstTrackingVerifySteps; ++step) {
+        EXPECT_GT(FirstTrackingVerifyDelayMs(step, policy), 0u) << static_cast<int>(step);
+    }
+    for (uint8_t step = 1; step <= engine_logic::kViolationVerifySteps; ++step) {
+        EXPECT_GT(DeferredVerifyDelayMs(step, policy), 0u) << static_cast<int>(step);
+    }
+}
+
+// ============================================================
 // IsCurrentDeferredRequest
 // ============================================================
 

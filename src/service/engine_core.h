@@ -45,8 +45,9 @@ enum class EnforcementRequestType : uint8_t {
 struct EnforcementRequest {
     DWORD pid;
     EnforcementRequestType type;
-    uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s (after the first enforcement of a new process: 1..6; after a violation during those, more steps at their remaining times)
+    uint8_t verifyStep;      // For DEFERRED_VERIFICATION: 1=200ms, 2=1s, 3=3s (after the first enforcement of a new process: 1..6; after a violation during those, more steps at their remaining times); 0 = the re-check of a thread start event that came within the rate limit (kThreadEventRecheckStep)
     uint32_t timerSeq;       // For DEFERRED_VERIFICATION: sequence number of the timer that sent it
+    uint64_t queueSeq = 0;   // The order it was queued in (EngineCore::enqueueSeq_; 1 from the first)
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
@@ -208,14 +209,20 @@ struct TrackedProcess {
 
     // ETW boost for PERSISTENT phase (rate-limited instant response)
     ULONGLONG lastEtwEnforceTime;    // Last ETW-triggered enforce time (for rate limiting)
+    // enqueueSeq_ just before that check read the state (0 = never): a thread start request queued
+    // up to it came before the read (IsThreadEventCoveredByCheck)
+    uint64_t threadEventCheckSeq;
 
     // EcoQoS state micro-cache (reduces NtQueryInformationProcess calls during burst)
     bool ecoQosCached;               // Cache valid flag
     bool ecoQosCachedValue;          // Cached EcoQoS state
     ULONGLONG ecoQosCacheTime;       // Cache timestamp
+    uint64_t ecoQosCacheQueueSeq;    // enqueueSeq_ just before the cached state was read
 
     // Timer handles for deferred verification and persistent enforcement
-    HANDLE deferredTimer;            // AGGRESSIVE phase deferred verification timer
+    // One-shot timer: AGGRESSIVE = deferred verification (steps 1..); STABLE / PERSISTENT = empty, or
+    // the re-check of a thread start event that came within the rate limit (step 0) and nothing else
+    HANDLE deferredTimer;
     HANDLE persistentTimer;          // PERSISTENT phase periodic enforcement timer
     DeferredVerifyContext* persistentTimerContext;  // Recurring timer context (owned pointer)
     DeferredVerifyContext* deferredTimerContext;    // One-shot timer context (owned pointer)
@@ -236,8 +243,8 @@ struct TrackedProcess {
         , consecutiveFailures(0), lastErrorCode(0)
         , rootTargetPid(0), inJobObject(false), jobAssignmentFailed(false)
         , lastViolationTime(0)
-        , lastEtwEnforceTime(0)
-        , ecoQosCached(false), ecoQosCachedValue(false), ecoQosCacheTime(0)
+        , lastEtwEnforceTime(0), threadEventCheckSeq(0)
+        , ecoQosCached(false), ecoQosCachedValue(false), ecoQosCacheTime(0), ecoQosCacheQueueSeq(0)
         , deferredTimer(nullptr), persistentTimer(nullptr)
         , persistentTimerContext(nullptr)
         , deferredTimerContext(nullptr)
@@ -249,7 +256,7 @@ struct TrackedProcess {
 struct DeferredVerifyContext {
     class EngineCore* engine;
     DWORD pid;
-    uint8_t step;  // 1, 2, or 3
+    uint8_t step;  // Deferred verification: 1.. (0 = the re-check of a thread start event); persistent: 0
     // Deferred verification timers: a sequence number unique to this timer, carried by the
     // request it sends so that a stale request is told apart from the current timer's.
     // Persistent timers: 0 (not used).
@@ -293,7 +300,8 @@ private:
     void OnProcessStart(DWORD pid, DWORD parentPid,
                         const std::wstring& imageName, const std::wstring& imagePath);
 
-    // ETW callback for thread creation events (triggers for tracked processes)
+    // ETW callback for thread creation events (triggers for tracked processes in STABLE and
+    // PERSISTENT; a check is rate-limited, and an event within the limit is re-checked when it ends)
     void OnThreadStart(DWORD threadId, DWORD ownerPid);
 
     // Main event-driven control loop
@@ -329,6 +337,20 @@ private:
     void CancelProcessTimers(TrackedProcess& tp,
                              std::vector<HANDLE>& timersToDelete,
                              std::vector<DeferredVerifyContext*>& ctxToDelete);
+
+    // Detach the one-shot timer (deferredTimer) and its context into the accumulators, deleted
+    // outside the lock. Call it before scheduling another one-shot timer while holding trackedCs_
+    // (so that ScheduleDeferredVerification never deletes a timer under the lock).
+    void DetachDeferredTimer(TrackedProcess& tp,
+                             std::vector<HANDLE>& timersToDelete,
+                             std::vector<DeferredVerifyContext*>& ctxToDelete);
+
+    // The check of a thread start event (STABLE, PERSISTENT), or its re-check once the rate limit
+    // ended (recheck: reads the state again, not from the cache). STABLE: a violation goes to
+    // AGGRESSIVE or PERSISTENT; PERSISTENT: enforces. Call with trackedCs_ held.
+    void CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now, bool recheck,
+                            std::vector<HANDLE>& timersToDelete,
+                            std::vector<DeferredVerifyContext*>& ctxToDelete);
 
     // Start persistent enforcement timer
     void StartPersistentTimer(DWORD pid);
@@ -683,6 +705,8 @@ private:
 
     // Sequence number given to each deferred verification timer (DeferredVerifyContext::seq)
     std::atomic<uint32_t> deferredTimerSeq_{0};
+    // The number given to the last request queued (EnforcementRequest::queueSeq)
+    std::atomic<uint64_t> enqueueSeq_{0};
 
     // Error log suppression map (pid, error) -> lastLogTime
     std::map<std::pair<DWORD, DWORD>, ULONGLONG> errorLogSuppression_;
@@ -725,6 +749,8 @@ private:
     // PERSISTENT Phase: Long-interval enforcement (not polling)
     static constexpr ULONGLONG PERSISTENT_ENFORCE_INTERVAL = 5000;  // 5s enforcement interval
     static constexpr ULONGLONG PERSISTENT_CLEAN_THRESHOLD = 60000;  // 60s clean to exit PERSISTENT
+    // Rate limits of the checks on thread start events. An event within the limit is re-checked
+    // once when the limit ends (one-shot timer, kThreadEventRecheckStep).
     static constexpr ULONGLONG ETW_BOOST_RATE_LIMIT = 1000;         // 1s rate limit for ETW boost in PERSISTENT
     static constexpr ULONGLONG ETW_STABLE_RATE_LIMIT = 200;          // 200ms rate limit for ETW in STABLE
     static constexpr ULONGLONG ECOQOS_CACHE_DURATION = 100;          // 100ms EcoQoS state cache TTL

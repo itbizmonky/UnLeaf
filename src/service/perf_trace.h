@@ -9,7 +9,8 @@
 //     EcoQoS was cleared
 //   - per enforcement outside ApplyOptimization: request type, total time, thread walk time/count,
 //     and when the process-level EcoQoS was cleared (before the thread walk)
-//   - per deferred verification: step and EcoQoS state
+//   - per deferred verification: step and EcoQoS state (step 0: the re-check of a thread start
+//     event that came within the rate limit, kThreadEventRecheckStep)
 //   - per scan: snapshot + map, preparation, descendant walk total (of which building an index, if
 //     the walk uses one), roots, total
 //   - every 60 s: consumer / control thread and process CPU time (and how many consumer threads

@@ -289,6 +289,12 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
+  │ レートリミット内?   │   前回の確認から 200ms 以内 (ETW_STABLE_RATE_LIMIT)
+  │   内 → 明けた時刻に │   → one-shot タイマー (段 0) で 1 回だけ確かめ直す
+  │        確かめ直し   │     (待つ間のイベントはその 1 回にまとめる)
+  └──────────┬──────────┘
+             ▼ (リミット外、または確かめ直し)
+  ┌─────────────────────┐
   │ IsEcoQoSEnabled?    │   NtQuery / GetProcessInformation
   │   OFF → no action   │
   │   ON  → violation   │
@@ -309,7 +315,8 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
 ```
   ┌─────────────────────┐
   │ Phase: PERSISTENT   │   5 秒周期タイマーで IsEcoQoSEnabled チェック
-  │                     │   + ETW Thread Start で即時ブースト (1s rate limit)
+  │                     │   + ETW Thread Start で即時ブースト (1s rate limit。
+  │                     │     リミット内のイベントは明けた時刻に確かめ直す)
   └──────────┬──────────┘
              │
              │  60 秒間 violation なし
@@ -463,7 +470,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | `FIRST_TRACKING_VERIFY_AT_MS` | 200・950・1,950・2,950・3,950・4,950 ms | 新しく追跡したプロセスの最初の強制の後の遅延検証の時刻 (強制からの時間。6 回、最後が最終。ETW が以前の設定のときは使わない。§5.2) |
 | `PERSISTENT_ENFORCE_INTERVAL` | 5,000 ms | PERSISTENT フェーズのエンフォース周期 |
 | `PERSISTENT_CLEAN_THRESHOLD` | 60,000 ms | PERSISTENT → STABLE 遷移条件 (違反なし期間) |
-| `ETW_BOOST_RATE_LIMIT` | 1,000 ms | PERSISTENT での ETW ブースト レートリミット |
+| `ETW_BOOST_RATE_LIMIT` | 1,000 ms | PERSISTENT での ETW ブースト レートリミット (リミット内のイベントは、明けた時刻に 1 回確かめ直す。§5.2) |
 | `SAFETY_NET_INTERVAL` | 10,000 ms | Safety Net チェック周期 |
 | `VIOLATION_THRESHOLD` | 3 回 | PERSISTENT 遷移に必要な違反回数 |
 | `STATS_LOG_INTERVAL` | 60,000 ms | 統計ログ出力周期 |
@@ -474,7 +481,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | `DEGRADED_SCAN_INTERVAL` | 20,000 ms | DEGRADED モードフォールバックスキャン周期 |
 | `CONFIG_DEBOUNCE_MS` | 2,000 ms | 設定変更デバウンス時間 |
 | `ERROR_LOG_SUPPRESS_MS` | 60,000 ms | エラーログ抑制ウィンドウ (同一 PID × エラーコード) |
-| `ETW_STABLE_RATE_LIMIT` | 200 ms | STABLE フェーズでの ETW スレッドイベント レートリミット |
+| `ETW_STABLE_RATE_LIMIT` | 200 ms | STABLE フェーズでの ETW スレッドイベント レートリミット (リミット内のイベントは、明けた時刻に 1 回確かめ直す。§5.2) |
 | `ECOQOS_CACHE_DURATION` | 100 ms | IsEcoQoSEnabledCached マイクロキャッシュ TTL |
 | `LIVENESS_CHECK_INTERVAL` | 60,000 ms | ゾンビ TrackedProcess 検出間隔 |
 
@@ -570,8 +577,8 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 #### STABLE フェーズ
 
 - **トリガー**: AGGRESSIVE の遅延検証パス (3 回。低遅延の設定で新しく追跡したプロセスの最初の強制の後は 6 回で、その途中で違反したときは 6 回の残りの時刻まで。以前の設定では最初の強制の後も 3 回)、または PERSISTENT の 60s clean
-- **動作**: アクティブなポーリングやタイマーなし。以下のイベントでのみ処理:
-  - ETW Thread Start → `IsEcoQoSEnabledCached` チェック (200ms レートリミット: `ETW_STABLE_RATE_LIMIT`)
+- **動作**: アクティブなポーリングや周期タイマーなし。以下のイベントでのみ処理 (one-shot タイマーは、レートリミット内のスレッドのイベントの確かめ直しにだけ使う):
+  - ETW Thread Start → `IsEcoQoSEnabledCached` チェック (200ms レートリミット: `ETW_STABLE_RATE_LIMIT`)。リミット内に届いたイベントは捨てずに、リミットが明ける時刻 (前回の確認 + 200ms) に 1 回だけ確かめ直す (下の「レートリミット内のイベントの確かめ直し」)
   - Safety Net (10s) → `IsEcoQoSEnabled` チェック
 - **遷移条件**:
   - EcoQoS violation 検知 → `violationCount++`
@@ -584,9 +591,16 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **動作**:
   - `CreateTimerQueueTimer` による 5 秒周期の recurring タイマー
   - 毎回 `IsEcoQoSEnabled` → ON なら `PulseEnforceV6`
-  - ETW Thread Start でも即時ブースト (1s rate limit: `lastEtwEnforceTime`)
+  - ETW Thread Start でも即時ブースト (1s rate limit: `lastEtwEnforceTime`)。リミット内に届いたイベントは、リミットが明ける時刻に 1 回だけ確かめ直す
 - **遷移条件**:
   - 60 秒間 violation なし (`PERSISTENT_CLEAN_THRESHOLD`) → **STABLE**
+
+#### レートリミット内のイベントの確かめ直し (STABLE・PERSISTENT)
+
+- **理由**: 低遅延の ETW の設定 (§7.1) では、イベントが約 25 ms で 1 つずつ届く。確認の直後に付けられた EcoQoS のイベントがリミットの中で捨てられると、次の確認 (PERSISTENT は 5 秒の周期、STABLE は Safety Net の 10 秒) まで解除が遅れる (実測: PERSISTENT で約 4 秒、STABLE で約 2.4 秒)。以前の設定では、イベントが 1〜2 秒遅れてまとめて届き、まとめの最初のイベントで確かめた時点で中の出来事はすべて起きた後だったので、この遅れは出なかった。
+- **動作**: リミット内に届いたら、残りの時間 (`engine_logic::ThreadEventRecheckDelayMs`) で one-shot タイマー (`deferredTimer`) を段 0 (`engine_logic::kThreadEventRecheckStep`) で予約する。すでに予約があれば何もしない (1 プロセスにつき 1 つ。待つ間のイベントはその 1 回にまとめる)。発火した要求 (`DEFERRED_VERIFICATION`、段 0) は、キャッシュを無効にして状態を読み直し、イベントでの確認と同じ処理をする (STABLE: 違反なら AGGRESSIVE か PERSISTENT へ、PERSISTENT: 強制)。確認の時刻 (`lastEtwEnforceTime`) も更新する。リミットの外のイベントで確かめるときは、待っている確かめ直しを取り消す (その確認が覆う)。要求キューは CRITICAL (確かめ直しを含む) をスレッドのイベントより先に処理するので、確かめ直しより前にキューに入ったイベントが、確かめ直しの後に処理されることがある。そこで、要求にキューに入った順の番号 (`EnforcementRequest::queueSeq`。`enqueueSeq_`) を付け、状態を読む直前の番号を記録する (`TrackedProcess::ecoQosCacheQueueSeq` → `threadEventCheckSeq`)。それ以下の番号のスレッドのイベントは、読む前にキューに入っていたので、確認済みとして扱う (`engine_logic::IsThreadEventCoveredByCheck`)。キューから取り出した後、読む前に入ったものも同じ。同じプロセスのイベントをまとめるとき (ProcessEnforcementQueue の重複の除去) は、最も新しい番号を残す。これがないと、確かめ直しの後に処理された古いイベントが、もう 1 回の確かめ直しを予約し、その確認がリミットの起点を後ろにずらす。
+- **タイマーの枠**: STABLE と PERSISTENT では、one-shot タイマーの枠は空か、この確かめ直しだけが入る。STABLE から AGGRESSIVE・PERSISTENT へ移るとき (イベント・確かめ直し・Safety Net での違反) は、先に枠を切り離してから (`DetachDeferredTimer`) 遅延検証の段 1 や持続タイマーを予約する (ロックを持ったまま `ScheduleDeferredVerification` が古いタイマーを消すことはない)。取り消した・作り直したタイマーの要求は、照合 (§13.2) で捨てる。AGGRESSIVE に移るときは必ず新しいタイマー (段 1) になるので、照合を通る段 0 の要求が AGGRESSIVE で来ることはない (来ても何もしない)。
+- **遅れ**: 確かめ直しの予約の待ちは、リミットの残り (STABLE 最大 200ms、PERSISTENT 最大 1 秒)。実際の解除の時刻には、これに ETW の配信、タイマーの発火、要求キューでの処理の遅れが加わる (タイマーのコールバックは要求をキューに積むだけで、状態は制御スレッドが読む)。確認の数は今までどおりリミットごとに 1 回で、増えるのは続けて作られたスレッドのあとの最後の 1 回と、タイマーの作成と削除だけ。
 
 ### 5.3 遷移条件まとめ
 
@@ -1579,7 +1593,7 @@ ON のときは、Service が `[PERF]` で始まる INFO の行を書く (ログ
 |---|---|---|
 | `track` | 新しいプロセスの ETW_PROCESS_START を処理するたび | ETW のイベントの時刻、配信の遅れ (受信 − 発生)、待ち行列の時間、`ApplyOptimization` の各段 (open・path・registry・enforce (うちスレッド処理と件数)・job・wait・map・defer) の時間、プロセス単位の EcoQoS を外した時刻、完了の時刻 |
 | `enf` | `ApplyOptimization` の外の `PulseEnforceV6` のたび | 要求の種類、時刻、プロセス単位の EcoQoS を外した時刻 (スレッド処理の前)、所要時間、スレッド処理の時間と件数 |
-| `verify` | 遅延検証のたび | 段 (1 から)、時刻、EcoQoS の状態 |
+| `verify` | 遅延検証のたび、とレートリミット内のイベントの確かめ直しのたび | 段 (遅延検証は 1 から。確かめ直しは 0)、時刻、EcoQoS の状態 (状態を読んだ直後、強制の前に書く) |
 | `scan` | `InitialScan` (`full`)・`ScanRunningProcessesForMissedTargets` (`backstop`)・`InitialScanForDegradedMode` (`degraded`) のたび | 一覧の取得と表の作成、準備、子孫の探索の合計 (探索で索引を作る場合は、その構築の時間も)、ルートの数、全体、プロセス数 |
 | `cpu`・`etw ids`・`deliver` | 60 秒ごと (制御スレッド) | コンシューマー・制御スレッド・プロセスの CPU 時間 (累計。コンシューマーは動いているスレッドの分で、ETW の再開で新しいスレッドになると 0 から数え直す。始まったコンシューマーの数も出す。動いていないときは -1)、Kernel-Process のイベントの ID ごとの件数、ProcessStart・ThreadStart の配信の遅れのヒストグラム (その 60 秒の分)、lost |
 
@@ -1884,6 +1898,26 @@ OnThreadStart(threadId, ownerPid)
       └── EnqueueRequest(ownerPid, ETW_THREAD_START)
 ```
 
+```
+DispatchEnforcementRequest(ETW_THREAD_START) [EngineControlLoop 上で実行]
+  │
+  ├── AGGRESSIVE → 何もしない
+  │
+  └── STABLE / PERSISTENT
+      ├── IsThreadEventCoveredByCheck(req.queueSeq, threadEventCheckSeq)
+      │   → 確認が状態を読む前にキューに入っていた → 終わり
+      ├── waitMs = ThreadEventRecheckDelayMs(now - lastEtwEnforceTime, リミット)
+      ├── waitMs != 0 (リミット内)
+      │   └── 枠が空なら ScheduleDeferredVerification(pid, 段 0, waitMs)  → 終わり
+      └── waitMs == 0
+          ├── DetachDeferredTimer()  (待っている確かめ直しを取り消す)
+          └── CheckOnThreadEvent(recheck=false)
+
+DispatchEnforcementRequest(DEFERRED_VERIFICATION, 段 0)  (照合を通ったもの)
+  ├── DetachDeferredTimer()  (発火したタイマー)
+  └── STABLE / PERSISTENT → CheckOnThreadEvent(recheck=true)  (キャッシュを無効にして読む)
+```
+
 Thread Start イベントは非常に頻繁に発火するため、`trackedProcesses_.find()` による O(1) フィルタが重要。非追跡プロセスのスレッド生成を即座にスキップする。
 
 ### 12.8 Stop() 9ステップ シャットダウンシーケンス
@@ -2122,14 +2156,17 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
       tp->persistentTimerContext = context (recurring)
 破棄:
   - DispatchEnforcementRequest(DEFERRED_VERIFICATION) → 発火したタイマーのハンドルと context を
-    timersToDelete / ctxToDelete に移す → ロック外で DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)
-    → delete context
+    timersToDelete / ctxToDelete に移す (DetachDeferredTimer) → ロック外で
+    DeleteTimerQueueTimer(INVALID_HANDLE_VALUE) → delete context
+  - ETW_THREAD_START のリミット外の確認、STABLE からの違反の遷移 → 待っている確かめ直し (段 0) を
+    DetachDeferredTimer で同じく移す
   - CancelProcessTimers() → DeleteTimerQueueTimer(INVALID_HANDLE_VALUE) → delete context
   - Stop() Step 4-5 → 収集 → Timer Queue 破棄 → delete
 ```
 
 **one-shot タイマー**: 発火したあとも、タイマーキューのタイマーは `DeleteTimerQueueTimer` を呼ぶまで残る。以前は、DispatchEnforcementRequest がハンドルを `nullptr` にするだけで削除せず、追跡したプロセスごとに最大 3 個のタイマーが、サービスの停止まで残っていた。今は、他のタイマーと同じく、ロックの外で削除し、そのあとで context を delete する (コールバックがまだ動いていても、削除が終わるのを待つ)。
 **要求とタイマーの照合**: コールバックは、context の `seq` を要求 (`EnforcementRequest::timerSeq`) に入れる。DispatchEnforcementRequest は、今の `deferredTimerContext` の `seq` と一致しない要求 (キューで待つ間に、タイマーが取り消された、作り直された、追跡が外れて作り直された) を、タイマーにもフェーズにも触れずに捨てる (`engine_logic::IsCurrentDeferredRequest`)。以前は、古い要求が、新しいタイマーの context を delete してハンドルを失っていた (その後に新しいタイマーが発火すると、解放済みの領域を読む)。
+**one-shot タイマーの使い道**: AGGRESSIVE では遅延検証 (段 1 から)。STABLE・PERSISTENT では、レートリミット内のスレッドのイベントの確かめ直し (段 0。§5.2) だけ。どちらも同じ枠 (`deferredTimer`・`deferredTimerContext`) なので、取り消し (`CancelProcessTimers`)・プロセスの削除 (§12.5)・停止 (§12.8) の後始末と照合は共通。
 **recurring タイマー**: context は再利用されるため、コールバック内では delete しない。
 
 ### 13.3 ScopedHandle 一覧
@@ -2169,6 +2206,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `DeferredVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 遅延検証タイマー遅延計算 |
 | `FirstTrackingVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 低遅延の設定で新しく追跡したプロセスの最初の強制の後の遅延検証の遅延 (6 段階。§5.2) |
 | `NextDeferredVerifyDelayMs` | `uint32_t(bool, uint8_t, uint64_t, const EnginePolicy&) noexcept` | clean だった遅延検証の次の確認までの時間 (0 = 終わり。低遅延の設定での最初の強制の後は 6 段階、違反の後と以前の設定での最初の強制の後は 3 段階。最初の強制の後の途中で違反したときは、その 6 段階の残りの時刻まで。§5.2) |
+| `ThreadEventRecheckDelayMs` | `uint32_t(uint64_t, uint64_t) noexcept` | レートリミット内に届いたスレッドのイベントの確かめ直しまでの時間 (リミットの残り。リミット外は 0 = 今すぐ確かめる。§5.2) |
+| `IsThreadEventCoveredByCheck` | `bool(uint64_t, uint64_t) noexcept` | スレッドのイベントの要求が、前回の確認 (確かめ直し) で覆われているか (状態を読む前にキューに入っていたか。§5.2) |
 | `ShouldRetryEtwStartWithLegacy` | `bool(bool, EtwStartStage, bool) noexcept` | 低遅延の設定の開始・有効化の失敗で、以前の設定でやり直すか (控え 0・1。§7.1) |
 | `CheckEtwReception` | `EtwReception(const EtwReceptionInput&, uint64_t, uint64_t) noexcept` | 低遅延のセッションの受信の確認 (控え 2。§15.3) |
 | `UpdateEtwLostTrend` | `bool(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | セッションの取りこぼしが続いているか (控え 4。§15.3) |
@@ -2177,7 +2216,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 
-全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (45 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
+全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (101 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
 
 ---
 
@@ -2721,7 +2760,7 @@ IsValidTargetEntry(entry)  ← パス
 | `FIRST_TRACKING_VERIFY_AT_MS` | 200・950・1,950・2,950・3,950・4,950 | 低遅延の設定で新しく追跡したプロセスの最初の強制の後の遅延検証 (6 回。最後が最終。途中で違反したときも、残りの時刻で確かめる。以前の設定では使わない) |
 | `PERSISTENT_ENFORCE_INTERVAL` | 5,000 | PERSISTENT エンフォース間隔 |
 | `PERSISTENT_CLEAN_THRESHOLD` | 60,000 | PERSISTENT → STABLE 条件 |
-| `ETW_BOOST_RATE_LIMIT` | 1,000 | ETW ブーストレートリミット |
+| `ETW_BOOST_RATE_LIMIT` | 1,000 | ETW ブーストレートリミット (リミット内は明けた時刻に確かめ直す) |
 | `SAFETY_NET_INTERVAL` | 10,000 | Safety Net 間隔 |
 | `VIOLATION_THRESHOLD` | 3 | PERSISTENT 遷移閾値 |
 | `STATS_LOG_INTERVAL` | 60,000 | 統計ログ間隔 |
@@ -2730,7 +2769,7 @@ IsValidTargetEntry(entry)  ← パス
 | `DEGRADED_SCAN_INTERVAL` | 20,000 | 縮退スキャン間隔 |
 | `CONFIG_DEBOUNCE_MS` | 2,000 | 設定変更デバウンス |
 | `ERROR_LOG_SUPPRESS_MS` | 60,000 | エラーログ抑制ウィンドウ |
-| `ETW_STABLE_RATE_LIMIT` | 200 | STABLE ETW レートリミット |
+| `ETW_STABLE_RATE_LIMIT` | 200 | STABLE ETW レートリミット (リミット内は明けた時刻に確かめ直す) |
 | `ECOQOS_CACHE_DURATION` | 100 | EcoQoS マイクロキャッシュ TTL |
 | `LIVENESS_CHECK_INTERVAL` | 60,000 | ゾンビプロセス検出間隔 |
 | `DIAG_LOG_INTERVAL_MS` | 30,000 (Debug) / 120,000 (Release) | [DIAG] ダンプ間隔 |
@@ -2804,7 +2843,7 @@ IsValidTargetEntry(entry)  ← パス
 |----|------|
 | `ETW_PROCESS_START` | ETW でプロセス起動検知 |
 | `ETW_THREAD_START` | ETW でスレッド生成検知 |
-| `DEFERRED_VERIFICATION` | タイマーベース遅延検証 |
+| `DEFERRED_VERIFICATION` | タイマーベース遅延検証 (段 1 から)。段 0 はレートリミット内のスレッドのイベントの確かめ直し |
 | `PERSISTENT_ENFORCE` | PERSISTENT 周期エンフォース |
 | `SAFETY_NET` | 保険チェック |
 
@@ -3081,6 +3120,10 @@ IsValidTargetEntry(entry)  ← パス
 **縮退した ETW の再試行 (Engine)**
 
 - **縮退した ETW の再試行**: `DEGRADED_ETW` に入ると、サービスを再起動するまで ETW に戻らなかった。10 分ごとに再起動を試み、Kernel-Process のイベントの受信を確認したら `NORMAL` に戻る (復帰の確認は、ヘッダーなどを除いた `GetProviderEventCount()` で行う。NORMAL からの復帰の確認も同じ)。確認の間は縮退のまま (フォールバックのスキャンを続ける)。`operationMode_` を atomic にした (IPC スレッドが読む)。アクセス拒否 (権限不足) のときは試みない。30 秒ごとの旧ヘルスチェックの再起動は `RestartETW()` に一本化し、`etwState_` と `operationMode_` を同時に更新する (失敗時のログは `Restart failed - transitioning to DEGRADED_ETW` に変わる)。判断は `engine_logic::ShouldRetryEtwFromDegraded`・`DecideEtwRecoveryStep` (§7.3, §12.9, §15.3, §15.4)。この項目は、「ETW の開始・停止の後始末」の項を前提にする
+
+**レートリミット内のスレッドのイベントを確かめ直す (Engine)**
+
+- **解除の遅れの修正**: STABLE (200ms) と PERSISTENT (1 秒) で、スレッドのイベントでの確認のレートリミットの中に届いたイベントを捨て、確かめ直していなかった。低遅延の ETW の設定でイベントが 1 つずつ届くようになり、確認の直後に付けられた EcoQoS の解除が、次の周期の確認 (PERSISTENT 5 秒、STABLE 10 秒) まで遅れていた。リミットの中に届いたイベントは、リミットが明ける時刻に 1 回だけ確かめ直すようにした (one-shot タイマーの段 0。§5.2, §13.2)
 
 **ETW のイベントを約 1 秒早く受け取る (Engine)**
 

@@ -11,6 +11,9 @@ namespace engine_logic {
 // enforcement of a newly tracked process.
 constexpr uint8_t kViolationVerifySteps     = 3;
 constexpr uint8_t kFirstTrackingVerifySteps = 6;
+// The step of the one-shot timer that re-checks a thread start event that came within the rate limit
+// (STABLE, PERSISTENT) once the limit ends. The deferred verification steps start at 1.
+constexpr uint8_t kThreadEventRecheckStep   = 0;
 
 struct EnginePolicy {
     uint32_t violationThreshold  = 3;     // violations -> PERSISTENT

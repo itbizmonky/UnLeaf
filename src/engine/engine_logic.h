@@ -75,6 +75,17 @@ uint32_t FirstTrackingVerifyDelayMs(uint8_t step, const EnginePolicy& policy) no
 uint32_t NextDeferredVerifyDelayMs(bool firstTracking, uint8_t doneStep, uint64_t sinceFirstMs,
                                    const EnginePolicy& policy) noexcept;
 
+// A thread start event (STABLE, PERSISTENT) that came sinceLastCheckMs after the last check of a
+// thread start: within the rate limit, the wait (ms, 1 or more) until the limit ends, when it is
+// re-checked once; else 0 (check it now). A rate limit of 0 never waits.
+uint32_t ThreadEventRecheckDelayMs(uint64_t sinceLastCheckMs, uint64_t rateLimitMs) noexcept;
+
+// A thread start request (requestSeq: the order it was queued in, 1 from the first) is covered by the
+// last check of a thread start if it was queued before that check read the state (checkSeq: the
+// number of the last request queued just before the read; 0 = never checked). The re-check timer's
+// request is processed before the thread start requests queued ahead of it.
+bool IsThreadEventCoveredByCheck(uint64_t requestSeq, uint64_t checkSeq) noexcept;
+
 // A DEFERRED_VERIFICATION request is the current one only if the process still has a
 // deferred timer context and the request carries that context's sequence number. Any other
 // request (from a timer that was cancelled or replaced while the request was queued) is stale

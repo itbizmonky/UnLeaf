@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cassert>
+#include <map>
 #include <memory_resource>
 #include <unordered_set>
 #include <psapi.h>
@@ -796,6 +797,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                 return;
             }
             nonCriticalQueue_.push_back(req);
+            nonCriticalQueue_.back().queueSeq = enqueueSeq_.fetch_add(1) + 1;
         } else {
             // CRITICAL: 個別上限チェック
             if (criticalQueue_.size() >= ENFORCEMENT_QUEUE_HARD_LIMIT) {
@@ -826,6 +828,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                 }
             }
             criticalQueue_.push_back(req);
+            criticalQueue_.back().queueSeq = enqueueSeq_.fetch_add(1) + 1;
         }
     }
     if (wasEmpty) {
@@ -867,14 +870,18 @@ void EngineCore::ProcessEnforcementQueue() {
     std::pmr::monotonic_buffer_resource arena(arenaBuf, sizeof(arenaBuf), &counting);
 
     std::pmr::vector<EnforcementRequest> deduped(&arena);
-    std::pmr::set<DWORD> seenEtwPids(&arena);
+    std::pmr::map<DWORD, size_t> seenEtwPids(&arena);  // PID -> index in deduped
     for (auto& req : nonCritical) {
-        // All items in nonCritical are ETW_THREAD_START; dedup by PID
-        if (seenEtwPids.count(req.pid)) {
+        // All items in nonCritical are ETW_THREAD_START; dedup by PID, keeping the latest queueSeq
+        // (a check that covers the first may not cover a later one: IsThreadEventCoveredByCheck)
+        auto seen = seenEtwPids.find(req.pid);
+        if (seen != seenEtwPids.end()) {
+            auto& kept = deduped[seen->second];
+            if (req.queueSeq > kept.queueSeq) kept.queueSeq = req.queueSeq;
             etwThreadDeduped_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        seenEtwPids.insert(req.pid);
+        seenEtwPids.emplace(req.pid, deduped.size());
         deduped.push_back(std::move(req));
     }
 
@@ -934,59 +941,30 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
 
     switch (req.type) {
         case EnforcementRequestType::ETW_THREAD_START:
-            // Thread created in tracked process - check for EcoQoS violation
-            if (tp.phase == ProcessPhase::STABLE) {
-                // Rate limit to prevent CPU burst during thread storms
-                if (now - tp.lastEtwEnforceTime < ETW_STABLE_RATE_LIMIT) {
+            // Thread created in tracked process - check for EcoQoS violation (STABLE; PERSISTENT: ETW
+            // boost, an instant response on tab switch without waiting for the 5s timer)
+            if (tp.phase == ProcessPhase::STABLE || tp.phase == ProcessPhase::PERSISTENT) {
+                // A check (the re-check, processed ahead of the thread start requests) read the state
+                // after this event was queued: nothing left to check
+                if (engine_logic::IsThreadEventCoveredByCheck(req.queueSeq, tp.threadEventCheckSeq)) {
                     break;
                 }
-                bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
-                if (ecoQoSOn) {
-                    // Violation detected via event
-                    PulseEnforceV6(tp.processHandle.get(), req.pid, true);
-                    tp.ecoQosCached = false;  // Invalidate cache after enforcement
-                    tp.violationCount++;
-                    totalViolations_.fetch_add(1);
-                    tp.lastViolationTime = now;
-
-                    tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
-                    if (tp.phase == ProcessPhase::PERSISTENT) {
-                        StartPersistentTimer(req.pid);
-                        wchar_t logBuf[256];
-                        _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) via thread event (violations=%u)",
-                                   tp.name.c_str(), req.pid, tp.violationCount);
-                        LOG_DEBUG(logBuf);
-                    } else {
-                        tp.phaseStartTime = now;
-                        tp.firstTrackingVerify = false;
-                        ScheduleDeferredVerification(req.pid, 1);
-                        wchar_t logBuf[256];
-                        _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via thread event -> AGGRESSIVE",
-                                   tp.name.c_str(), req.pid);
-                        LOG_DEBUG(logBuf);
+                // Rate limit to prevent CPU burst during thread storms. An event within the limit is
+                // re-checked once when the limit ends (one per process: later events join it), so an
+                // EcoQoS put on right after a check is not left to the 5s timer or the safety net.
+                const ULONGLONG limit = (tp.phase == ProcessPhase::STABLE)
+                    ? ETW_STABLE_RATE_LIMIT : ETW_BOOST_RATE_LIMIT;
+                const uint32_t waitMs = engine_logic::ThreadEventRecheckDelayMs(
+                    now - tp.lastEtwEnforceTime, limit);
+                if (waitMs != 0) {
+                    // The slot is empty or holds the re-check here (STABLE / PERSISTENT)
+                    if (!tp.deferredTimer) {
+                        ScheduleDeferredVerification(req.pid, engine_logic::kThreadEventRecheckStep, waitMs);
                     }
+                    break;
                 }
-                tp.lastCheckTime = now;
-                tp.lastEtwEnforceTime = now;
-            } else if (tp.phase == ProcessPhase::PERSISTENT) {
-                // ETW boost: rate-limited instant response for PERSISTENT phase
-                // Provides immediate EcoQoS correction on tab switch without waiting for 5s timer
-                if (now - tp.lastEtwEnforceTime >= ETW_BOOST_RATE_LIMIT) {
-                    bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
-                    {
-                        wchar_t logBuf[256];
-                        _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) EcoQoS=%s",
-                                   tp.name.c_str(), req.pid, ecoQoSOn ? L"ON->enforce" : L"OFF->skip");
-                        LOG_DEBUG(logBuf);
-                    }
-                    if (ecoQoSOn) {
-                        PulseEnforceV6(tp.processHandle.get(), req.pid, true);
-                        tp.ecoQosCached = false;  // Invalidate cache after enforcement
-                        tp.lastViolationTime = now;
-                    }
-                    tp.lastEtwEnforceTime = now;
-                    tp.lastCheckTime = now;
-                }
+                DetachDeferredTimer(tp, timersToDelete, ctxToDelete);  // a waiting re-check: this check covers it
+                CheckOnThreadEvent(tp, req.pid, now, false, timersToDelete, ctxToDelete);
             }
             break;
 
@@ -1000,19 +978,22 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     req.timerSeq)) {
                 break;
             }
+            // The re-check of a thread start event that came within the rate limit (STABLE,
+            // PERSISTENT). Every move to AGGRESSIVE schedules step 1 with a new timer, so a current
+            // step-0 request never comes in AGGRESSIVE (nothing to do then).
+            if (req.verifyStep == engine_logic::kThreadEventRecheckStep) {
+                DetachDeferredTimer(tp, timersToDelete, ctxToDelete);  // the timer that fired
+                if (tp.phase == ProcessPhase::STABLE || tp.phase == ProcessPhase::PERSISTENT) {
+                    CheckOnThreadEvent(tp, req.pid, now, true, timersToDelete, ctxToDelete);
+                }
+                break;
+            }
             // Timer-based verification during AGGRESSIVE phase
             if (tp.phase == ProcessPhase::AGGRESSIVE) {
                 // The one-shot timer that fired stays in the timer queue until it is deleted:
                 // detach it here and delete it (then its context) outside the lock, like the
                 // other timers (DeleteTimerQueueTimer waits for a callback still running).
-                if (tp.deferredTimer && timerQueue_) {
-                    timersToDelete.push_back(tp.deferredTimer);
-                    ctxToDelete.push_back(tp.deferredTimerContext);
-                } else {
-                    delete tp.deferredTimerContext;
-                }
-                tp.deferredTimerContext = nullptr;
-                tp.deferredTimer = nullptr;
+                DetachDeferredTimer(tp, timersToDelete, ctxToDelete);
 
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 PERF_ONLY(perf::Verify(req.pid, req.verifyStep, ecoQoSOn);)
@@ -1104,6 +1085,9 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     totalViolations_.fetch_add(1);
                     tp.lastViolationTime = now;
 
+                    // A waiting thread-event re-check: this check covers it, and the slot must be
+                    // empty before ScheduleDeferredVerification below (no timer deletion under the lock)
+                    DetachDeferredTimer(tp, timersToDelete, ctxToDelete);
                     tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
                     if (tp.phase == ProcessPhase::PERSISTENT) {
                         StartPersistentTimer(req.pid);
@@ -1593,6 +1577,80 @@ void EngineCore::CancelProcessTimers(TrackedProcess& tp,
         tp.persistentTimerContext = nullptr;
         tp.persistentTimer        = nullptr;
     }
+}
+
+// Detach the one-shot timer: the handle and context go to the accumulators (deleted outside the lock;
+// DeleteTimerQueueTimer waits for a callback still running)
+void EngineCore::DetachDeferredTimer(TrackedProcess& tp,
+                                     std::vector<HANDLE>& timersToDelete,
+                                     std::vector<DeferredVerifyContext*>& ctxToDelete) {
+    if (tp.deferredTimer && timerQueue_) {
+        timersToDelete.push_back(tp.deferredTimer);
+        ctxToDelete.push_back(tp.deferredTimerContext);
+    } else {
+        delete tp.deferredTimerContext;
+    }
+    tp.deferredTimerContext = nullptr;
+    tp.deferredTimer        = nullptr;
+}
+
+// The check of a thread start event, or its re-check once the rate limit ended (trackedCs_ held)
+void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now, bool recheck,
+                                    std::vector<HANDLE>& timersToDelete,
+                                    std::vector<DeferredVerifyContext*>& ctxToDelete) {
+    if (recheck) tp.ecoQosCached = false;  // read the state again (the event came after the last read)
+    const bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
+    if (recheck) {
+        PERF_ONLY(perf::Verify(pid, engine_logic::kThreadEventRecheckStep, ecoQoSOn);)
+    }
+    const wchar_t* via = recheck ? L"thread event re-check" : L"thread event";
+
+    if (tp.phase == ProcessPhase::STABLE) {
+        if (ecoQoSOn) {
+            // Violation detected via event
+            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            tp.ecoQosCached = false;  // Invalidate cache after enforcement
+            tp.violationCount++;
+            totalViolations_.fetch_add(1);
+            tp.lastViolationTime = now;
+
+            // The slot must be empty before the next one-shot timer is scheduled (no timer deletion
+            // under the lock)
+            DetachDeferredTimer(tp, timersToDelete, ctxToDelete);
+            tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
+            if (tp.phase == ProcessPhase::PERSISTENT) {
+                StartPersistentTimer(pid);
+                wchar_t logBuf[256];
+                _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) via %s (violations=%u)",
+                           tp.name.c_str(), pid, via, tp.violationCount);
+                LOG_DEBUG(logBuf);
+            } else {
+                tp.phaseStartTime = now;
+                tp.firstTrackingVerify = false;
+                ScheduleDeferredVerification(pid, 1);
+                wchar_t logBuf[256];
+                _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via %s -> AGGRESSIVE",
+                           tp.name.c_str(), pid, via);
+                LOG_DEBUG(logBuf);
+            }
+        }
+    } else if (tp.phase == ProcessPhase::PERSISTENT) {
+        {
+            wchar_t logBuf[256];
+            _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu)%s EcoQoS=%s",
+                       tp.name.c_str(), pid, recheck ? L" re-check" : L"",
+                       ecoQoSOn ? L"ON->enforce" : L"OFF->skip");
+            LOG_DEBUG(logBuf);
+        }
+        if (ecoQoSOn) {
+            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            tp.ecoQosCached = false;  // Invalidate cache after enforcement
+            tp.lastViolationTime = now;
+        }
+    }
+    tp.lastCheckTime = now;
+    tp.lastEtwEnforceTime = now;
+    tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;  // when the state used here was read
 }
 
 // Start persistent enforcement timer (5s recurring)
@@ -2364,8 +2422,10 @@ bool EngineCore::IsEcoQoSEnabledCached(TrackedProcess& tp, ULONGLONG now) {
             static_cast<uint64_t>(ECOQOS_CACHE_DURATION))) {
         return tp.ecoQosCachedValue;
     }
+    const uint64_t queuedBefore = enqueueSeq_.load();  // requests queued up to here come before the read
     bool result = IsEcoQoSEnabled(tp.processHandle.get());
     tp.ecoQosCached = true;
+    tp.ecoQosCacheQueueSeq = queuedBefore;
     tp.ecoQosCachedValue = result;
     tp.ecoQosCacheTime = now;
     return result;

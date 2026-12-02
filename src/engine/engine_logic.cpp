@@ -87,6 +87,16 @@ uint32_t NextDeferredVerifyDelayMs(bool firstTracking, uint8_t doneStep, uint64_
     return 0;
 }
 
+uint32_t ThreadEventRecheckDelayMs(uint64_t sinceLastCheckMs, uint64_t rateLimitMs) noexcept {
+    if (sinceLastCheckMs >= rateLimitMs) return 0;
+    const uint64_t rest = rateLimitMs - sinceLastCheckMs;   // 1 or more
+    return (rest > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(rest);
+}
+
+bool IsThreadEventCoveredByCheck(uint64_t requestSeq, uint64_t checkSeq) noexcept {
+    return requestSeq != 0 && requestSeq <= checkSeq;
+}
+
 bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept {
     return hasContext && contextSeq == requestSeq;
 }
