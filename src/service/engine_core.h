@@ -38,7 +38,8 @@ enum class EnforcementRequestType : uint8_t {
     ETW_THREAD_START,        // Thread created in tracked process (EcoQoS trigger)
     DEFERRED_VERIFICATION,   // Timer-based verification during AGGRESSIVE phase
     PERSISTENT_ENFORCE,      // Periodic enforcement for PERSISTENT phase
-    SAFETY_NET               // Insurance consistency check (not monitoring)
+    SAFETY_NET,              // Insurance consistency check (not monitoring)
+    ETW_PRIORITY_CHANGE      // A thread of a tracked process lowered its priority (EcoQoS trigger; NON-CRITICAL)
 };
 
 // Enforcement request structure (queued for processing by EngineControlLoop)
@@ -305,6 +306,10 @@ private:
     // PERSISTENT; a check is rate-limited, and an event within the limit is re-checked when it ends)
     void OnThreadStart(DWORD threadId, DWORD ownerPid);
 
+    // ETW callback for a lowered thread priority (any phase): an application that puts EcoQoS on
+    // lowers a priority at the same time. Queues a check for a tracked process.
+    void OnPriorityChange(DWORD pid, DWORD threadId);
+
     // Main event-driven control loop
     // Waits on: stopEvent, configChangeHandle, safetyNetTimer, enforcementRequestEvent
     void EngineControlLoop();
@@ -352,6 +357,20 @@ private:
     void CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now, bool recheck,
                             std::vector<HANDLE>& timersToDelete,
                             std::vector<DeferredVerifyContext*>& ctxToDelete);
+
+    // A violation found in STABLE by an event check (thread start, priority change): enforce,
+    // count it, then AGGRESSIVE (deferred verification from step 1) or PERSISTENT. `via` names the
+    // check for the log. Call with trackedCs_ held.
+    void HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+                               std::vector<HANDLE>& timersToDelete,
+                               std::vector<DeferredVerifyContext*>& ctxToDelete);
+
+    // EcoQoS found ON by the check of a priority change, in any phase, handled as the phase's own
+    // checks handle a violation: STABLE as a thread event, AGGRESSIVE as a deferred verification,
+    // PERSISTENT as the 5 s enforcement. Call with trackedCs_ held.
+    void EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+                                 std::vector<HANDLE>& timersToDelete,
+                                 std::vector<DeferredVerifyContext*>& ctxToDelete);
 
     // Start persistent enforcement timer
     void StartPersistentTimer(DWORD pid);
@@ -691,6 +710,10 @@ private:
     // Queue deduplication counters
     std::atomic<uint32_t> etwThreadDeduped_{0};
     std::atomic<uint32_t> prioDeduped_{0};   // priority change requests merged (same PID and TID)
+
+    // Priority change checks (Stats line "prio")
+    std::atomic<uint64_t> prioEvents_{0};    // priority change requests checked (tracked processes)
+    std::atomic<uint64_t> prioOn_{0};        // ... that found process-level EcoQoS ON
 
     // Enforcement telemetry counters
     std::atomic<uint32_t> enforceCount_{0};

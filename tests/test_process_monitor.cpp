@@ -329,7 +329,7 @@ TEST_F(ProcessMonitorTest, ProviderEventCountGrowsWithKernelProcessEvents) {
 // No ETW session is started here: no privilege needed.
 TEST(ProcessMonitorSettingsTest, LowLatencyAndLegacySettingsHaveTheMeasuredValues) {
     const EtwSessionSettings& s = ProcessMonitor::kLowLatencySettings;
-    EXPECT_EQ(s.matchAnyKeyword, 0x30ull);   // PROCESS | THREAD
+    EXPECT_EQ(s.matchAnyKeyword, 0xB0ull);   // PROCESS | THREAD | CPU_PRIORITY
     EXPECT_EQ(s.bufferSizeKb, 16u);
     EXPECT_EQ(s.minimumBuffers, 8u);
     EXPECT_EQ(s.maximumBuffers, 64u);
@@ -441,4 +441,56 @@ TEST_F(ProcessMonitorTest, LegacySessionAfterTheSwitchStillDelivers) {
     monitor.Stop();
     EXPECT_GT(monitor.GetProcessStartCount(), 0u);
     EXPECT_GT(monitor.GetThreadStartCount(), 0u);
+}
+
+// A thread that lowers its own priority is reported with this process and that thread; raising it
+// back is not reported.
+TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
+    SeenPids seen;
+    OwnThreadStarts threads;
+    std::mutex m;
+    std::vector<std::pair<DWORD, DWORD>> lowered;   // (pid, tid) of this process
+    ProcessMonitor monitor(UniquePrefix(L"Priority"));
+
+    ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback(), [&](DWORD pid, DWORD tid) {
+        if (pid != GetCurrentProcessId()) return;
+        std::lock_guard<std::mutex> lk(m);
+        lowered.emplace_back(pid, tid);
+    }));
+    ASSERT_FALSE(monitor.UsesLegacySession()) << "the low-latency settings were rejected";
+    ASSERT_TRUE(WaitUntil([&] { return threads.Count() > 0; }, 10000, [] { RunShortThread(); }))
+        << "the session delivered no ThreadStart";
+
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ASSERT_NE(stop, nullptr);
+    DWORD tid = 0;
+    HANDLE worker = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        WaitForSingleObject(static_cast<HANDLE>(p), INFINITE);
+        return 0;
+    }, stop, 0, &tid);
+    ASSERT_NE(worker, nullptr);
+
+    auto has = [&](DWORD t) {
+        std::lock_guard<std::mutex> lk(m);
+        for (const auto& e : lowered) if (e.second == t) return true;
+        return false;
+    };
+    ASSERT_TRUE(SetThreadPriority(worker, THREAD_PRIORITY_LOWEST));
+    EXPECT_TRUE(WaitUntil([&] { return has(tid); }, 5000)) << "no lowered priority of the thread";
+    EXPECT_GT(monitor.GetPriorityEventCount(), 0u);
+    EXPECT_GT(monitor.GetPriorityLoweredCount(), 0u);
+
+    {
+        std::lock_guard<std::mutex> lk(m);
+        lowered.clear();
+    }
+    ASSERT_TRUE(SetThreadPriority(worker, THREAD_PRIORITY_HIGHEST));
+    Sleep(500);
+    EXPECT_FALSE(has(tid)) << "a raised priority was reported";
+
+    monitor.Stop();
+    SetEvent(stop);
+    WaitForSingleObject(worker, 5000);
+    CloseHandle(worker);
+    CloseHandle(stop);
 }

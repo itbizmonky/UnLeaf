@@ -25,17 +25,23 @@ namespace unleaf {
 // Static instance for callback routing
 std::atomic<ProcessMonitor*> ProcessMonitor::instance_{nullptr};
 
-// Kernel-Process keywords (manifest): WINEVENT_KEYWORD_PROCESS 0x10, WINEVENT_KEYWORD_THREAD 0x20
-static constexpr ULONGLONG kKeywordProcess = 0x10;
-static constexpr ULONGLONG kKeywordThread  = 0x20;
+// Kernel-Process keywords (manifest): WINEVENT_KEYWORD_PROCESS 0x10, WINEVENT_KEYWORD_THREAD 0x20,
+// WINEVENT_KEYWORD_CPU_PRIORITY 0x80 (CpuBasePriorityChange id 7, CpuPriorityChange id 8)
+static constexpr ULONGLONG kKeywordProcess     = 0x10;
+static constexpr ULONGLONG kKeywordThread      = 0x20;
+static constexpr ULONGLONG kKeywordCpuPriority = 0x80;
 
 // Only the process and thread events, in small buffers shared by all CPUs that are flushed every
 // 25 ms. Measured on Windows 11 Build 26300 (2026-12, 60 s next to a legacy session): the same
 // ProcessStart / ThreadStart events, delivered in p50 18-28 ms / p99 28-38 ms (legacy: p50
 // 0.9-1.3 s, p99 ~2 s), 98% fewer Kernel-Process events, no lost events.
+// The CPU priority events: an application that puts EcoQoS on lowers a priority at the same time
+// (measured 2026-12: every one of 12 EcoQoS changes in real use came with a CpuBasePriorityChange of
+// that process or thread). They add about 400 events/s (id 7 about 90/s); no lost events, and the
+// idle cost stayed within the spread of the measurement.
 const EtwSessionSettings ProcessMonitor::kLowLatencySettings = {
     L"low-latency",
-    kKeywordProcess | kKeywordThread,
+    kKeywordProcess | kKeywordThread | kKeywordCpuPriority,
     16, 8, 64,   // 16 KB buffers, 8 to 64 (1 MB at most)
     EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING | EVENT_TRACE_USE_MS_FLUSH_TIMER,
     25,          // ms
@@ -76,6 +82,7 @@ static const GUID KernelProcessProviderGuid = {
 static constexpr USHORT EVENT_ID_PROCESS_START = 1;
 static constexpr USHORT EVENT_ID_PROCESS_STOP = 2;
 static constexpr USHORT EVENT_ID_THREAD_START = 3;
+static constexpr USHORT EVENT_ID_CPU_BASE_PRIORITY_CHANGE = 7;
 
 ProcessMonitor::ProcessMonitor(const std::wstring& sessionPrefix)
     : sessionHandle_(0)
@@ -163,7 +170,8 @@ ProcessMonitor::~ProcessMonitor() {
     Stop();
 }
 
-bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback) {
+bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback,
+                           PriorityChangeCallback priorityCallback) {
     std::lock_guard<std::mutex> life(lifecycleMtx_);
     if (running_.load()) {
         return true;  // Already running
@@ -177,6 +185,8 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     lastStartStatus_ = 0;
     processCallback_ = processCallback;
     threadCallback_ = threadCallback;
+    priorityCallback_ = priorityCallback;
+    for (auto& slot : priorityLayouts_) slot = PriorityLayoutSlot{};  // no consumer thread runs here
     instance_.store(this, std::memory_order_release);
     stopRequested_ = false;
 
@@ -185,6 +195,8 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
     providerEventCount_ = 0;
     processStartCount_ = 0;
     threadStartCount_ = 0;
+    priorityEventCount_ = 0;
+    priorityLoweredCount_ = 0;
     lostEventCount_ = 0;
     lastLostLogTime_ = 0;
     lastEventTime_ = 0;
@@ -242,8 +254,8 @@ bool ProcessMonitor::Start(ProcessStartCallback processCallback, ThreadStartCall
             sessionHandle_ = newSession;
         }
 
-        // Enable the Kernel-Process provider with the settings' keyword: PROCESS | THREAD for
-        // the low-latency settings, 0 (every event) for the legacy ones. An earlier note (seen on
+        // Enable the Kernel-Process provider with the settings' keyword: PROCESS | THREAD |
+        // CPU_PRIORITY for the low-latency settings, 0 (every event) for the legacy ones. An earlier note (seen on
         // Build 26200) said a non-zero MatchAnyKeyword excluded every event; measured on Windows
         // 11 Build 26300 (2026-12), 0x30 delivers the same ProcessStart / ThreadStart events as 0.
         // With the legacy buffers it adds about 0.5 s of delay (fewer events fill the buffers
@@ -535,6 +547,79 @@ void WINAPI ProcessMonitor::EventRecordCallback(PEVENT_RECORD pEvent) {
         }
         return;
     }
+
+    // A thread's base priority changed. Only a lowered one is passed on: the engine checks the
+    // process and the thread for EcoQoS (an application lowers a priority when it puts EcoQoS on).
+    if (eventId == EVENT_ID_CPU_BASE_PRIORITY_CHANGE) {
+        self->priorityEventCount_.fetch_add(1, std::memory_order_relaxed);
+        if (!self->priorityCallback_) return;
+        engine_logic::PriorityChange change;
+        if (!self->ReadPriorityChangeEvent(pEvent, change)) return;
+        if (!engine_logic::IsPriorityLowered(change.oldPriority, change.newPriority)) return;
+        self->priorityLoweredCount_.fetch_add(1, std::memory_order_relaxed);
+        self->priorityCallback_(static_cast<DWORD>(change.pid), static_cast<DWORD>(change.tid));
+        return;
+    }
+}
+
+// The size of a plain integer field of a TDH description (0 for anything else)
+static uint32_t PlainIntegerSize(const EVENT_PROPERTY_INFO& p) {
+    if (p.Flags & (PropertyStruct | PropertyParamLength | PropertyParamCount |
+                   PropertyParamFixedLength | PropertyParamFixedCount)) {
+        return 0;
+    }
+    if (p.count != 1) return 0;
+    switch (p.nonStructType.InType) {
+        case TDH_INTYPE_INT8:  case TDH_INTYPE_UINT8:  return 1;
+        case TDH_INTYPE_INT16: case TDH_INTYPE_UINT16: return 2;
+        case TDH_INTYPE_INT32: case TDH_INTYPE_UINT32: case TDH_INTYPE_HEXINT32: return 4;
+        default: return 0;
+    }
+}
+
+bool ProcessMonitor::ReadPriorityChangeEvent(PEVENT_RECORD pEvent, engine_logic::PriorityChange& out) {
+    const UCHAR version = pEvent->EventHeader.EventDescriptor.Version;
+    const bool header32 = (pEvent->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+
+    PriorityLayoutSlot* slot = nullptr;
+    for (auto& s : priorityLayouts_) {
+        if (s.used && s.version == version && s.header32 == header32) { slot = &s; break; }
+    }
+    if (!slot) {
+        // The first event of this version: learn its layout from TDH once
+        for (auto& s : priorityLayouts_) {
+            if (!s.used) { slot = &s; break; }
+        }
+        if (!slot) return false;  // more versions than slots: not used
+        slot->used = true;
+        slot->version = version;
+        slot->header32 = header32;
+        slot->layout = engine_logic::PriorityChangeLayout{};
+
+        std::vector<engine_logic::PriorityChangeField> fields;
+        DWORD size = 0;
+        if (TdhGetEventInformation(pEvent, 0, nullptr, nullptr, &size) == ERROR_INSUFFICIENT_BUFFER &&
+            size > 0 && size <= 64 * 1024) {
+            std::vector<BYTE> buf(size);
+            auto* info = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+            if (TdhGetEventInformation(pEvent, 0, nullptr, info, &size) == ERROR_SUCCESS) {
+                for (ULONG i = 0; i < info->TopLevelPropertyCount && i < 4; ++i) {
+                    const EVENT_PROPERTY_INFO& p = info->EventPropertyInfoArray[i];
+                    if (p.NameOffset >= size) break;
+                    const wchar_t* name = reinterpret_cast<const wchar_t*>(buf.data() + p.NameOffset);
+                    const size_t maxChars = (size - p.NameOffset) / sizeof(wchar_t);
+                    fields.push_back({ std::wstring(name, wcsnlen(name, maxChars)), PlainIntegerSize(p) });
+                }
+            }
+        }
+        slot->layout = engine_logic::ParsePriorityChangeLayout(fields);
+        if (!slot->layout.valid) {
+            LOG_INFO(L"[ETW] CPU priority change events (version " + std::to_wstring(version) +
+                     L") have an unexpected layout - not used");
+        }
+    }
+    return engine_logic::ReadPriorityChange(slot->layout, static_cast<const uint8_t*>(pEvent->UserData),
+                                            pEvent->UserDataLength, out);
 }
 
 bool ProcessMonitor::ParseProcessStartEvent(PEVENT_RECORD pEvent,

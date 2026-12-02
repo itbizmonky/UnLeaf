@@ -373,6 +373,9 @@ void EngineCore::Start() {
         },
         [this](DWORD threadId, DWORD ownerPid) {
             this->OnThreadStart(threadId, ownerPid);
+        },
+        [this](DWORD pid, DWORD threadId) {
+            this->OnPriorityChange(pid, threadId);
         }
     );
 
@@ -660,6 +663,17 @@ void EngineCore::OnThreadStart(DWORD threadId, DWORD ownerPid) {
     }
 }
 
+// ETW callback for a lowered thread priority (any phase)
+void EngineCore::OnPriorityChange(DWORD pid, DWORD threadId) {
+    if (stopRequested_.load()) return;
+    if (pid == 0 || pid == 4) return;   // Idle, System
+    if (!IsTracked(pid)) return;
+
+    EnforcementRequest req(pid, EnforcementRequestType::ETW_PRIORITY_CHANGE);
+    req.tid = threadId;
+    EnqueueRequest(req);
+}
+
 // === Event-Driven Engine Control Loop ===
 
 void EngineCore::EngineControlLoop() {
@@ -778,10 +792,11 @@ void EngineCore::EngineControlLoop() {
 
 // Enqueue enforcement request (called from ETW callbacks and timer callbacks)
 // §9.14-A: 2-queue CRITICAL/NON-CRITICAL split with TOTAL_LIMIT absolute guarantee.
-// ETW_THREAD_START = NON-CRITICAL (droppable at SOFT_LIMIT).
+// ETW_THREAD_START, ETW_PRIORITY_CHANGE = NON-CRITICAL (droppable at SOFT_LIMIT).
 // All other types = CRITICAL (eviction from nonCritical first, then oldest-CRITICAL rotation).
 void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
-    const bool isCritical = (req.type != EnforcementRequestType::ETW_THREAD_START);
+    const bool isCritical = (req.type != EnforcementRequestType::ETW_THREAD_START &&
+                             req.type != EnforcementRequestType::ETW_PRIORITY_CHANGE);
     bool wasEmpty;
     {
         CSLockGuard lock(queueCs_);
@@ -970,6 +985,31 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 CheckOnThreadEvent(tp, req.pid, now, false, timersToDelete, ctxToDelete);
             }
             break;
+
+        case EnforcementRequestType::ETW_PRIORITY_CHANGE: {
+            // A thread of this process lowered its priority: an application that puts EcoQoS on does
+            // it at the same time. Checked in every phase, with no rate limit (the check is cheap and
+            // enforcement happens only when EcoQoS is on). The cached state is used only when it was
+            // read after this request was queued (after the priority was lowered).
+            if (!engine_logic::IsThreadEventCoveredByCheck(req.queueSeq, tp.ecoQosCacheQueueSeq)) {
+                tp.ecoQosCached = false;
+            }
+            const ProcessPhase phaseBefore = tp.phase;
+            const bool ecoQoSOn = IsEcoQoSEnabledCached(tp, now);
+            prioEvents_.fetch_add(1, std::memory_order_relaxed);
+            if (ecoQoSOn) {
+                prioOn_.fetch_add(1, std::memory_order_relaxed);
+                EnforceOnPriorityChange(tp, req.pid, now, L"priority change", timersToDelete, ctxToDelete);
+            }
+            tp.lastCheckTime = now;
+            // STABLE / PERSISTENT: this is a check of the state as the thread event checks are (a
+            // waiting re-check of a thread start stays, and reads the state again when it comes)
+            if (phaseBefore != ProcessPhase::AGGRESSIVE) {
+                tp.lastEtwEnforceTime = now;
+                tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;
+            }
+            break;
+        }
 
         case EnforcementRequestType::DEFERRED_VERIFICATION:
             // A request that does not belong to the current timer (the process was re-tracked,
@@ -1610,32 +1650,7 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
 
     if (tp.phase == ProcessPhase::STABLE) {
         if (ecoQoSOn) {
-            // Violation detected via event
-            PulseEnforceV6(tp.processHandle.get(), pid, true);
-            tp.ecoQosCached = false;  // Invalidate cache after enforcement
-            tp.violationCount++;
-            totalViolations_.fetch_add(1);
-            tp.lastViolationTime = now;
-
-            // The slot must be empty before the next one-shot timer is scheduled (no timer deletion
-            // under the lock)
-            DetachDeferredTimer(tp, timersToDelete, ctxToDelete);
-            tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
-            if (tp.phase == ProcessPhase::PERSISTENT) {
-                StartPersistentTimer(pid);
-                wchar_t logBuf[256];
-                _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) via %s (violations=%u)",
-                           tp.name.c_str(), pid, via, tp.violationCount);
-                LOG_DEBUG(logBuf);
-            } else {
-                tp.phaseStartTime = now;
-                tp.firstTrackingVerify = false;
-                ScheduleDeferredVerification(pid, 1);
-                wchar_t logBuf[256];
-                _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via %s -> AGGRESSIVE",
-                           tp.name.c_str(), pid, via);
-                LOG_DEBUG(logBuf);
-            }
+            HandleStableViolation(tp, pid, now, via, timersToDelete, ctxToDelete);
         }
     } else if (tp.phase == ProcessPhase::PERSISTENT) {
         {
@@ -1654,6 +1669,91 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
     tp.lastCheckTime = now;
     tp.lastEtwEnforceTime = now;
     tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;  // when the state used here was read
+}
+
+// A violation found in STABLE by an event check (trackedCs_ held)
+void EngineCore::HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+                                       std::vector<HANDLE>& timersToDelete,
+                                       std::vector<DeferredVerifyContext*>& ctxToDelete) {
+    PulseEnforceV6(tp.processHandle.get(), pid, true);
+    tp.ecoQosCached = false;  // Invalidate cache after enforcement
+    tp.violationCount++;
+    totalViolations_.fetch_add(1);
+    tp.lastViolationTime = now;
+
+    // The slot must be empty before the next one-shot timer is scheduled (no timer deletion
+    // under the lock)
+    DetachDeferredTimer(tp, timersToDelete, ctxToDelete);
+    tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
+    if (tp.phase == ProcessPhase::PERSISTENT) {
+        StartPersistentTimer(pid);
+        wchar_t logBuf[256];
+        _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) via %s (violations=%u)",
+                   tp.name.c_str(), pid, via, tp.violationCount);
+        LOG_DEBUG(logBuf);
+    } else {
+        tp.phaseStartTime = now;
+        tp.firstTrackingVerify = false;
+        ScheduleDeferredVerification(pid, 1);
+        wchar_t logBuf[256];
+        _snwprintf_s(logBuf, _TRUNCATE, L"[VIOLATION] %s (PID:%lu) via %s -> AGGRESSIVE",
+                   tp.name.c_str(), pid, via);
+        LOG_DEBUG(logBuf);
+    }
+}
+
+// EcoQoS found ON by the check of a priority change (trackedCs_ held)
+void EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
+                                         std::vector<HANDLE>& timersToDelete,
+                                         std::vector<DeferredVerifyContext*>& ctxToDelete) {
+    switch (tp.phase) {
+        case ProcessPhase::STABLE:
+            // As a violation found by a thread start event
+            HandleStableViolation(tp, pid, now, via, timersToDelete, ctxToDelete);
+            break;
+
+        case ProcessPhase::AGGRESSIVE: {
+            // As a violation found by a deferred verification: the verification starts again from
+            // step 1, or PERSISTENT
+            {
+                wchar_t logBuf[256];
+                _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) %s EcoQoS=ON",
+                           tp.name.c_str(), pid, via);
+                LOG_DEBUG(logBuf);
+            }
+            tp.violationCount++;
+            totalViolations_.fetch_add(1);
+            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            tp.ecoQosCached = false;
+            tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
+            CancelProcessTimers(tp, timersToDelete, ctxToDelete);
+            if (tp.phase == ProcessPhase::PERSISTENT) {
+                StartPersistentTimer(pid);
+                wchar_t logBuf[256];
+                _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) violations=%u",
+                           tp.name.c_str(), pid, tp.violationCount);
+                LOG_DEBUG(logBuf);
+            } else {
+                tp.phaseStartTime = now;
+                tp.firstTrackingVerify = false;
+                ScheduleDeferredVerification(pid, 1);
+            }
+            break;
+        }
+
+        case ProcessPhase::PERSISTENT: {
+            // As a violation found by the 5 s enforcement (no rate limit here: enforcement happens
+            // only when EcoQoS is on, so its count is the count of the application's changes)
+            wchar_t logBuf[256];
+            _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) %s EcoQoS=ON",
+                       tp.name.c_str(), pid, via);
+            LOG_DEBUG(logBuf);
+            PulseEnforceV6(tp.processHandle.get(), pid, true);
+            tp.ecoQosCached = false;
+            tp.lastViolationTime = now;
+            break;
+        }
+    }
 }
 
 // Start persistent enforcement timer (5s recurring)
@@ -1749,6 +1849,9 @@ bool EngineCore::RestartETW() {
         },
         [this](DWORD threadId, DWORD ownerPid) {
             this->OnThreadStart(threadId, ownerPid);
+        },
+        [this](DWORD pid, DWORD threadId) {
+            this->OnPriorityChange(pid, threadId);
         }
     );
 
@@ -2128,6 +2231,15 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                 LOG_DEBUG(engine_logic::FormatPersistentList(items, kPersistentListMaxChars));
             }
         }
+        // The checks of priority changes (cumulative), in every phase: also while all are STABLE
+        if (count > 0) {
+            wchar_t prioBuf[192];
+            swprintf_s(prioBuf, L"Stats: prio(ev:%llu on:%llu dedup:%u)",
+                       prioEvents_.load(std::memory_order_relaxed),
+                       prioOn_.load(std::memory_order_relaxed),
+                       prioDeduped_.load(std::memory_order_relaxed));
+            LOG_DEBUG(prioBuf);
+        }
         lastStatsLogTime_ = now;
     }
 
@@ -2180,15 +2292,16 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         const wchar_t* modeStr = (operationMode_ == OperationMode::NORMAL)
                                  ? L"NORMAL" : L"DEGRADED_ETW";
 
-        wchar_t diagBuf[416];
+        wchar_t diagBuf[480];
         swprintf_s(diagBuf,
             L"[DIAG] wait(reg:%llu unreg:%llu fail:%llu delta:%lld) "
             L"tracked=%zu watchMap=%zu deferCtx=%zu errSup=%zu handles=%u "
-            L"etwEvents=%u etwLost=%u etwAge=%s mode=%s twFallback=%u",
+            L"etwEvents=%u etwLost=%u etwAge=%s mode=%s twFallback=%u prioEv=%u prioLow=%u",
             regCnt, unregCnt, unregFail, waitDelta,
             trackedSz, watchMapSz, deferCtxCnt, errSupSz, handleCount,
             etwEvents, etwLostDelta, etwAgeBuf, modeStr,
-            threadWalkFallbackCount_.load(std::memory_order_relaxed));
+            threadWalkFallbackCount_.load(std::memory_order_relaxed),
+            processMonitor_.GetPriorityEventCount(), processMonitor_.GetPriorityLoweredCount());
         LOG_DEBUG(diagBuf);
 
         lastDiagLogTime_ = now;

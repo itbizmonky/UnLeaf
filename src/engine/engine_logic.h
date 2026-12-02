@@ -252,6 +252,48 @@ ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes);
 // reachable descendant comes once and the root never does. Iterative: no recursion depth limit.
 std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid);
 
+// --- Kernel-Process CpuBasePriorityChange (event id 7): a thread's base priority changed ---
+// Its payload (Windows 11 Build 26300 manifest): ProcessID (UInt32), ThreadID (UInt32),
+// OldPriority (UInt8), NewPriority (UInt8). The layout is taken from the event's own description
+// (TDH) once per event version, so another layout on another Windows build is read correctly or
+// not used at all.
+
+// One top-level field of the event: its name and its size when it is a plain integer of 1, 2 or
+// 4 bytes (0 otherwise: a string, a structure, an array, a pointer, ...).
+struct PriorityChangeField {
+    std::wstring name;
+    uint32_t size;
+};
+
+// Where the four values are in the payload.
+struct PriorityChangeLayout {
+    bool valid = false;
+    uint32_t offset[4] = {};   // ProcessID, ThreadID, OldPriority, NewPriority
+    uint32_t size[4] = {};
+};
+
+// Valid only when the first four fields are ProcessID, ThreadID, OldPriority and NewPriority (in
+// this order, names compared without case) and each is a plain integer (size 1, 2 or 4). The
+// offsets follow from the sizes (the fields are packed).
+PriorityChangeLayout ParsePriorityChangeLayout(const std::vector<PriorityChangeField>& fields);
+
+struct PriorityChange {
+    uint32_t pid = 0;
+    uint32_t tid = 0;
+    uint32_t oldPriority = 0;
+    uint32_t newPriority = 0;
+};
+
+// Reads the four values (little endian). False when the layout is not valid or the payload is too
+// short for it.
+bool ReadPriorityChange(const PriorityChangeLayout& layout, const uint8_t* data, size_t length,
+                        PriorityChange& out) noexcept;
+
+// Only a lowered priority can come with EcoQoS (Chromium and Electron lower the priority class to
+// IDLE when they put EcoQoS on; a thread lowers its own priority with it). UnLeaf's own enforcement
+// only raises priorities, so it never triggers itself.
+bool IsPriorityLowered(uint32_t oldPriority, uint32_t newPriority) noexcept;
+
 // The kinds of NON-CRITICAL requests (droppable, high frequency), for DedupNonCritical.
 enum class NonCriticalKind : uint8_t {
     ThreadStart,     // a thread start in a tracked process: one check per process is enough

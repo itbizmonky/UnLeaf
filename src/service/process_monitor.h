@@ -5,6 +5,8 @@
 #include "../common/types.h"
 #include <evntrace.h>
 #include <evntcons.h>
+// After evntrace.h: its StartTrace macro must apply to engine_logic.h the same way in every file
+#include "../engine/engine_logic.h"
 #include <functional>
 #include <thread>
 #include <atomic>
@@ -24,6 +26,11 @@ using ProcessStartCallback = std::function<void(DWORD pid, DWORD parentPid,
 
 // Callback type for thread start events (used to detect EcoQoS re-enablement triggers)
 using ThreadStartCallback = std::function<void(DWORD threadId, DWORD ownerPid)>;
+
+// Callback type for a lowered thread base priority (Kernel-Process CpuBasePriorityChange, id 7):
+// the process and the thread from the payload. Called only when the new priority is below the old
+// one: an application that puts EcoQoS on lowers a priority with it (see engine_logic).
+using PriorityChangeCallback = std::function<void(DWORD pid, DWORD threadId)>;
 
 // The settings of the monitor's ETW session: which Kernel-Process events it asks for, and how
 // they are buffered and flushed. The delivery delay to a real-time consumer is set by these
@@ -52,7 +59,10 @@ public:
     // threadCallback: Optional, called on thread creation events for tracked processes
     // Start() and Stop() are serialized with each other. A consumer that ended by itself
     // (OpenTraceW failure, ProcessTrace returning) is reclaimed before a new one is started.
-    bool Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback = nullptr);
+    // priorityCallback: Optional, called when a thread's base priority is lowered (any process;
+    //   the low-latency settings ask for these events, the legacy ones receive every event)
+    bool Start(ProcessStartCallback processCallback, ThreadStartCallback threadCallback = nullptr,
+               PriorityChangeCallback priorityCallback = nullptr);
 
     // Stop monitoring. Safe to call any number of times and in any state: whatever is
     // left (consumer thread, trace handle, session) is reclaimed.
@@ -90,6 +100,11 @@ public:
     // Counted by event id, before any parsing or callback.
     uint32_t GetProcessStartCount() const { return processStartCount_.load(); }
     uint32_t GetThreadStartCount() const { return threadStartCount_.load(); }
+
+    // CpuBasePriorityChange events received in the current session, and those with a lowered
+    // priority that were passed to the callback (reset by Start()).
+    uint32_t GetPriorityEventCount() const { return priorityEventCount_.load(); }
+    uint32_t GetPriorityLoweredCount() const { return priorityLoweredCount_.load(); }
 
     // GetTickCount64() when the current session was started (0 before any Start())
     ULONGLONG GetSessionStartTime() const { return startTime_.load(); }
@@ -162,6 +177,8 @@ private:
     std::atomic<uint32_t> providerEventCount_{0};  // Kernel-Process provider events (see GetProviderEventCount)
     std::atomic<uint32_t> processStartCount_{0};   // see GetProcessStartCount
     std::atomic<uint32_t> threadStartCount_{0};    // see GetThreadStartCount
+    std::atomic<uint32_t> priorityEventCount_{0};   // see GetPriorityEventCount
+    std::atomic<uint32_t> priorityLoweredCount_{0}; // see GetPriorityLoweredCount
     std::atomic<bool>     legacySession_{false};   // see UseLegacySession
     // One-shot diagnostic: the keyword and id of the session's first Kernel-Process event
     std::atomic<bool>     firstProviderEventLogged_{false};
@@ -185,6 +202,21 @@ private:
     // Callbacks
     ProcessStartCallback processCallback_;
     ThreadStartCallback threadCallback_;
+    PriorityChangeCallback priorityCallback_;
+
+    // The payload layout of CpuBasePriorityChange, learned from TDH once per event version and
+    // header kind (32/64-bit). Touched only by the consumer thread; cleared by Start() before the
+    // consumer thread is created. A version that does not fit (or a fifth one) is not used.
+    struct PriorityLayoutSlot {
+        bool used = false;
+        UCHAR version = 0;
+        bool header32 = false;
+        engine_logic::PriorityChangeLayout layout;
+    };
+    static constexpr size_t kPriorityLayoutSlots = 4;
+    PriorityLayoutSlot priorityLayouts_[kPriorityLayoutSlots];
+    // Reads a CpuBasePriorityChange event; false when its layout is not usable
+    bool ReadPriorityChangeEvent(PEVENT_RECORD pEvent, engine_logic::PriorityChange& out);
 
     // Session name prefix of this instance (kSessionNamePrefix for the service)
     std::wstring sessionPrefix_;

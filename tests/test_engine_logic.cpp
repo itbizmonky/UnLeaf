@@ -1101,3 +1101,83 @@ TEST(DedupNonCriticalTest, EmptyInputClearsTheOutput) {
     DedupNonCritical(nullptr, 0, out, c);
     EXPECT_TRUE(out.empty());
 }
+
+// ============================================================
+// CpuBasePriorityChange: layout, reading, lowered
+// ============================================================
+
+namespace {
+using engine_logic::IsPriorityLowered;
+using engine_logic::ParsePriorityChangeLayout;
+using engine_logic::PriorityChange;
+using engine_logic::PriorityChangeField;
+using engine_logic::PriorityChangeLayout;
+using engine_logic::ReadPriorityChange;
+
+std::vector<PriorityChangeField> Fields(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    return { {L"ProcessID", a}, {L"ThreadID", b}, {L"OldPriority", c}, {L"NewPriority", d} };
+}
+}  // namespace
+
+// The layout of Windows 11 Build 26300: UInt32, UInt32, UInt8, UInt8
+TEST(PriorityChangeLayoutTest, TheMeasuredLayout) {
+    const PriorityChangeLayout l = ParsePriorityChangeLayout(Fields(4, 4, 1, 1));
+    ASSERT_TRUE(l.valid);
+    EXPECT_EQ(l.offset[0], 0u);
+    EXPECT_EQ(l.offset[1], 4u);
+    EXPECT_EQ(l.offset[2], 8u);
+    EXPECT_EQ(l.offset[3], 9u);
+    EXPECT_EQ(l.size[3], 1u);
+}
+
+TEST(PriorityChangeLayoutTest, OtherIntegerSizesArePacked) {
+    const PriorityChangeLayout l = ParsePriorityChangeLayout(Fields(4, 2, 2, 4));
+    ASSERT_TRUE(l.valid);
+    EXPECT_EQ(l.offset[1], 4u);
+    EXPECT_EQ(l.offset[2], 6u);
+    EXPECT_EQ(l.offset[3], 8u);
+}
+
+TEST(PriorityChangeLayoutTest, NamesAreComparedWithoutCaseAndMoreFieldsAreAllowed) {
+    std::vector<PriorityChangeField> f = { {L"processid", 4}, {L"THREADID", 4}, {L"oldpriority", 1},
+                                           {L"NewPriority", 1}, {L"Extra", 0} };
+    EXPECT_TRUE(ParsePriorityChangeLayout(f).valid);
+}
+
+TEST(PriorityChangeLayoutTest, NotUsedWhenAFieldIsNotAPlainIntegerOrMissingOrRenamed) {
+    EXPECT_FALSE(ParsePriorityChangeLayout(Fields(8, 4, 1, 1)).valid);   // 8 bytes
+    EXPECT_FALSE(ParsePriorityChangeLayout(Fields(4, 4, 0, 1)).valid);   // not an integer
+    EXPECT_FALSE(ParsePriorityChangeLayout(Fields(4, 4, 3, 1)).valid);
+    std::vector<PriorityChangeField> three = { {L"ProcessID", 4}, {L"ThreadID", 4}, {L"OldPriority", 1} };
+    EXPECT_FALSE(ParsePriorityChangeLayout(three).valid);
+    std::vector<PriorityChangeField> swapped = { {L"ThreadID", 4}, {L"ProcessID", 4},
+                                                 {L"OldPriority", 1}, {L"NewPriority", 1} };
+    EXPECT_FALSE(ParsePriorityChangeLayout(swapped).valid);
+    EXPECT_FALSE(ParsePriorityChangeLayout({}).valid);
+}
+
+TEST(ReadPriorityChangeTest, ReadsLittleEndianValues) {
+    const PriorityChangeLayout l = ParsePriorityChangeLayout(Fields(4, 4, 1, 1));
+    const uint8_t data[10] = { 0x34, 0x12, 0x00, 0x00,  0x78, 0x56, 0x01, 0x00,  8, 4 };
+    PriorityChange c;
+    ASSERT_TRUE(ReadPriorityChange(l, data, sizeof(data), c));
+    EXPECT_EQ(c.pid, 0x1234u);
+    EXPECT_EQ(c.tid, 0x15678u);
+    EXPECT_EQ(c.oldPriority, 8u);
+    EXPECT_EQ(c.newPriority, 4u);
+}
+
+TEST(ReadPriorityChangeTest, ShortPayloadOrInvalidLayoutIsNotRead) {
+    const PriorityChangeLayout l = ParsePriorityChangeLayout(Fields(4, 4, 1, 1));
+    const uint8_t data[10] = {};
+    PriorityChange c;
+    EXPECT_FALSE(ReadPriorityChange(l, data, 9, c));
+    EXPECT_FALSE(ReadPriorityChange(l, nullptr, 10, c));
+    EXPECT_FALSE(ReadPriorityChange(PriorityChangeLayout{}, data, sizeof(data), c));
+}
+
+TEST(IsPriorityLoweredTest, OnlyALowerNewPriority) {
+    EXPECT_TRUE(IsPriorityLowered(8, 4));
+    EXPECT_FALSE(IsPriorityLowered(8, 8));
+    EXPECT_FALSE(IsPriorityLowered(4, 13));
+}

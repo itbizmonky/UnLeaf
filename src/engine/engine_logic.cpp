@@ -282,6 +282,60 @@ std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t ro
     return out;
 }
 
+namespace {
+bool SameNameIgnoringCase(const std::wstring& a, const wchar_t* b) {
+    size_t i = 0;
+    for (; i < a.size() && b[i] != L'\0'; ++i) {
+        wchar_t x = a[i], y = b[i];
+        if (x >= L'A' && x <= L'Z') x = static_cast<wchar_t>(x - L'A' + L'a');
+        if (y >= L'A' && y <= L'Z') y = static_cast<wchar_t>(y - L'A' + L'a');
+        if (x != y) return false;
+    }
+    return i == a.size() && b[i] == L'\0';
+}
+}  // namespace
+
+PriorityChangeLayout ParsePriorityChangeLayout(const std::vector<PriorityChangeField>& fields) {
+    static const wchar_t* const kNames[4] = { L"ProcessID", L"ThreadID", L"OldPriority", L"NewPriority" };
+    PriorityChangeLayout layout;
+    if (fields.size() < 4) return layout;
+    uint32_t offset = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const uint32_t size = fields[i].size;
+        if (size != 1 && size != 2 && size != 4) return layout;
+        if (!SameNameIgnoringCase(fields[i].name, kNames[i])) return layout;
+        layout.offset[i] = offset;
+        layout.size[i] = size;
+        offset += size;
+    }
+    layout.valid = true;
+    return layout;
+}
+
+bool ReadPriorityChange(const PriorityChangeLayout& layout, const uint8_t* data, size_t length,
+                        PriorityChange& out) noexcept {
+    if (!layout.valid || !data) return false;
+    uint32_t v[4] = {};
+    for (size_t i = 0; i < 4; ++i) {
+        const size_t end = static_cast<size_t>(layout.offset[i]) + layout.size[i];
+        if (layout.size[i] == 0 || layout.size[i] > 4 || end > length) return false;
+        uint32_t x = 0;
+        for (uint32_t b = 0; b < layout.size[i]; ++b) {
+            x |= static_cast<uint32_t>(data[layout.offset[i] + b]) << (8 * b);
+        }
+        v[i] = x;
+    }
+    out.pid = v[0];
+    out.tid = v[1];
+    out.oldPriority = v[2];
+    out.newPriority = v[3];
+    return true;
+}
+
+bool IsPriorityLowered(uint32_t oldPriority, uint32_t newPriority) noexcept {
+    return newPriority < oldPriority;
+}
+
 void DedupNonCritical(const NonCriticalItem* items, size_t count,
                       std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
                       std::pmr::memory_resource* scratch) {
