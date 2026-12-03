@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include "engine/engine_logic.h"
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -1035,6 +1036,192 @@ TEST(CollectDescendantPidsTest, LongChainNeedsNoRecursion) {
     ASSERT_EQ(out.size(), depth);
     EXPECT_EQ(out.front(), 8u);
     EXPECT_EQ(out.back(), depth * 4 + 4);
+}
+
+// ============================================================
+// The basic process list (SystemBasicProcessInformation)
+// ============================================================
+
+namespace {
+using engine_logic::BasicListStatus;
+using engine_logic::ClassifyBasicListStatus;
+using engine_logic::ListedProcess;
+using engine_logic::ParseBasicProcessList;
+
+// Builds the bytes the query writes: the entries one after another (each 48 bytes, the next offset
+// rounded up to 8), the names after all entries, the name pointers into the buffer itself.
+struct BasicListBuilder {
+    struct Item { uint64_t pid, parent; std::wstring name; };
+    BasicListBuilder() = default;
+    BasicListBuilder(const BasicListBuilder&) = delete;   // the name pointers point into this object
+    BasicListBuilder& operator=(const BasicListBuilder&) = delete;
+    std::vector<Item> items;
+    alignas(8) uint8_t bytes[4096] = {};
+    size_t len = 0;
+
+    template <typename T> void Put(size_t off, T v) { std::memcpy(bytes + off, &v, sizeof(T)); }
+    template <typename T> T Get(size_t off) const { T v; std::memcpy(&v, bytes + off, sizeof(T)); return v; }
+
+    size_t Build() {
+        const size_t namesAt = items.size() * engine_logic::kBasicEntrySize;
+        size_t nameOff = namesAt;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const size_t e = i * engine_logic::kBasicEntrySize;
+            const bool last = (i + 1 == items.size());
+            Put<uint32_t>(e, last ? 0u : static_cast<uint32_t>(engine_logic::kBasicEntrySize));
+            Put<uint64_t>(e + engine_logic::kBasicEntryPidOffset, items[i].pid);
+            Put<uint64_t>(e + engine_logic::kBasicEntryParentOffset, items[i].parent);
+            const uint16_t nameBytes = static_cast<uint16_t>(items[i].name.size() * 2);
+            Put<uint16_t>(e + engine_logic::kBasicEntryNameLenOffset, nameBytes);
+            Put<uint16_t>(e + engine_logic::kBasicEntryNameMaxOffset, static_cast<uint16_t>(nameBytes + 2));
+            Put<uint64_t>(e + engine_logic::kBasicEntryNameBufOffset,
+                          nameBytes ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bytes + nameOff)) : 0);
+            std::memcpy(bytes + nameOff, items[i].name.data(), nameBytes);
+            nameOff += nameBytes + 2;
+        }
+        len = nameOff;
+        return len;
+    }
+    bool Parse(std::vector<ListedProcess>& out) const { return ParseBasicProcessList(bytes, len, out); }
+};
+
+// Built in place: the name pointers are addresses inside `b` itself, so a builder is never copied
+void MakeThreeProcesses(BasicListBuilder& b) {
+    b.items = { { 0, 0, L"" }, { 4, 0, L"System" }, { 9120, 4, L"chrome.exe" } };
+    b.Build();
+}
+} // namespace
+
+TEST(ClassifyBasicListStatusTest, EachStatus) {
+    EXPECT_EQ(ClassifyBasicListStatus(0), BasicListStatus::Success);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000004u)), BasicListStatus::Grow);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000023u)), BasicListStatus::Grow);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000003u)), BasicListStatus::Unavailable);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000002u)), BasicListStatus::Unavailable);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC00000BBu)), BasicListStatus::Unavailable);
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000017u)), BasicListStatus::Transient);   // no memory
+    EXPECT_EQ(ClassifyBasicListStatus(static_cast<int32_t>(0xC0000022u)), BasicListStatus::Transient);   // access denied
+}
+
+TEST(ParseBasicProcessListTest, ReadsEveryEntryInOrder) {
+    BasicListBuilder b;
+    MakeThreeProcesses(b);
+    std::vector<ListedProcess> out;
+    ASSERT_TRUE(b.Parse(out));
+    ASSERT_EQ(out.size(), 3u);
+    EXPECT_EQ(out[0].pid, 0u);    EXPECT_EQ(out[0].parentPid, 0u); EXPECT_EQ(out[0].name, L"");
+    EXPECT_EQ(out[1].pid, 4u);    EXPECT_EQ(out[1].parentPid, 0u); EXPECT_EQ(out[1].name, L"System");
+    EXPECT_EQ(out[2].pid, 9120u); EXPECT_EQ(out[2].parentPid, 4u); EXPECT_EQ(out[2].name, L"chrome.exe");
+}
+
+TEST(ParseBasicProcessListTest, OneEntry) {
+    BasicListBuilder b;
+    b.items = { { 77, 66, L"a.exe" } };
+    b.Build();
+    std::vector<ListedProcess> out;
+    ASSERT_TRUE(b.Parse(out));
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out[0].name, L"a.exe");
+}
+
+TEST(ParseBasicProcessListTest, RejectsTooFewBytes) {
+    BasicListBuilder b;
+    MakeThreeProcesses(b);
+    std::vector<ListedProcess> out{ { 1, 1, L"x" } };
+    EXPECT_FALSE(ParseBasicProcessList(b.bytes, 0, out));
+    EXPECT_TRUE(out.empty());
+    EXPECT_FALSE(ParseBasicProcessList(b.bytes, engine_logic::kBasicEntrySize - 1, out));
+    EXPECT_FALSE(ParseBasicProcessList(nullptr, 100, out));
+    // The second entry does not fit: the bytes end inside it
+    EXPECT_FALSE(ParseBasicProcessList(b.bytes, engine_logic::kBasicEntrySize + 20, out));
+    EXPECT_TRUE(out.empty());
+}
+
+TEST(ParseBasicProcessListTest, RejectsABadOffsetToTheNextEntry) {
+    for (const uint32_t next : { 8u, 47u, 52u, 4000u, 0xFFFFFFF8u }) {
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint32_t>(0, next);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out)) << next;
+        EXPECT_TRUE(out.empty()) << next;
+    }
+}
+
+TEST(ParseBasicProcessListTest, RejectsANameOutsideTheBytes) {
+    const size_t e = engine_logic::kBasicEntrySize * 2;   // chrome.exe
+    {   // before the buffer
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint64_t>(e + engine_logic::kBasicEntryNameBufOffset, reinterpret_cast<uintptr_t>(b.bytes) - 2);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+    {   // runs past the end
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint64_t>(e + engine_logic::kBasicEntryNameBufOffset, reinterpret_cast<uintptr_t>(b.bytes) + b.len - 4);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+    {   // null with a length
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint64_t>(e + engine_logic::kBasicEntryNameBufOffset, 0);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+}
+
+TEST(ParseBasicProcessListTest, RejectsABadNameLength) {
+    const size_t e = engine_logic::kBasicEntrySize * 2;
+    {   // odd
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint16_t>(e + engine_logic::kBasicEntryNameLenOffset, 19);
+        b.Put<uint16_t>(e + engine_logic::kBasicEntryNameMaxOffset, 22);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+    {   // above its maximum
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint16_t>(e + engine_logic::kBasicEntryNameMaxOffset, 10);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+}
+
+TEST(ParseBasicProcessListTest, RejectsAnIdAbove32Bits) {
+    {
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint64_t>(engine_logic::kBasicEntrySize + engine_logic::kBasicEntryPidOffset, 0x100000004ull);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+    {
+        BasicListBuilder b;
+        MakeThreeProcesses(b);
+        b.Put<uint64_t>(engine_logic::kBasicEntrySize + engine_logic::kBasicEntryParentOffset, 0x100000000ull);
+        std::vector<ListedProcess> out;
+        EXPECT_FALSE(b.Parse(out));
+    }
+}
+
+TEST(ParseBasicProcessListTest, NextOffsetLargerThanAnEntryIsFollowed) {
+    // An entry followed by 8 bytes of padding
+    BasicListBuilder b;
+    b.items = { { 4, 0, L"" }, { 8, 4, L"" } };
+    b.Build();
+    std::memmove(b.bytes + 56, b.bytes + 48, 48);
+    b.Put<uint32_t>(0, 56);
+    b.len = 104;
+    std::vector<ListedProcess> out;
+    ASSERT_TRUE(b.Parse(out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[1].pid, 8u);
+    EXPECT_EQ(out[1].parentPid, 4u);
 }
 
 // ============================================================

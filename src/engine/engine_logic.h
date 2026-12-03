@@ -271,6 +271,41 @@ ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes);
 // reachable descendant comes once and the root never does. Iterative: no recursion depth limit.
 std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid);
 
+// --- The process list of the scans (process_list.h) ---
+
+// One process of the list: its id, its parent's id and its image file name (empty for pid 0).
+struct ListedProcess {
+    uint32_t pid;
+    uint32_t parentPid;
+    std::wstring name;
+};
+
+// What a status of NtQuerySystemInformation(SystemBasicProcessInformation) means for the caller.
+enum class BasicListStatus {
+    Success,       // the list is in the buffer
+    Grow,          // the buffer is too small: try again with a larger one
+    Unavailable,   // this Windows does not know the class: never try it again in this run
+    Transient      // another failure: the PC-wide Toolhelp list this time, the basic list next time
+};
+BasicListStatus ClassifyBasicListStatus(int32_t status);
+
+// The layout of one SYSTEM_BASICPROCESS_INFORMATION entry on x64 (SDK 10.0.26100 winternl.h):
+// NextEntryOffset (ULONG) @0, UniqueProcessId (HANDLE) @8, InheritedFromUniqueProcessId (HANDLE) @16,
+// SequenceNumber (ULONG64) @24, ImageName (UNICODE_STRING: Length @32, MaximumLength @34, Buffer @40).
+constexpr size_t kBasicEntrySize          = 48;
+constexpr size_t kBasicEntryPidOffset     = 8;
+constexpr size_t kBasicEntryParentOffset  = 16;
+constexpr size_t kBasicEntryNameLenOffset = 32;
+constexpr size_t kBasicEntryNameMaxOffset = 34;
+constexpr size_t kBasicEntryNameBufOffset = 40;
+
+// Reads the list the query wrote: `len` bytes from `buf` (the query's return length). The name of an
+// entry points into the same buffer; `buf` must be its real address. False, with `out` empty, when the
+// content does not fit the layout: an entry or a name outside the bytes, an offset to the next entry
+// smaller than an entry or not a multiple of 8, an odd name length or one above its maximum, an id
+// above 32 bits. The order of the entries is kept.
+bool ParseBasicProcessList(const uint8_t* buf, size_t len, std::vector<ListedProcess>& out);
+
 // --- Kernel-Process CpuBasePriorityChange (event id 7): a thread's base priority changed ---
 // Its payload (Windows 11 Build 26300 manifest): ProcessID (UInt32), ThreadID (UInt32),
 // OldPriority (UInt8), NewPriority (UInt8). The layout is taken from the event's own description

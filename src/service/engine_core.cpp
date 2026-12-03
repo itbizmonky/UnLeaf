@@ -3,6 +3,7 @@
 #include "engine_core.h"
 #include "../common/process_throttle.h"
 #include "thread_throttle.h"
+#include "process_list.h"
 #include <algorithm>
 #include <functional>
 #include <chrono>
@@ -1483,15 +1484,12 @@ void EngineCore::HandleSafetyNetCheck() {
 // lastScannedPid_ is monotonically increasing (std::max) to prevent permanent starvation.
 void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
     PERF_ONLY(perf::ScanBegin(L"backstop");)
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    ScopedSnapshot scoped = MakeScopedSnapshot(snap);
+    std::vector<ListedProcess> processes;
+    if (ListProcesses(processes) == ProcessListMethod::None) return;
     PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 
-    PROCESSENTRY32W pe = {};
-    pe.dwSize = sizeof(pe);
-    if (!Process32FirstW(snap, &pe)) return;
-
+    // The walk below is the former walk of the Toolhelp snapshot, over the list in the same order
+    size_t idx = 0;
     int scanned = 0;
     // lastScannedPid_ = 0 の場合は先頭からスキャン（初回 or pass2 折り返し後）
     // PID wrap（UINT32_MAX 到達）は実用上発生しないが、仮に起きても
@@ -1500,7 +1498,8 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
 
     // パス1: lastScannedPid_ 以降のエントリを処理
     do {
-        DWORD pid = pe.th32ProcessID;
+        const ListedProcess& pe = processes[idx];
+        DWORD pid = pe.pid;
         if (!passedOffset) {
             if (pid > lastScannedPid_) passedOffset = true;
             else continue;
@@ -1510,31 +1509,29 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
         lastScannedPid_ = std::max(lastScannedPid_, pid);
         bool alreadyTracked;
         { CSLockGuard lk(trackedCs_); alreadyTracked = trackedProcesses_.count(pid) > 0; }
-        if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.szExeFile))
+        if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str()))
             safetyRecoveredCount_.fetch_add(1, std::memory_order_relaxed);
         scanned++;  // budget はスキャン数で消費（追跡済みを含む全エントリ）
-    } while (scanned < maxScan && Process32NextW(snap, &pe));
+    } while (scanned < maxScan && ++idx < processes.size());
 
     // パス2: パス1で offset 未到達 かつ budget 残あり → 先頭から折り返し
     if (!passedOffset && scanned < maxScan) {
         lastScannedPid_ = 0;
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                DWORD pid = pe.th32ProcessID;
-                lastScannedPid_ = pid;
-                bool alreadyTracked;
-                { CSLockGuard lk(trackedCs_); alreadyTracked = trackedProcesses_.count(pid) > 0; }
-                if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.szExeFile))
-                    safetyRecoveredCount_.fetch_add(1, std::memory_order_relaxed);
-                scanned++;
-            } while (scanned < maxScan && Process32NextW(snap, &pe));
-        }
+        idx = 0;
+        do {
+            const ListedProcess& pe = processes[idx];
+            DWORD pid = pe.pid;
+            lastScannedPid_ = pid;
+            bool alreadyTracked;
+            { CSLockGuard lk(trackedCs_); alreadyTracked = trackedProcesses_.count(pid) > 0; }
+            if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str()))
+                safetyRecoveredCount_.fetch_add(1, std::memory_order_relaxed);
+            scanned++;
+        } while (scanned < maxScan && ++idx < processes.size());
     }
 
     // §9.18 #1: 全走査完了時は lastScannedPid_=0 にリセット
-    // scanned < maxScan で抜けた = Process32NextW(snap,&pe) が false を返した
-    // = snapshot 末尾に到達 = 次 tick は先頭から再開すべき。
+    // scanned < maxScan で抜けた = 一覧の末尾に到達 = 次 tick は先頭から再開すべき。
     // 既存の単調増加 round-robin (lastScannedPid_ = std::max(...)) では、
     // 高 PID の短命プロセスが現れると低 PID の chrome が永続的に scan 対象外となるため、
     // 全走査完了を契機に強制リセットする。
@@ -1544,7 +1541,7 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
     PERF_ONLY(perf::ScanEnd(static_cast<size_t>(scanned));)
 }
 
-// §9.18 #4: Lightweight Toolhelp32 probe for ETW stall detection.
+// §9.18 #4: Lightweight process-list probe for ETW stall detection.
 // Returns true if any running process matches targetNameSet_ or pathTargetFileNames_.
 // No descendant collection, no policy work, no handle opening. Bails out at first hit.
 bool EngineCore::HasAnyTargetRunning() const {
@@ -1565,22 +1562,17 @@ bool EngineCore::HasAnyTargetRunning() const {
         localPathFileNames = pathTargetFileNames_;
     }
 
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    ScopedSnapshot scoped = MakeScopedSnapshot(snap);
+    std::vector<ListedProcess> processes;
+    if (ListProcesses(processes) == ProcessListMethod::None) return false;
 
-    PROCESSENTRY32W pe = {};
-    pe.dwSize = sizeof(pe);
-    if (!Process32FirstW(snap, &pe)) return false;
-
-    do {
-        if (IsCriticalProcess(pe.szExeFile)) continue;
-        std::wstring lowerName = FoldCase(pe.szExeFile);
+    for (const ListedProcess& pe : processes) {
+        if (IsCriticalProcess(pe.name)) continue;
+        std::wstring lowerName = FoldCase(pe.name);
         if (localNames.count(lowerName) > 0 ||
             localPathFileNames.count(lowerName) > 0) {
             return true;
         }
-    } while (Process32NextW(snap, &pe));
+    }
 
     return false;
 }
@@ -3128,10 +3120,8 @@ void EngineCore::InitialScanForDegradedMode() {
     // DEGRADED_ETW mode fallback: scan all processes
     // This is only called when ETW is unavailable
     PERF_ONLY(perf::ScanBegin(L"degraded");)
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return;
-
-    ScopedSnapshot scopedSnapshot = MakeScopedSnapshot(snapshot);
+    std::vector<ListedProcess> processes;
+    if (ListProcesses(processes) == ProcessListMethod::None) return;
     PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 
     std::set<std::wstring> localNameTargets;
@@ -3153,43 +3143,39 @@ void EngineCore::InitialScanForDegradedMode() {
         return localPathFileNames.count(lowerName) > 0 || localPathAliasNames.count(lowerName) > 0;
     };
 
-    PROCESSENTRY32W pe32;
-    pe32.dwSize = sizeof(PROCESSENTRY32W);
     PERF_ONLY(size_t perfProcesses = 0;)
 
-    if (Process32FirstW(scopedSnapshot.get(), &pe32)) {
-        do {
-            PERF_ONLY(++perfProcesses;)
-            DWORD pid = pe32.th32ProcessID;
-            const std::wstring name(pe32.szExeFile);
-            DWORD parentPid = pe32.th32ParentProcessID;
+    for (const ListedProcess& entry : processes) {
+        PERF_ONLY(++perfProcesses;)
+        DWORD pid = entry.pid;
+        const std::wstring& name = entry.name;
+        DWORD parentPid = entry.parentPid;
 
-            if (IsTracked(pid)) continue;
-            if (IsCriticalProcess(name)) continue;
+        if (IsTracked(pid)) continue;
+        if (IsCriticalProcess(name)) continue;
 
-            std::wstring lowerName = FoldCase(name);
-            bool isNameTarget = (localNameTargets.count(lowerName) > 0);
-            bool isChild = IsTrackedParent(parentPid);
+        std::wstring lowerName = FoldCase(name);
+        bool isNameTarget = (localNameTargets.count(lowerName) > 0);
+        bool isChild = IsTrackedParent(parentPid);
 
-            if (isNameTarget || isChild) {
-                ApplyOptimizationFromScan(pid, name, isChild, parentPid);
-                continue;
-            }
+        if (isNameTarget || isChild) {
+            ApplyOptimizationFromScan(pid, name, isChild, parentPid);
+            continue;
+        }
 
-            // Path-based check
-            if (pathTargetsActive && maybePathTarget(lowerName)) {
-                DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
-                HANDLE hProc = OpenProcess(access, FALSE, pid);
-                if (hProc) {
-                    ScopedHandle scoped = MakeScopedHandle(hProc);
-                    std::wstring fullPath = ResolveProcessPath(scoped.get());
-                    if (!fullPath.empty() && localPathTargets.count(fullPath) > 0) {
-                        ApplyOptimizationWithHandle(pid, name, false, 0,
-                                                     std::move(scoped), fullPath);
-                    }
+        // Path-based check
+        if (pathTargetsActive && maybePathTarget(lowerName)) {
+            DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
+            HANDLE hProc = OpenProcess(access, FALSE, pid);
+            if (hProc) {
+                ScopedHandle scoped = MakeScopedHandle(hProc);
+                std::wstring fullPath = ResolveProcessPath(scoped.get());
+                if (!fullPath.empty() && localPathTargets.count(fullPath) > 0) {
+                    ApplyOptimizationWithHandle(pid, name, false, 0,
+                                                 std::move(scoped), fullPath);
                 }
             }
-        } while (Process32NextW(scopedSnapshot.get(), &pe32));
+        }
     }
     PERF_ONLY(perf::ScanEnd(perfProcesses);)
 }
@@ -3197,10 +3183,8 @@ void EngineCore::InitialScanForDegradedMode() {
 void EngineCore::InitialScan() {
     // Scan for existing target processes at startup
     PERF_ONLY(perf::ScanBegin(L"full");)
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return;
-
-    ScopedSnapshot scopedSnapshot = MakeScopedSnapshot(snapshot);
+    std::vector<ListedProcess> processes;
+    if (ListProcesses(processes) == ProcessListMethod::None) return;
 
     // Build process map
     struct ProcessInfo {
@@ -3209,13 +3193,8 @@ void EngineCore::InitialScan() {
     };
     std::map<DWORD, ProcessInfo> processMap;
 
-    PROCESSENTRY32W pe32;
-    pe32.dwSize = sizeof(PROCESSENTRY32W);
-
-    if (Process32FirstW(scopedSnapshot.get(), &pe32)) {
-        do {
-            processMap[pe32.th32ProcessID] = { pe32.szExeFile, pe32.th32ParentProcessID };
-        } while (Process32NextW(scopedSnapshot.get(), &pe32));
+    for (ListedProcess& entry : processes) {
+        processMap[entry.pid] = { std::move(entry.name), entry.parentPid };
     }
     PERF_ONLY(perf::ScanMark(perf::kScanSnapshot);)
 

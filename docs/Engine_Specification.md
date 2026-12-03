@@ -198,7 +198,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
 | **単一制御スレッド** | 全ての状態変更は EngineControlThread で実行。ETW コールバックはキュー経由で委譲 |
 | **多層防御** | EcoQoS 解除に 5 層の手段を適用し、いずれかの失敗に耐える |
 | **自己修復** | ハンドル無効化やアクセス拒否をエラーレベルに応じて自動回復 |
-| **縮退運転** | ETW 障害時は DEGRADED_ETW モードで Toolhelp32 フォールバックに自動切替 |
+| **縮退運転** | ETW 障害時は DEGRADED_ETW モードで、プロセスの一覧 (§12.10) の定期スキャンに自動切替 |
 | **冪等性** | レジストリポリシーの適用・削除は何度呼んでも同じ結果 |
 | **ゼロトラスト** | PulseEnforce は現在の EcoQoS 状態を前提とせず、常に OFF を強制する |
 
@@ -2173,7 +2173,7 @@ PerformPeriodicMaintenance(now)
   │
   ├── DEGRADED_ETW フォールバックスキャン (20s ごと)
   │   └── InitialScanForDegradedMode()
-  │       Toolhelp32 で全プロセスをスキャン
+  │       プロセスの一覧 (§12.10) で全プロセスをスキャン
   │       ターゲット名 or 追跡中の親 PID にマッチ → ApplyOptimization
   │
   ├── プロセス生存チェック (60s ごと)
@@ -2211,8 +2211,8 @@ PerformPeriodicMaintenance(now)
 ```
 InitialScan()
   │
-  ├── CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)
-  ├── ScopedSnapshot で RAII 管理
+  ├── ListProcesses() (プロセスの一覧。下の「プロセスの一覧の取得」)
+  │   取れなければ何もしないで戻る
   │
   ├── Phase 1: 全プロセスマップ構築
   │   ProcessMap: PID → { name, parentPid }
@@ -2235,13 +2235,27 @@ InitialScan()
   │            LOG_DEBUG "[SCAN] Picked up: ..."。§12.7)
 ```
 
+**プロセスの一覧の取得 (`process_list.cpp`、未リリース)**:
+
+スキャン (`InitialScan`・`ScanRunningProcessesForMissedTargets`・`InitialScanForDegradedMode`・`HasAnyTargetRunning`) は、プロセスの一覧を `ListProcesses()` で取り、各プロセスの PID・親 PID・イメージのファイル名を使う。以前は 4 か所とも `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` を使っていた。Toolhelp は全プロセスのスレッドの情報まで集めるので、1 回 約 5〜11 ms かかり、待機時の Service の CPU の約 4 割を占めていた (2026-12 の実測。プロセス 約 340、スレッド 約 6,000)。
+
+- **軽い一覧**: `NtQuerySystemInformation(SystemBasicProcessInformation = 252)` は、プロセスごとに PID・親 PID・シーケンス番号・名前を返す (スレッドの情報を集めないので、1 回 約 0.1〜0.5 ms)。UnLeaf はこのうち PID・親 PID・名前を取り出す。Windows 11 26100.4770 以降で使える。内容と順番は Toolhelp と同じ (実測。違いは PID 0 の名前だけで、Toolhelp の `[System Process]` が空になる。どちらも対象の名前・重要なプロセスの名前に一致しないので扱いは同じ)
+- **戻る道**: 使えなければ、同じ呼び出しの中で Toolhelp で取る (以前と同じ内容)。
+  - 使えないと判断し、その Service の実行中は試さない: ntdll に `NtQuerySystemInformation` がない、`STATUS_INVALID_INFO_CLASS` (Windows 10 と、26100.4770 より前の Windows 11)・`STATUS_NOT_IMPLEMENTED`・`STATUS_NOT_SUPPORTED`、内容が配置に合わない (下)。判断はメモリーにだけ持ち、INI などには書かない (Service を起動するたびに 1 回試し直す。OS の更新で使えるようになるため)
+  - その回だけ Toolhelp: ほかの失敗 (メモリー不足など)、領域を広げても足りない場合、一覧を作る途中のメモリーの確保の失敗 (`std::bad_alloc`)
+  - Toolhelp も失敗した (確保の失敗を含む) 場合は、空の一覧で `None` を返す
+- **領域**: 呼び出しごとに確保する (共有しない)。初めは 64 KB、以後は前回成功した大きさ。足りない (`STATUS_INFO_LENGTH_MISMATCH`・`STATUS_BUFFER_TOO_SMALL`) ときは、求められた大きさ +25% (示されなければ 2 倍、4 KB 単位) で取り直す。4 回まで、上限 16 MB
+- **内容の確かめ** (`engine_logic::ParseBasicProcessList`): 項目 (x64 で 48 バイト) と名前が返された長さの中にあるか、次の項目への距離が 48 以上で 8 の倍数か、名前の長さが偶数で最大長以下か、PID・親 PID が 32 ビットに収まるかを確かめる。合わなければ一覧を使わない。配置は SDK (10.0.26100 以降) の `SYSTEM_BASICPROCESS_INFORMATION` と一致することをビルド時に確かめる (古い SDK では確かめを飛ばす)。状態の分類は `engine_logic::ClassifyBasicListStatus`
+- **ログ**: スキャンが使う一覧を、Service の実行中に 1 回だけ、その一覧で実際に取れた最初の回に出す。軽い一覧で取れたら INFO `[SCAN] Process list: basic`。軽い一覧が使えないと決まった後に Toolhelp で取れたら INFO `[SCAN] Process list: toolhelp (basic list not available, status=0x...)` (内容が合わなかったときは `(basic list did not fit its layout)`)。内容が合わなかったときは、そのとき 1 回だけ ALERT `[SCAN] Process list: the basic list did not fit its layout - using Toolhelp` も出す (その回に Toolhelp で取れたかどうかによらない)。その回だけ Toolhelp に戻った場合は DEBUG `[SCAN] Process list: toolhelp for this scan (basic list status=0x...)`。どちらも取れなかった回は、方式の INFO と DEBUG を出さない (以前のスナップショットの失敗と同じ。上の ALERT だけは出る)。ログの行を作るメモリーの確保に失敗しても、取れた一覧はそのまま使う。「使えない」の判断とその理由は 1 つの原子変数に一緒に入れ、最初に判断した呼び出しのものだけを残す
+- **呼び出し元の変わらない点**: 一覧の作り方だけを替え、判断と順番は変えない。一覧が取れなければ (両方の失敗)、以前のスナップショットの失敗と同じく何もしないで戻る。`ScanRunningProcessesForMissedTargets` の 2 パスの走査は一覧の順番に依存する (今の走査にもある性質) ので、Toolhelp と同じ順番であることを前提にしている。性能トレースの目印 (`kScanSnapshot`) の位置は変えない (`InitialScan` は表の作成の後、ほかは一覧の取得の直後)
+
 **InitialScanForDegradedMode との違い**:
 - `InitialScan`: 子孫プロセスの再帰的な収集を行う (ツリー構造を認識)
 - `InitialScanForDegradedMode`: 直接の親子関係のみチェック (フラットスキャン)
 
 **循環ガード (親 PID リンクの循環対策)**:
 
-`th32ParentProcessID` は Toolhelp によって検証されないため、親プロセスが終了してその PID が再利用されると親子リンクが循環し得る。典型例は「対象プロセス T の元の親 (ランチャー等) が終了し、その PID (例: 2036) が T 自身の子プロセス Q に再利用される」ケースで、T の親リンクが Q を指し Q の親リンクが T を指す。各プロセスの親は 1 つだけなので、循環に到達できるのは循環内のプロセスをルートとしたときに限られる (= 循環内に対象プロセスがいる場合)。
+一覧の親 PID (以前の Toolhelp の `th32ParentProcessID` と同じ値) は検証されないため、親プロセスが終了してその PID が再利用されると親子リンクが循環し得る。典型例は「対象プロセス T の元の親 (ランチャー等) が終了し、その PID (例: 2036) が T 自身の子プロセス Q に再利用される」ケースで、T の親リンクが Q を指し Q の親リンクが T を指す。各プロセスの親は 1 つだけなので、循環に到達できるのは循環内のプロセスをルートとしたときに限られる (= 循環内に対象プロセスがいる場合)。
 
 - 旧実装 (v1.1.7 まで。v1.1.6 / v1.1.7 の実機ダンプ 9 件で確認) は `collectDescendants` が訪問済み判定を持たず、この状況で無限再帰して約 7,100 段 (スレッドスタック 1 MB) でスタックオーバーフロー (`0xC00000FD`) を起こしサービスが異常終了していた。`InitialScan` は起動時・設定リロード時に加え NORMAL モードで 20 秒周期 (§9.18) でも実行されるため、循環が発生すると長時間稼働後に発症し、SCM 再起動後も同じプロセス表のため起動 3〜5 秒後に再クラッシュした
 - 現行実装はルートごとの visited 集合 (ルート自身を含む) を持つ。循環のない入力では収集結果・順序とも従来と完全に同一で、循環のある入力では到達可能な子孫をちょうど 1 回ずつ収集して終了する (ルート自身は子孫に含まれない)
@@ -2375,6 +2389,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `UpdateEtwLostTrend` | `bool(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | セッションの取りこぼしが続いているか (控え 4。§15.3) |
 | `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
+| `ClassifyBasicListStatus` | `BasicListStatus(int32_t)` | 軽いプロセスの一覧の問い合わせの状態の意味 (成功・領域を広げる・この実行中は使えない・その回だけ戻る。§12.10) |
+| `ParseBasicProcessList` | `bool(const uint8_t*, size_t, vector<ListedProcess>&)` | 軽いプロセスの一覧の内容を確かめて取り出す (順番を保つ。合わなければ false で空。§12.10) |
 | `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
@@ -2612,7 +2628,7 @@ PerformPeriodicMaintenance()
   └── operationMode_ == DEGRADED_ETW
       │
       └── 20s ごとに InitialScanForDegradedMode()
-          (Toolhelp32 でプロセス一覧スキャン。縮退からの試行の受信確認の間も続ける)
+          (プロセスの一覧でスキャン。§12.10。縮退からの試行の受信確認の間も続ける)
 
 RestartETW()
   ├── 停止の要求があれば何もしない (EngineCore::Stop() が最後に回収する。§12.8)
@@ -2634,7 +2650,7 @@ RestartETW()
 | モード | 条件 | 動作 |
 |--------|------|------|
 | `NORMAL` | ETW 正常 | ETW イベント駆動 + Safety Net |
-| `DEGRADED_ETW` | ETW 障害 | 20s ごとの Toolhelp32 フォールバックスキャン。10 分ごとに ETW の再起動を試み、受信を確認したら `NORMAL` に戻る (アクセス拒否では試みない。§15.3) |
+| `DEGRADED_ETW` | ETW 障害 | 20s ごとのフォールバックスキャン (プロセスの一覧、§12.10)。10 分ごとに ETW の再起動を試み、受信を確認したら `NORMAL` に戻る (アクセス拒否では試みない。§15.3) |
 | `DEGRADED_CONFIG` | 設定読み込み失敗 | 限定機能 (未使用) |
 
 ### 15.5 エラーログ抑制
@@ -2945,7 +2961,7 @@ IsValidTargetEntry(entry)  ← パス
 | 値 | 意味 |
 |----|------|
 | `NORMAL` | ETW + Safety Net (フル機能) |
-| `DEGRADED_ETW` | Toolhelp32 フォールバック |
+| `DEGRADED_ETW` | プロセスの一覧のフォールバックスキャン |
 | `DEGRADED_CONFIG` | 設定読み込み失敗 |
 
 #### LogLevel (types.h)
@@ -3175,6 +3191,11 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**スキャンのプロセスの一覧を軽く (Engine)**
+
+- **軽い一覧に替える**: 定期スキャン (20 秒ごとの全スキャン、Safety Net の 30 秒の控え、縮退時のスキャン、ETW の停止の判定) のプロセスの一覧を、`CreateToolhelp32Snapshot` から `NtQuerySystemInformation(SystemBasicProcessInformation)` に替えた。スレッドの情報を集めないので、1 回 約 5〜11 ms が 約 0.1〜0.5 ms になる (待機時の Service の CPU の約 4 割が、この一覧の取得だった)。スキャンの頻度・対象・判断は変えない
+- **使えない Windows**: Windows 10 と、Windows 11 の 26100.4770 より前では使えないので、同じ呼び出しの中で今までの Toolhelp で取り直す。使えないことはその Service の実行中だけ覚え (INI には書かない)、起動のたびに 1 回試す。内容が配置に合わないときも Toolhelp に戻る。どちらの一覧かを INFO `[SCAN] Process list: ...` で 1 回出す。その回だけ戻ったときは DEBUG (§12.10)
 
 **名前の違うリンク先を単独で起動したときの追跡 (Engine)**
 

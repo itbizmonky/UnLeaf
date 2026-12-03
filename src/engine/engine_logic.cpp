@@ -3,6 +3,7 @@
 
 #include "engine_logic.h"
 #include <algorithm>
+#include <cstring>
 #include <unordered_set>
 
 namespace engine_logic {
@@ -457,6 +458,68 @@ ProcessStartDecision DecideProcessStart(bool targetName, bool parentPending, boo
     d.enqueue = targetName || parentPending || parentTracked || pathTargets;
     d.earlyParent = !targetName && parentPending && !parentTracked && !pathTargets;
     return d;
+}
+
+// --- The process list of the scans ---
+
+BasicListStatus ClassifyBasicListStatus(int32_t status) {
+    if (status >= 0) return BasicListStatus::Success;
+    switch (static_cast<uint32_t>(status)) {
+        case 0xC0000004u:   // STATUS_INFO_LENGTH_MISMATCH
+        case 0xC0000023u:   // STATUS_BUFFER_TOO_SMALL
+            return BasicListStatus::Grow;
+        case 0xC0000003u:   // STATUS_INVALID_INFO_CLASS: the class is newer than this Windows
+        case 0xC0000002u:   // STATUS_NOT_IMPLEMENTED
+        case 0xC00000BBu:   // STATUS_NOT_SUPPORTED
+            return BasicListStatus::Unavailable;
+        default:
+            return BasicListStatus::Transient;
+    }
+}
+
+namespace {
+static_assert(sizeof(wchar_t) == 2, "image names are UTF-16");
+
+template <typename T>
+T ReadAt(const uint8_t* p) {
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    return v;
+}
+} // namespace
+
+bool ParseBasicProcessList(const uint8_t* buf, size_t len, std::vector<ListedProcess>& out) {
+    out.clear();
+    if (!buf || len < kBasicEntrySize) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
+    size_t off = 0;
+    for (;;) {
+        if (len - off < kBasicEntrySize) { out.clear(); return false; }
+        const uint8_t* e = buf + off;
+        const uint32_t next    = ReadAt<uint32_t>(e);
+        const uint64_t pid     = ReadAt<uint64_t>(e + kBasicEntryPidOffset);
+        const uint64_t parent  = ReadAt<uint64_t>(e + kBasicEntryParentOffset);
+        const uint16_t nameLen = ReadAt<uint16_t>(e + kBasicEntryNameLenOffset);
+        const uint16_t nameMax = ReadAt<uint16_t>(e + kBasicEntryNameMaxOffset);
+        const uint64_t nameBuf = ReadAt<uint64_t>(e + kBasicEntryNameBufOffset);
+        if (pid > 0xFFFFFFFFull || parent > 0xFFFFFFFFull) { out.clear(); return false; }
+        if ((nameLen % 2) != 0 || nameLen > nameMax) { out.clear(); return false; }
+
+        ListedProcess p{ static_cast<uint32_t>(pid), static_cast<uint32_t>(parent), std::wstring() };
+        if (nameLen > 0) {
+            if (nameBuf < base || nameBuf - base > len || nameLen > len - (nameBuf - base)) {
+                out.clear();
+                return false;
+            }
+            p.name.resize(nameLen / sizeof(wchar_t));
+            std::memcpy(p.name.data(), buf + (nameBuf - base), nameLen);
+        }
+        out.push_back(std::move(p));
+
+        if (next == 0) return true;
+        if (next < kBasicEntrySize || (next % 8) != 0 || next > len - off) { out.clear(); return false; }
+        off += next;
+    }
 }
 
 } // namespace engine_logic
