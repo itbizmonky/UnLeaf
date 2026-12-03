@@ -517,8 +517,9 @@ private:
     // fails: the legacy session settings for good, and RestartETW(). Returns true when it restarted.
     bool CheckLowLatencyEtwSession(ULONGLONG now);
 
-    // Check if parent is being tracked
-    bool IsTrackedParent(DWORD parentPid) const;
+    // Check if parent is being tracked. `targetGeneration` (if given): targetGeneration_, read under the
+    // same trackedCs_ hold
+    bool IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration = nullptr) const;
     // Check if a process start request of the parent is queued and not yet dispatched (pendingStarts_)
     bool IsPendingStart(DWORD parentPid) const;
 
@@ -546,6 +547,9 @@ private:
 
     // Remove tracked processes that are no longer targets
     void CleanupRemovedTargets();
+
+    // A copy of the target match sets (under targetCs_), to tell whether a config reload changed them
+    engine_logic::TargetMatchSets CopyTargetMatchSets() const;
 
     // Initial scan for existing target processes
     void InitialScan();
@@ -592,8 +596,10 @@ private:
     // at the removal: those requests are still dispatched as children (engine_logic::RemovedParents).
     // Control thread only (ProcessPendingRemovals and the dispatch), no lock.
     engine_logic::RemovedParents removedParents_;
-    // Moved on by a config reload after it untracked the processes no longer targets: a start request's
-    // parentTracked counts only in the generation it was read in (engine_logic::IsChildOfTrackedParent)
+    // Moved on (under trackedCs_) by a config reload that changed the target match sets, after it
+    // untracked the processes no longer targets: a start request's parentTracked counts only in the
+    // generation it was read in (engine_logic::IsChildOfTrackedParent). Read by the callback together
+    // with the tracked parent (IsTrackedParent), by the dispatch on the control thread.
     std::atomic<uint32_t> targetGeneration_{0};
     std::atomic<uint32_t> enforcementDropCount_{0};
     std::atomic<uint32_t> criticalDropCount_{0};    // §9.14-A: HARD_LIMIT 超過によるドロップ数

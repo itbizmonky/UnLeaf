@@ -477,9 +477,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **512 件を超えた CRITICAL の残り**: イベントは自動リセットで、`EnqueueRequest()` は空 → 非空のときしか通知しない。そこで `ProcessEnforcementQueue()` は、取り出した後に残件があれば自分で通知し直す (`engine_logic::RunCriticalTick`: 取り出し → 残件があれば通知 → 処理。この分岐はテストと共有する)。以前は通知し直さなかったため、残りは次の別の起床 (Safety Net の 10 秒など) まで処理されなかった。空になれば通知しないので、待機時の起床は増えない。`HandleSafetyNetCheck()` から呼んだ場合も同じ。
 - **プロセス終了の処理を後回しにしない**: `WaitForMultipleObjects` は番号の小さい通知を先に返すので、強制の要求 (3) が続く間 (512 件を超えた残りでも、処理中に入った新しい要求でも)、プロセス終了の通知 (4) は選ばれない。そこで、強制の要求で起きた回は、残件の有無にかかわらず `ProcessEnforcementQueue()` の後に `hWakeupEvent_` を 0 待ちで確かめ、立っていれば `ProcessPendingRemovals()` (256 件まで。残りがあれば自分で通知し直す) も同じ回に行う。待機時の起床は増えない。この 0 待ちは起床ではないので、`wakeupProcessExit_` は数えない (主待機が `WAIT_PROCESS_EXIT` を返したときだけ数える)。
   - **削除した親の子**: 同じ回に親の終了を処理すると、親より先に受け付けた子の起動の要求が、親の削除の後に処理されることがある (以前は、両方の通知が立てば強制の要求が先だった)。子の要求の処理は親が追跡中かで子として追跡するかを決めるので、次の 2 つで、受け付けた時点の親子関係を保つ。
-    - コールバックで親が追跡中だった要求は、その結果 (`parentTracked`) と、その時点の対象の世代 (`targetGeneration_`) を要求に持たせ、処理の時点で親が削除されていても子として追跡する。設定の読み込みは、対象でなくなったプロセスの追跡を解除した (`CleanupRemovedTargets()`) 後に世代を進めるので、読み込みの前の世代の `parentTracked` は数えない (設定から外した親の子は、新しい設定で判断する)。コールバックは世代を、追跡中の親より先に読む。
-    - `ProcessPendingRemovals()` は、削除の前に `queueCs_` の下で、キューにある起動の要求が親として指すか (`PendingStarts::ContainsChildOf`) と、最後に振った番号 (`enqueueSeq_`) を読む。追跡中だった親を削除したときは、その番号を `removedParents_` (`engine_logic::RemovedParents`。制御スレッドだけ) に残し、番号がそれ以下の要求 (削除の前に受け付けた子。親の処理待ちの間に受け付けた子も) は、子として追跡する。削除の後に受け付けた要求 (上限で外した親がまだ起動する子や、PID の再利用) は子にしない。その親を指す要求がキューになくなれば、記録は消える。設定の読み込みでもすべて消す (新しい設定で判断する)。
+    - コールバックで親が追跡中だった要求は、その結果 (`parentTracked`) と、その時点の対象の世代 (`targetGeneration_`) を要求に持たせ、処理の時点で親が削除されていても子として追跡する。設定の読み込みは、照合の集合 (名前の対象・登録パスと実体のパス・登録パスのファイル名・それと違う実体のファイル名。`engine_logic::TargetMatchSets`) が読み込みの前後で変わったときだけ、対象でなくなったプロセスの追跡を解除した (`CleanupRemovedTargets()`) 後に、`trackedCs_` の下で世代を進める。そのときは、読み込みの前の世代の `parentTracked` は数えない (設定から外した親の子は、新しい設定で判断する)。集合が変わらない読み込み (ログの設定や Manager のウィンドウの位置の保存、INI の更新時刻だけの変化) では世代を進めない。コールバックは、追跡中の親と世代を `trackedCs_` の下で組で読む (`IsTrackedParent(parentPid, &generation)`)。追跡の解除そのものは今までどおり `trackedCs_` の外で行い (`RemoveTrackedProcess` はコールバックの完了を待つ)、解除の途中で読まれた古い世代の組は、処理の時点の世代の比較で数えない。
+    - `ProcessPendingRemovals()` は、削除の前に `queueCs_` の下で、キューにある起動の要求が親として指すか (`PendingStarts::ContainsChildOf`) と、最後に振った番号 (`enqueueSeq_`) を読む。追跡中だった親を削除したときは、その番号を `removedParents_` (`engine_logic::RemovedParents`。制御スレッドだけ) に残し、番号がそれ以下の要求 (削除の前に受け付けた子。親の処理待ちの間に受け付けた子も) は、子として追跡する。削除の後に受け付けた要求 (上限で外した親がまだ起動する子や、PID の再利用) は子にしない。その親を指す要求がキューになくなれば、記録は消える。照合の集合が変わった設定の読み込みでもすべて消す (新しい設定で判断する)。
     - どちらも、終了と上限による削除の前に処理した場合と同じ結果になる (`engine_logic::IsChildOfTrackedParent`)。主待機の終了の処理でも同じ。
+    - 集合が変わらない読み込みでも `CleanupRemovedTargets()` は今までどおり行う。それが外したプロセス (親が終わった子など) を親とする、キューにある子の要求は、同じ世代の `parentTracked` や削除の記録で子として扱われることがある。どれも対象から外したのではない親で、読み込みの前に処理していれば子として追跡したもの。
+    - **残る制限**: 照合の集合が変わった読み込みの後は、その前に読んだ「親は追跡中」(古い世代) と、その前の削除の記録は、要求の処理の時点で数えない。子の要求は、処理の時点で親が追跡されておらず、コールバックでの観測も今の世代のものでなく、その要求の番号を含む削除の記録も残っていなければ、子にしない (取りこぼす側。誤って子にはしない)。親の観測から子の要求の処理までの間 (キューに入れる前でも、キューで待つ間でも) に照合の集合が変わる読み込みがあり、処理の前に親が削除されると、こうなりうる。親の削除が読み込みより前なら、記録は読み込みで消える。読み込みより後でも、親の削除がその要求の受け付けより前なら、記録はその要求を含まない。
 - `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
 #### 4.3.2 pendingRemovalPids_ (プロセス終了通知キュー)
@@ -1207,14 +1209,18 @@ configChangePending_ = HandleConfigChange()
   │   ログレベル・有効/無効を反映
   │     │
   │     ▼
+  │   before = CopyTargetMatchSets() (照合の集合の写し。targetCs_)
   │   RefreshTargetSet() (targetSet_ 更新)
   │     │
   │     ▼
   │   ApplyProactivePolicies() (レジストリの設定と同期、policyPaths_ の作り直し。§10.5)
+  │   targetsChanged = CopyTargetMatchSets() != before
+  │   LOG_DEBUG "[CONFIG] Reloaded: N name + M path targets" (変わらなければ " (targets unchanged)")
   │     │
   │     ▼
-  │   CleanupRemovedTargets() (不要プロセスの追跡解除)
-  │   targetGeneration_++、removedParents_.Clear() (キューにある子の要求は新しい設定で判断。§4.3.1)
+  │   CleanupRemovedTargets() (不要プロセスの追跡解除。集合が変わらなくても行う)
+  │   targetsChanged のときだけ: targetGeneration_++ (trackedCs_ の下)、removedParents_.Clear()
+  │     (キューにある子の要求は新しい設定で判断。§4.3.1)
   │     │
   │     ▼
   │   ApplyPoliciesToTrackedTargets() (追跡中に対象になったプロセスのレジストリの設定。§10.5)
@@ -1971,10 +1977,12 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   ├── stopRequested_ → return
   ├── IsCriticalProcess(imageName) → return
   │
-  ├── この順に読む: targetGeneration = targetGeneration_ (設定の読み込みで進む)
+  ├── この順に読む (engine_logic::ReadProcessStart。テストと共有):
   │                 targetName = IsTargetName(imageName)
   │                 parentPending = IsPendingStart(parentPid)   (queueCs_)
-  │                 parentTracked = IsTrackedParent(parentPid)  (trackedCs_)
+  │                 parentTracked = IsTrackedParent(parentPid, &targetGeneration)
+  │                   (trackedCs_ の下で、追跡中の親と targetGeneration_ を組で読む。
+  │                    世代は照合の集合が変わる設定の読み込みで、trackedCs_ の下で進む)
   ├── decision = engine_logic::DecideProcessStart(targetName, parentPending, parentTracked,
   │                                               HasPathTargets())
   │     enqueue     = targetName || parentPending || parentTracked || pathTargets
@@ -2394,10 +2402,12 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
+| `ReadProcessStart` | `ProcessStartReads(Name&&, Pending&&, TrackedWithGeneration&&)` (テンプレート) | ETW の起動のコールバックの読みの順: 名前の対象 → 親が処理待ち → 親が追跡中と対象の世代 (組で 1 回に読む)。§4.3.1, §12.7 |
 | `DispatchProcessStart` | `void(Apply&&, Done&&)` (テンプレート) | 起動の要求の処理の順序: 追跡 (`apply`) の後に処理待ちから減らす (`done`)。§12.7 |
 | `BuildPathMatchSets` | `PathMatchSets(const std::vector<RegisteredPath>&, resolveRealPath)` | パス指定の対象の照合の集合: 完全一致のパス (登録パスと実体のパス)、登録パスのファイル名、それと違う実体のファイル名 (スキャンの絞り込みだけ)。§10.5 |
 | `RemovedParents` | クラス (`OnRemoved`・`Covers`・`OnChildDone`・`Clear`・`Size`) | 子の起動の要求がキューにある間に削除した追跡中の親と、削除の時点の最後の番号。番号がそれ以下の要求は子として処理する。その親を指す要求がなくなれば消える。制御スレッドだけ (§4.3.1) |
-| `IsChildOfTrackedParent` | `bool(bool, bool, bool, bool) noexcept` | 起動の要求を子として処理するか: 親が今追跡中、コールバックで追跡中だった (設定の読み込みで世代が進んでいなければ)、削除の前に受け付けた (`RemovedParents`) のどれか (§4.3.1, §12.7) |
+| `TargetMatchSets` | 構造体 (`names`・`paths`・`pathFileNames`・`pathAliasNames`、`==`・`!=`) | 照合の集合の写し。設定の読み込みの前後で比べ、変わったときだけ世代を進め、削除した親の記録を消す (§4.3.1, §9.3) |
+| `IsChildOfTrackedParent` | `bool(bool, bool, bool, bool) noexcept` | 起動の要求を子として処理するか: 親が今追跡中、コールバックで追跡中だった (照合の集合が変わる設定の読み込みで世代が進んでいなければ)、削除の前に受け付けた (`RemovedParents`) のどれか (§4.3.1, §12.7) |
 | `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
 | `RunCriticalTick` | `void(Take&&, Signal&&, Dispatch&&)` (テンプレート) | キューの 1 回の処理: 取り出し (`take`。残りがあれば true) → 残りがあれば通知 (`signal`) → 処理 (`dispatch`)。製品とテストが共有する再通知の分岐。§4.3.1 |
 | `PendingStarts` | クラス (`Add`・`Remove`・`Contains`・`ContainsChildOf`・`Size`) | キューに入れてまだ処理を終えていない起動の要求の PID ごとの件数 (同じ PID の 2 件は両方終わるまで残る。ない PID の `Remove` は何もしない) と、親の PID ごとの件数 (0 は数えない。`ContainsChildOf`)。ない PID の `Remove` は、親の件数も減らさない。呼び出し側のロック (`queueCs_`) の下で使う (§4.3.1) |
@@ -2421,7 +2431,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 
 | 変数名 | 所属クラス | 保護対象 |
 |--------|-----------|---------|
-| `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_` |
+| `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_`。`targetGeneration_` (atomic) は、設定の読み込みがこの下で進め、コールバックがこの下で追跡中の親と組で読む (§4.3.1) |
 | `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7)。`removedParents_` はロックなし (制御スレッドだけ) |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
@@ -3191,6 +3201,12 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**設定の読み込みと親の終了が重なったときの子の取りこぼし (Engine)**
+
+- 設定の読み込みは、INI の更新時刻が変わるたびに (ログの設定や Manager のウィンドウの位置の保存だけでも) 対象の世代を進め、削除した親の記録を消していた。そのため、子の起動の要求の処理の前に親の終了と読み込みが重なると (ms の間)、子を追跡しなかった。照合の集合 (`engine_logic::TargetMatchSets`) を読み込みの前後で比べ、変わったときだけ世代を進め記録を消す。DEBUG の `[CONFIG] Reloaded:` に、変わらなかったときは ` (targets unchanged)` を付ける。追跡の判定し直し (`CleanupRemovedTargets()`) とスキャンは今までどおり毎回行う (§4.3.1, §9.3)。
+- コールバックは世代を、追跡中の親とは別に先に読んでいたため、間に読み込みが入ると、追跡中の親を古い世代で持ち、子を追跡しないことがあった。追跡中の親と世代を `trackedCs_` の下で組で読み、世代は追跡の解除の後に `trackedCs_` の下で進める (§4.3.1, §12.7, §14.1)。
+- 残る制限 (照合の集合が変わる読み込みと親の終了が重なったとき) は §4.3.1。
 
 **長さ 257〜260 文字の実体のパスの解決 (Engine)**
 

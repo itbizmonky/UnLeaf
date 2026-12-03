@@ -1545,6 +1545,34 @@ TEST(PendingStartsTest, RemovingAnAbsentChildKeepsTheParentsOtherChild) {
 
 using engine_logic::IsChildOfTrackedParent;
 using engine_logic::RemovedParents;
+using engine_logic::TargetMatchSets;
+
+// R4-1: a reload changes the targets only when one of the sets differs
+TEST(TargetMatchSetsTest, EqualOnlyWhenEverySetIsEqual) {
+    const TargetMatchSets base{{L"a.exe"}, {L"c:\\x\\b.exe", L"d:\\real\\b.exe"}, {L"b.exe"}, {}};
+    TargetMatchSets same = base;
+    EXPECT_TRUE(same == base);
+    EXPECT_FALSE(same != base);
+
+    TargetMatchSets names = base;
+    names.names.insert(L"z.exe");
+    EXPECT_TRUE(names != base);
+
+    TargetMatchSets realPath = base;              // a link now leads to another real file
+    realPath.paths.erase(L"d:\\real\\b.exe");
+    realPath.paths.insert(L"d:\\other\\b.exe");
+    EXPECT_TRUE(realPath != base);
+
+    TargetMatchSets fileNames = base;
+    fileNames.pathFileNames.insert(L"c.exe");
+    EXPECT_TRUE(fileNames != base);
+
+    TargetMatchSets aliases = base;
+    aliases.pathAliasNames.insert(L"b2.exe");
+    EXPECT_TRUE(aliases != base);
+
+    EXPECT_TRUE(TargetMatchSets{} == TargetMatchSets{});
+}
 
 TEST(IsChildOfTrackedParentTest, AllInputs) {
     for (int bits = 0; bits < 16; ++bits) {
@@ -1570,6 +1598,25 @@ struct ChildModel {
         starts.Add(pid, parent);
         return {pid, parent, parentTrackedAtCheck, ++seq, generation};
     }
+    // the callback's reads (engine_logic::ReadProcessStart, as OnProcessStart): `beforeTrackedRead` runs
+    // after the callback started, right before the tracked parent is read (a config reload, ...)
+    struct Seen { bool tracked; uint32_t generation; };
+    Seen ReadParent(uint32_t parent, const std::function<void()>& beforeTrackedRead = {}) {
+        const auto r = engine_logic::ReadProcessStart(
+            [] { return false; },
+            [&] {
+                const bool pending = starts.Contains(parent);
+                if (beforeTrackedRead) beforeTrackedRead();
+                return pending;
+            },
+            [&](uint32_t& g) { g = generation; return tracked.count(parent) == 1; });
+        return {r.parentTracked, r.targetGeneration};
+    }
+    // the callback queues what it read earlier (other steps may run in between)
+    Req QueueSeen(uint32_t pid, uint32_t parent, const Seen& seen) {
+        starts.Add(pid, parent);
+        return {pid, parent, seen.tracked, ++seq, seen.generation};
+    }
     void RemoveTracked(uint32_t pid) {
         const bool childQueued = starts.ContainsChildOf(pid);
         const uint64_t lastSeq = seq;
@@ -1586,10 +1633,11 @@ struct ChildModel {
         removed.OnChildDone(r.parent, starts.ContainsChildOf(r.parent));
         return child;
     }
-    // HandleConfigChange: CleanupRemovedTargets untracks the processes no longer targets, then the
-    // generation moves on and the removed parents are cleared
-    void ConfigReload(const std::set<uint32_t>& untracked) {
+    // HandleConfigChange: CleanupRemovedTargets untracks the processes no longer targets, then, only if
+    // the target sets changed, the generation moves on and the removed parents are cleared
+    void ConfigReload(const std::set<uint32_t>& untracked, bool targetsChanged = true) {
         for (uint32_t pid : untracked) tracked.erase(pid);
+        if (!targetsChanged) return;
         ++generation;
         removed.Clear();
     }
@@ -1690,6 +1738,59 @@ TEST(RemovedParentsTest, ReloadClearsTheRecordOfAnExitedParent) {
     m.RemoveTracked(100);
     m.ConfigReload({});
     EXPECT_FALSE(m.Dispatch(child));
+}
+
+// R4-1: a reload that leaves the target sets equal (only the log settings or the Manager's window
+// changed) keeps the record of a removed parent: a child queued while its parent was pending, the parent
+// tracked by its dispatch and then removed (only the record makes the child), then such a reload
+TEST(RemovedParentsTest, ReloadWithTheSameTargetsKeepsTheRecordOfARemovedParent) {
+    ChildModel m;
+    const auto parent = m.Queue(100, 0, false);
+    const auto child = m.Queue(200, 100, false);
+    m.tracked.insert(parent.pid);
+    m.starts.Remove(parent.pid, parent.parent);
+    m.RemoveTracked(100);
+    m.ConfigReload({}, false);
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// R4-1: such a reload keeps the generation: the callback saw the parent tracked, the parent was removed
+// before the child was queued (nothing recorded: only the parent seen tracked makes the child)
+TEST(RemovedParentsTest, ReloadWithTheSameTargetsKeepsTheGeneration) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto seen = m.ReadParent(100);
+    m.RemoveTracked(100);
+    EXPECT_EQ(m.removed.Size(), 0u);
+    const auto child = m.QueueSeen(200, 100, seen);
+    m.ConfigReload({}, false);
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// R4-2: the callback reads the tracked parent and the generation together. A reload that changes the
+// targets (and keeps the parent) comes after the callback started, right before the tracked parent is
+// read; the parent is removed before the child is queued (nothing recorded): still a child, seen
+// tracked in the current generation. A callback that read the generation first would miss it.
+TEST(RemovedParentsTest, ParentReadTogetherWithTheGenerationAfterAReload) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto seen = m.ReadParent(100, [&] { m.ConfigReload({}, true); });
+    EXPECT_TRUE(seen.tracked);
+    EXPECT_EQ(seen.generation, m.generation);
+    m.RemoveTracked(100);
+    const auto child = m.QueueSeen(200, 100, seen);
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// A record made after a reload that changes the targets (and keeps the parent) covers a child queued
+// before it: the parent's exit is handled after the reload
+TEST(RemovedParentsTest, RecordMadeAfterAReloadCoversAChildQueuedBeforeIt) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto child = m.Queue(200, 100, true);
+    m.ConfigReload({}, true);
+    m.RemoveTracked(100);
+    EXPECT_TRUE(m.Dispatch(child));
 }
 
 // A removal without a queued child records nothing and keeps an earlier record of the pid

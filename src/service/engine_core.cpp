@@ -642,19 +642,20 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     // A parent whose own start request is still queued is not tracked yet: its child is queued too,
     // and the dispatch (after the parent's, in queue order) decides. The pending parent is read
     // before the tracked one (engine_logic::DecideProcessStart).
-    // The target generation is read before the tracked parent: a config reload untracks first, then
-    // moves the generation on, so a parent seen as tracked here is seen with the older generation.
-    const uint32_t targetGeneration = targetGeneration_.load();
-    const bool targetName = IsTargetName(imageName);
-    const bool parentPending = IsPendingStart(parentPid);
-    const bool parentTracked = IsTrackedParent(parentPid);
-    const auto decision = engine_logic::DecideProcessStart(targetName, parentPending, parentTracked,
-                                                           HasPathTargets());
+    // The tracked parent and the target generation are read together (under trackedCs_): a config
+    // reload that changes the targets untracks first, then moves the generation on under trackedCs_,
+    // so a parent seen as tracked here comes with the generation it was tracked in.
+    const auto reads = engine_logic::ReadProcessStart(
+        [&] { return IsTargetName(imageName); },
+        [&] { return IsPendingStart(parentPid); },
+        [&](uint32_t& generation) { return IsTrackedParent(parentPid, &generation); });
+    const auto decision = engine_logic::DecideProcessStart(reads.targetName, reads.parentPending,
+                                                           reads.parentTracked, HasPathTargets());
     if (decision.enqueue) {
         EnforcementRequest req(pid, parentPid, imageName, imagePath);
         req.earlyParent = decision.earlyParent;
-        req.parentTracked = parentTracked;
-        req.targetGeneration = targetGeneration;
+        req.parentTracked = reads.parentTracked;
+        req.targetGeneration = reads.targetGeneration;
         EnqueueRequest(req);
     }
 }
@@ -1310,23 +1311,36 @@ bool EngineCore::HandleConfigChange() {
         policyCacheMap_.clear();
     }
 
+    // The match sets before and after (ApplyProactivePolicies adds the real paths): a reload that leaves
+    // them equal (the log settings or the Manager's window only, or the file's time only) changes no target
+    const engine_logic::TargetMatchSets targetsBefore = CopyTargetMatchSets();
+
     RefreshTargetSet();
 
     // Proactive: sync registry policies with updated config
     ApplyProactivePolicies();
 
-    wchar_t cfgBuf[96];
-    swprintf_s(cfgBuf, L"[CONFIG] Reloaded: %zu name + %zu path targets",
-               targetNameSet_.size(), pathTargetCount_);
+    const bool targetsChanged = CopyTargetMatchSets() != targetsBefore;
+
+    wchar_t cfgBuf[128];
+    swprintf_s(cfgBuf, L"[CONFIG] Reloaded: %zu name + %zu path targets%s",
+               targetNameSet_.size(), pathTargetCount_, targetsChanged ? L"" : L" (targets unchanged)");
     LOG_DEBUG(cfgBuf);
 
     // Remove tracked processes that are no longer targets
     CleanupRemovedTargets();
 
-    // A child's start request queued before this point is judged by the parents tracked under the new
-    // config: what the callback saw tracked and the removed parents recorded no longer count
-    targetGeneration_.fetch_add(1);
-    removedParents_.Clear();
+    if (targetsChanged) {
+        // A child's start request queued before this point is judged by the parents tracked under the
+        // new config: what the callback saw tracked and the removed parents recorded no longer count.
+        // Moved on under trackedCs_, after the removals (done outside it): the callback reads the
+        // tracked parent and the generation together (IsTrackedParent).
+        {
+            CSLockGuard lock(trackedCs_);
+            targetGeneration_.fetch_add(1);
+        }
+        removedParents_.Clear();
+    }
 
     // Tracked processes (children) that became targets get the registry policies they lack
     ApplyPoliciesToTrackedTargets();
@@ -3814,10 +3828,16 @@ void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {
                                  std::move(scoped), resolvedPath);
 }
 
-bool EngineCore::IsTrackedParent(DWORD parentPid) const {
+bool EngineCore::IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration) const {
     CSLockGuard lock(trackedCs_);
+    if (targetGeneration) *targetGeneration = targetGeneration_.load();
     auto it = trackedProcesses_.find(parentPid);
     return it != trackedProcesses_.end();
+}
+
+engine_logic::TargetMatchSets EngineCore::CopyTargetMatchSets() const {
+    CSLockGuard lock(targetCs_);
+    return {targetNameSet_, targetPathSet_, pathTargetFileNames_, pathTargetAliasNames_};
 }
 
 bool EngineCore::IsPendingStart(DWORD parentPid) const {

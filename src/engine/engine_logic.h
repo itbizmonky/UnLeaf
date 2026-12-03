@@ -493,11 +493,27 @@ private:
     std::unordered_map<uint32_t, uint64_t> seqs_;
 };
 
+// The sets a process is matched against as a target (EngineCore's, copied under targetCs_): name
+// targets, registered paths with their real paths, the registered paths' file names, and the real
+// paths' file names that differ. A config reload that leaves them equal changes no target: it keeps the
+// target generation and the removed parents.
+struct TargetMatchSets {
+    std::set<std::wstring> names;
+    std::set<std::wstring> paths;
+    std::set<std::wstring> pathFileNames;
+    std::set<std::wstring> pathAliasNames;
+    bool operator==(const TargetMatchSets& o) const {
+        return names == o.names && paths == o.paths && pathFileNames == o.pathFileNames &&
+               pathAliasNames == o.pathAliasNames;
+    }
+    bool operator!=(const TargetMatchSets& o) const { return !(*this == o); }
+};
+
 // Whether a process start request is dispatched as a child of a tracked parent: the parent is tracked
 // now, or was at the callback (`parentTrackedAtCallback`: the parent may exit between the callback's
-// check and the dispatch) and no config reload has untracked processes since (`sameTargetGeneration`:
-// a parent taken off the targets is judged by the new config), or was removed after this request was
-// queued (RemovedParents, cleared by a config reload).
+// check and the dispatch) and no config reload has changed the target sets since
+// (`sameTargetGeneration`: a parent taken off the targets is judged by the new config), or was removed
+// after this request was queued (RemovedParents, cleared by a config reload that changes the targets).
 inline bool IsChildOfTrackedParent(bool parentTrackedNow, bool parentTrackedAtCallback,
                                    bool sameTargetGeneration, bool coveredByRemovedParent) noexcept {
     return parentTrackedNow || (parentTrackedAtCallback && sameTargetGeneration) ||
@@ -518,6 +534,27 @@ struct ProcessStartDecision {
 // as tracked by the later read.
 ProcessStartDecision DecideProcessStart(bool targetName, bool parentPending, bool parentTracked,
                                         bool pathTargets) noexcept;
+
+// What the ETW process start callback reads, in this order: the name is a target (`name()`), the
+// parent's start request is pending (`pending()`), then the parent is tracked together with the target
+// generation (`trackedWithGeneration(generation)`: one read under the tracked table's lock; a config
+// reload that changes the targets moves the generation on under it, after it untracked). A reload
+// between the reads cannot pair a parent seen tracked with an older generation.
+struct ProcessStartReads {
+    bool targetName = false;
+    bool parentPending = false;
+    bool parentTracked = false;
+    uint32_t targetGeneration = 0;
+};
+template <class Name, class Pending, class TrackedWithGeneration>
+ProcessStartReads ReadProcessStart(Name&& name, Pending&& pending,
+                                   TrackedWithGeneration&& trackedWithGeneration) {
+    ProcessStartReads r;
+    r.targetName = name();
+    r.parentPending = pending();
+    r.parentTracked = trackedWithGeneration(r.targetGeneration);
+    return r;
+}
 
 // The dispatch of one process start request: `apply` (tracks the process if it is one), then `done`
 // (removes it from the pending starts). In this order: a callback for a child that comes while the
