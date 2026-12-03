@@ -160,7 +160,6 @@ EngineCore::EngineCore()
     , lastStatsLogTime_(0)
     , totalRetries_(0)
     , totalHandleReopen_(0)
-    , lastJobQueryTime_(0)
     , lastSafetyNetTime_(0)
     , lastProcessLivenessCheck_(0)
     , lastSuppressionCleanup_(0)
@@ -357,7 +356,6 @@ void EngineCore::Start() {
     lastDiagLostCount_ = 0;
     QueryPerformanceFrequency(&qpcFreq_);
     lastEtwHealthCheck_ = now;
-    lastJobQueryTime_ = now;
     lastSafetyNetTime_ = now;
     lastProcessLivenessCheck_ = now;
     lastDegradedScanTime_ = now;
@@ -554,14 +552,6 @@ void EngineCore::Stop() {
         }
     }
 
-    // Cleanup Job Objects
-    CleanupJobObjects();
-    {
-        wchar_t b[96];
-        swprintf_s(b, L"[STOP] Step 7: Job Objects cleaned up (+%llums)", elapsed());
-        LOG_DEBUG(b);
-    }
-
     // Cleanup all registry policies (both PowerThrottling + IFEO)
     RegistryPolicyManager::Instance().CleanupAllPolicies();
     {
@@ -571,14 +561,14 @@ void EngineCore::Stop() {
     }
     {
         wchar_t b[96];
-        swprintf_s(b, L"[STOP] Step 8: Registry policies cleaned up (+%llums)", elapsed());
+        swprintf_s(b, L"[STOP] Step 7: Registry policies cleaned up (+%llums)", elapsed());
         LOG_DEBUG(b);
     }
 
     CleanupHandles();
     {
         wchar_t b[96];
-        swprintf_s(b, L"[STOP] Step 9: Event handles closed (+%llums)", elapsed());
+        swprintf_s(b, L"[STOP] Step 8: Event handles closed (+%llums)", elapsed());
         LOG_DEBUG(b);
     }
 
@@ -638,7 +628,7 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
 
     // ETW callback thread: no blocking OS calls allowed.
     // IsTargetName/IsTrackedParent/HasPathTargets are atomic/read-only (μs).
-    // Heavy work (OpenProcess, job objects, etc.) is deferred to EngineControlLoop.
+    // Heavy work (OpenProcess, registry policies, etc.) is deferred to EngineControlLoop.
     bool isTarget = IsTargetName(imageName) || IsTrackedParent(parentPid) || HasPathTargets();
     if (isTarget) {
         EnqueueRequest(EnforcementRequest(pid, parentPid, imageName, imagePath));
@@ -2294,19 +2284,6 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
         lastFullScanTime_ = now;
     }
 
-    // Job Object refresh (every 5s) - skip if no active Job Objects
-    if (now - lastJobQueryTime_ >= JOB_QUERY_INTERVAL) {
-        bool hasJobs;
-        {
-            CSLockGuard lock(jobCs_);
-            hasJobs = !jobObjects_.empty();
-        }
-        if (hasJobs) {
-            RefreshJobObjectPids();
-        }
-        lastJobQueryTime_ = now;
-    }
-
     // DEGRADED_ETW mode fallback scan (every 30s)
     if (operationMode_ == OperationMode::DEGRADED_ETW) {
         if (now - lastDegradedScanTime_ >= DEGRADED_SCAN_INTERVAL) {
@@ -2390,7 +2367,6 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
     // Stats logging (every 60s)
     if (now - lastStatsLogTime_ >= STATS_LOG_INTERVAL) {
         size_t count = GetActiveProcessCount();
-        size_t jobCount = 0;
         size_t aggressiveCount = 0, stableCount = 0, persistentCount = 0;
         {
             CSLockGuard lock(trackedCs_);
@@ -2401,10 +2377,6 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
                     case ProcessPhase::PERSISTENT: persistentCount++; break;
                 }
             }
-        }
-        {
-            CSLockGuard lock(jobCs_);
-            jobCount = jobObjects_.size();
         }
         if (count > 0 && (aggressiveCount > 0 || persistentCount > 0)) {
             uint32_t enfTotal = enforceCount_.load(std::memory_order_relaxed);
@@ -2417,11 +2389,11 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
 
             wchar_t statsBuf[512];
             swprintf_s(statsBuf,
-                L"Stats: %zu tracked (A:%zu S:%zu P:%zu), %zu jobs, viol=%u, "
+                L"Stats: %zu tracked (A:%zu S:%zu P:%zu), viol=%u, "
                 L"wakeup(cfg:%u sn:%u enf:%u exit:%u), persist(apply:%u skip:%u), "
                 L"enforce(total:%u ok:%u fail:%u avg:%uus max:%uus)",
                 count, aggressiveCount, stableCount, persistentCount,
-                jobCount, totalViolations_.load(),
+                totalViolations_.load(),
                 wakeupConfigChange_.load(), wakeupSafetyNet_.load(),
                 wakeupEnforcementRequest_.load(), wakeupProcessExit_.load(),
                 persistentEnforceApplied_.load(), persistentEnforceSkipped_.load(),
@@ -3043,155 +3015,6 @@ bool EngineCore::ReopenProcessHandle(DWORD pid) {
     return true;
 }
 
-// === Job Object Management ===
-
-bool EngineCore::CreateAndAssignJobObject(DWORD rootPid, HANDLE hProcess) {
-    // Check if already in a Job (Chrome sandbox case)
-    BOOL inJob = FALSE;
-    IsProcessInJob(hProcess, nullptr, &inJob);
-    if (inJob) {
-        wchar_t logBuf[96];
-        swprintf_s(logBuf, L"Job: PID %lu already in Job - pulse-only mode", rootPid);
-        LOG_DEBUG(logBuf);
-        return false;  // TrackedProcess still created to continue PulseEnforce
-    }
-
-    // Create Job Object
-    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
-    if (!hJob) {
-        wchar_t logBuf[96];
-        swprintf_s(logBuf, L"[JOB] Failed to create Job Object (error=%lu)", GetLastError());
-        LOG_DEBUG(logBuf);
-        return false;
-    }
-
-    // Configure: allow breakaway for nested processes
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jobInfo = {};
-    jobInfo.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-    SetInformationJobObject(hJob, JobObjectExtendedLimitInformation,
-        &jobInfo, sizeof(jobInfo));
-
-    // Assign process to Job
-    if (!AssignProcessToJobObject(hJob, hProcess)) {
-        DWORD error = GetLastError();
-        CloseHandle(hJob);
-        wchar_t logBuf[128];
-        swprintf_s(logBuf, L"[JOB] Failed to assign PID %lu to Job (error=%lu)", rootPid, error);
-        LOG_DEBUG(logBuf);
-        return false;
-    }
-
-    // Store Job Object
-    auto info = std::make_unique<JobObjectInfo>();
-    info->jobHandle = hJob;
-    info->rootPid = rootPid;
-    info->isOwnJob = true;
-
-    {
-        CSLockGuard lock(jobCs_);
-        jobObjects_[rootPid] = std::move(info);
-    }
-
-    {
-        wchar_t logBuf[96];
-        swprintf_s(logBuf, L"Job: Created Job Object for root PID %lu", rootPid);
-        LOG_DEBUG(logBuf);
-    }
-    return true;
-}
-
-// Optimized 2-pass approach to minimize lock contention
-void EngineCore::RefreshJobObjectPids() {
-#ifdef _DEBUG
-    {
-        DWORD tid = engineControlThreadId_.load(std::memory_order_relaxed);
-        assert(tid != 0 &&
-               GetCurrentThreadId() == tid &&
-               "Must be called from EngineControlLoop thread");
-    }
-#endif
-    // Pass 1: Collect job info and PIDs under lock
-    struct JobQueryResult {
-        DWORD rootPid;
-        std::vector<DWORD> newPids;
-    };
-    std::vector<JobQueryResult> jobResults;
-
-    {
-        CSLockGuard jobLock(jobCs_);
-        CSLockGuard trackedLock(trackedCs_);
-
-        for (auto& [rootPid, jobInfo] : jobObjects_) {
-            if (!jobInfo->isOwnJob || !jobInfo->jobHandle) continue;
-
-            // Fixed-size stack buffer for PID list (no dynamic allocation)
-            BYTE buffer[sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) +
-                        (MAX_JOB_PIDS - 1) * sizeof(ULONG_PTR)];
-            auto* pidList = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer);
-            pidList->NumberOfAssignedProcesses = MAX_JOB_PIDS;
-            pidList->NumberOfProcessIdsInList = 0;
-
-            if (!QueryInformationJobObject(jobInfo->jobHandle,
-                    JobObjectBasicProcessIdList, pidList, sizeof(buffer), nullptr)) {
-                continue;
-            }
-
-            JobQueryResult result;
-            result.rootPid = rootPid;
-
-            // Collect only new (untracked) PIDs
-            for (DWORD i = 0; i < pidList->NumberOfProcessIdsInList; i++) {
-                DWORD pid = static_cast<DWORD>(pidList->ProcessIdList[i]);
-                if (trackedProcesses_.find(pid) == trackedProcesses_.end()) {
-                    result.newPids.push_back(pid);
-                }
-            }
-
-            if (!result.newPids.empty()) {
-                jobResults.push_back(std::move(result));
-            }
-        }
-    }
-
-    // Pass 2: Process new PIDs without holding locks (expensive operations)
-    for (const auto& result : jobResults) {
-        for (DWORD pid : result.newPids) {
-            // Double-check not tracked (may have been added between passes)
-            if (IsTracked(pid)) continue;
-
-            // Get process name (no lock needed)
-            HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (!hProcess) continue;
-
-            wchar_t nameBuffer[MAX_PATH];
-            DWORD nameSize = MAX_PATH;
-            std::wstring name;
-
-            if (QueryFullProcessImageNameW(hProcess, 0, nameBuffer, &nameSize)) {
-                // Extract filename from path
-                std::wstring fullPath(nameBuffer);
-                size_t pos = fullPath.find_last_of(L"\\/");
-                name = (pos != std::wstring::npos) ? fullPath.substr(pos + 1) : fullPath;
-            }
-            CloseHandle(hProcess);
-
-            if (name.empty()) continue;
-
-            // Skip critical processes
-            if (!IsCriticalProcess(name)) {
-                ApplyOptimization(pid, name, true, result.rootPid);
-            }
-        }
-    }
-}
-
-void EngineCore::CleanupJobObjects() {
-    CSLockGuard lock(jobCs_);
-    jobObjects_.clear();  // JobObjectInfo destructor handles CloseHandle
-    LOG_DEBUG(L"Job: Cleaned up all Job Objects");
-}
-
 void EngineCore::UpdatePhase(DWORD pid, ULONGLONG now) {
     CSLockGuard lock(trackedCs_);
     auto it = trackedProcesses_.find(pid);
@@ -3507,30 +3330,6 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
                resolvedPath.empty() ? L"(unresolved)" : resolvedPath.c_str());
     LOG_DEBUG(optBuf);
 
-    // Job Object assignment for root target processes
-    bool inJob = false;
-    bool jobFailed = false;
-    DWORD rootPid = isChild ? parentPid : pid;
-
-    if (!isChild) {
-        // Root process - try to create and assign to Job Object
-        LOG_RACE(L"CAJ-enter pid=%lu tid=%lu lock=%d",
-                 pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread());
-        if (CreateAndAssignJobObject(pid, scopedHandle.get())) {
-            inJob = true;
-        } else {
-            jobFailed = true;  // Chrome sandbox case or failure
-        }
-    } else {
-        // Child process - check if parent is in our Job
-        CSLockGuard lock(jobCs_);
-        auto jobIt = jobObjects_.find(parentPid);
-        if (jobIt != jobObjects_.end() && jobIt->second->isOwnJob) {
-            inJob = true;  // Already in parent's Job
-        }
-    }
-    PERF_ONLY(perf::Mark(perf::kJob);)
-
     // Create tracked process entry
     auto tracked = std::make_shared<TrackedProcess>();
     tracked->pid = pid;
@@ -3554,10 +3353,6 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
 
     tracked->consecutiveFailures = 0;
     tracked->lastErrorCode = 0;
-
-    tracked->rootTargetPid = rootPid;
-    tracked->inJobObject = inJob;
-    tracked->jobAssignmentFailed = jobFailed;
 
     // Register wait for process exit using separate SYNCHRONIZE handle
     // Main handle (0x1200) doesn't have SYNCHRONIZE, so we open another handle
@@ -3835,18 +3630,6 @@ void EngineCore::RemoveTrackedProcess(DWORD pid) {
     delete contextToDelete;
     delete timerCtxToDelete;
     delete deferredCtxToDelete;
-
-    // Remove Job Object entry (if this was a root target process).
-    // Placed last for clarity; JobObjectInfo and wait/timer contexts are independent
-    // kernel objects with no cross-dependency on close order.
-    // MUST be outside trackedCs_ to avoid lock inversion with RefreshJobObjectPids()
-    // which holds jobCs_ -> trackedCs_ simultaneously.
-    // PID recycling race is not a concern: CreateAndAssignJobObject() and this function
-    // both protect jobObjects_ with jobCs_, so accesses are mutually exclusive.
-    {
-        CSLockGuard lock(jobCs_);
-        jobObjects_.erase(pid);   // unique_ptr dtor calls CloseHandle; no-op if not a root process
-    }
 }
 
 bool EngineCore::IsTracked(DWORD pid) const {

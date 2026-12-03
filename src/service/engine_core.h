@@ -202,11 +202,6 @@ struct TrackedProcess {
     uint8_t consecutiveFailures;
     DWORD lastErrorCode;
 
-    // Job Object tracking
-    DWORD rootTargetPid;
-    bool inJobObject;
-    bool jobAssignmentFailed;
-
     ULONGLONG lastViolationTime;     // Last violation timestamp (0 = never)
 
     // ETW boost for PERSISTENT phase (rate-limited instant response)
@@ -246,7 +241,6 @@ struct TrackedProcess {
         , phase(ProcessPhase::AGGRESSIVE), phaseStartTime(0)
         , lastCheckTime(0), lastPriorityCheck(0), violationCount(0)
         , consecutiveFailures(0), lastErrorCode(0)
-        , rootTargetPid(0), inJobObject(false), jobAssignmentFailed(false)
         , lastViolationTime(0)
         , lastEtwEnforceTime(0), threadEventCheckSeq(0), prioEnforceFailTime(0)
         , ecoQosCached(false), ecoQosCachedValue(false), ecoQosCacheTime(0), ecoQosCacheQueueSeq(0)
@@ -402,7 +396,7 @@ private:
     // Timer callback for persistent enforcement (thread pool)
     static void CALLBACK PersistentEnforceTimerCallback(PVOID lpParameter, BOOLEAN timerOrWaitFired);
 
-    // Periodic maintenance (ETW health, job refresh, stats - piggybacks on wakeups)
+    // Periodic maintenance (ETW health, scans, stats - piggybacks on wakeups)
     void PerformPeriodicMaintenance(ULONGLONG now);
 
     // === Process management ===
@@ -444,11 +438,6 @@ private:
     // Self-healing error handling
     void HandleEnforceError(HANDLE hProcess, DWORD pid, DWORD error);
     bool ReopenProcessHandle(DWORD pid);
-
-    // Job Object management
-    bool CreateAndAssignJobObject(DWORD rootPid, HANDLE hProcess);
-    void RefreshJobObjectPids();
-    void CleanupJobObjects();
 
     // Set process phase externally
     void SetProcessPhase(DWORD pid, ProcessPhase phase);
@@ -611,17 +600,6 @@ private:
     uint32_t  lastDiagLostCount_; // lostEventCount_ snapshot at previous DIAG tick (for delta)
     LARGE_INTEGER qpcFreq_;       // QueryPerformanceFrequency cache (initialized in Start())
 
-    // Job Objects (rootPid -> JobObjectInfo)
-    // THREAD SAFETY: jobObjects_ is accessed from both the EngineControlLoop thread
-    // (RemoveTrackedProcess, RefreshJobObjectPids) and the ETW ConsumerThread
-    // (CreateAndAssignJobObject via OnProcessStart -> ApplyOptimizationWithHandle).
-    // All accesses MUST hold jobCs_. Safety is guaranteed by jobCs_ exclusion,
-    // NOT by single-thread ownership.
-    // FUTURE: If jobObjects_ access patterns change, ensure strict lock ordering
-    // (jobCs_ before trackedCs_) or move to a dedicated worker thread.
-    std::map<DWORD, std::unique_ptr<JobObjectInfo>> jobObjects_;
-    mutable CriticalSection jobCs_;
-
     // EngineControlLoop thread ID (set at loop entry, cleared at loop exit).
     // Debug-only: used for thread ownership assertions in loop-exclusive functions.
     // atomic<DWORD>: visibility guarantee for reads from other threads (misuse detection).
@@ -630,9 +608,6 @@ private:
     // Self-healing statistics
     std::atomic<uint32_t> totalRetries_;
     std::atomic<uint32_t> totalHandleReopen_;
-
-    // Last job refresh time
-    ULONGLONG lastJobQueryTime_;
 
     // Last safety net check time (for logging only, not timing)
     ULONGLONG lastSafetyNetTime_;
@@ -842,7 +817,6 @@ private:
     static constexpr ULONGLONG DIAG_LOG_INTERVAL_MS = 120000;    // 120s in Release builds
 #endif
     static constexpr uint64_t CALLBACK_LATENCY_WARN_US = 1000;   // 1ms: OnProcessExit 遅延警告閾値
-    static constexpr ULONGLONG JOB_QUERY_INTERVAL = 5000;        // Job Object refresh
     static constexpr ULONGLONG ETW_HEALTH_CHECK_INTERVAL = 30000; // ETW health check
 
     // DEGRADED_ETW mode: Fallback scan interval

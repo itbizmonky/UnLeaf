@@ -89,7 +89,6 @@ constexpr DWORD UNLEAF_TARGET_PRIORITY = HIGH_PRIORITY_CLASS;
 constexpr DWORD UNLEAF_MIN_PRIORITY = NORMAL_PRIORITY_CLASS;
 
 constexpr size_t MAX_TRACKED_PROCESSES = 256;
-constexpr size_t MAX_JOB_PIDS = 1024;
 
 // Consecutive enforcement failures after which a [GIVE_UP] DEBUG line is logged
 // (enforcement itself continues on the regular schedule)
@@ -148,40 +147,6 @@ struct alignas(64) CheckInfoEntry {
     ULONGLONG lastEnforceTime;
 };
 #pragma warning(pop)
-
-// Job Object tracking (uses raw HANDLE, managed by EngineCore)
-struct JobObjectInfo {
-    HANDLE jobHandle;
-    DWORD rootPid;
-    bool isOwnJob;            // true if we created it
-
-    JobObjectInfo() : jobHandle(nullptr), rootPid(0), isOwnJob(false) {}
-    ~JobObjectInfo() {
-        if (jobHandle && jobHandle != INVALID_HANDLE_VALUE) {
-            CloseHandle(jobHandle);
-        }
-    }
-    // Non-copyable
-    JobObjectInfo(const JobObjectInfo&) = delete;
-    JobObjectInfo& operator=(const JobObjectInfo&) = delete;
-    // Movable
-    JobObjectInfo(JobObjectInfo&& other) noexcept
-        : jobHandle(other.jobHandle), rootPid(other.rootPid), isOwnJob(other.isOwnJob) {
-        other.jobHandle = nullptr;
-    }
-    JobObjectInfo& operator=(JobObjectInfo&& other) noexcept {
-        if (this != &other) {
-            if (jobHandle && jobHandle != INVALID_HANDLE_VALUE) {
-                CloseHandle(jobHandle);
-            }
-            jobHandle = other.jobHandle;
-            rootPid = other.rootPid;
-            isOwnJob = other.isOwnJob;
-            other.jobHandle = nullptr;
-        }
-        return *this;
-    }
-};
 
 // Target Process Configuration
 struct TargetProcess {

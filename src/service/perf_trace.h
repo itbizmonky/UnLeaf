@@ -5,7 +5,7 @@
 // With it ON, the service writes "[PERF]" INFO lines that break down where the time goes:
 //   - per new process (ETW_PROCESS_START): ETW event time, callback time, dispatch time, and the
 //     time of each step of ApplyOptimization (open, path, registry, enforce incl. the thread walk,
-//     job, wait registration, map insert, deferred verification), and when the process-level
+//     wait registration, map insert, deferred verification), and when the process-level
 //     EcoQoS was cleared
 //   - per enforcement outside ApplyOptimization: request type, total time, thread walk time/count,
 //     and when the process-level EcoQoS was cleared (before the thread walk)
@@ -123,7 +123,7 @@ struct ReqTypeScope {
     ~ReqTypeScope() { tl_reqType = -1; }
 };
 
-enum Stage { kOpen, kPath, kRegistry, kEnforce, kJob, kWait, kMap, kDeferred, kStageCount };
+enum Stage { kOpen, kPath, kRegistry, kEnforce, kWait, kMap, kDeferred, kStageCount };
 
 struct Track {
     bool active = false;
@@ -157,9 +157,9 @@ inline void TrackEnd() {
     const Track& t = tl_track;
     const uint64_t doneFt = NowFt();
     auto ms = [](uint64_t a, uint64_t b) { return (a > b) ? static_cast<double>(a - b) / 1e4 : 0.0; };
-    Line(L"track pid=%lu evt=%llu deliver=%.1fms queue=%.1fms open=%lluus path=%lluus reg=%lluus enf=%lluus(walk=%lluus thr=%d) job=%lluus wait=%lluus map=%lluus defer=%lluus total=%lluus clr=%llu done=%llu",
+    Line(L"track pid=%lu evt=%llu deliver=%.1fms queue=%.1fms open=%lluus path=%lluus reg=%lluus enf=%lluus(walk=%lluus thr=%d) wait=%lluus map=%lluus defer=%lluus total=%lluus clr=%llu done=%llu",
          t.pid, t.eventFt, ms(t.recvFt, t.eventFt), ms(t.dispatchFt, t.recvFt), t.stageUs[kOpen], t.stageUs[kPath], t.stageUs[kRegistry],
-         t.stageUs[kEnforce], t.walkUs, t.walkThreads, t.stageUs[kJob], t.stageUs[kWait], t.stageUs[kMap], t.stageUs[kDeferred],
+         t.stageUs[kEnforce], t.walkUs, t.walkThreads, t.stageUs[kWait], t.stageUs[kMap], t.stageUs[kDeferred],
          QpcUs() - t.startUs, t.clearedFt, doneFt);
     tl_track.active = false;
 }

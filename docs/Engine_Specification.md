@@ -29,7 +29,7 @@
     - [13.5 engine_logic 純粋ロジックモジュール](#135-engine_logic-純粋ロジックモジュール)
   - [14. 同期・排他制御](#14-同期排他制御)
   - [15. エラー処理・自己修復](#15-エラー処理自己修復)
-  - [16. Job Object 管理](#16-job-object-管理)
+  - [16. Job Object 管理 (廃止)](#16-job-object-管理-廃止)
   - [17. セキュリティ](#17-セキュリティ)
 - [付録](#付録)
   - [A. 定数一覧](#a-定数一覧)
@@ -79,7 +79,6 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **Pulse Enforce** | EcoQoS 状態を問わず強制的に OFF に設定する操作 |
 | **Safety Net** | 10 秒周期の保険チェック。ETW イベント漏れや OS クイークへの対策 |
 | **IFEO** | Image File Execution Options。レジストリベースの exe 起動時設定 |
-| **Job Object** | Windows カーネルオブジェクト。プロセスグループの管理に使用 |
 | **TrackedProcess** | UnLeaf が管理対象として追跡しているプロセスの情報構造体 |
 
 ---
@@ -227,9 +226,8 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   │ ApplyOptimization() │   1. OpenProcess (0x1200)
   │                     │   2. Registry Policy 適用 (初回のみ)
   │                     │   3. PulseEnforceV6 (5層防御)
-  │                     │   4. Job Object 作成/割当
-  │                     │   5. RegisterWaitForSingleObject
-  │                     │   6. TrackedProcess 登録
+  │                     │   4. RegisterWaitForSingleObject
+  │                     │   5. TrackedProcess 登録
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
@@ -380,7 +378,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
 
 - **Initialize()**: 設定読み込み、ハンドル生成、NT API 解決、Windows バージョン検出
 - **Start()**: ETW 開始、初期スキャン、Safety Net タイマー設定、EngineControlThread 起動
-- **Stop()**: 9 ステップの順序付きシャットダウン (§12.4 参照)
+- **Stop()**: 8 ステップの順序付きシャットダウン (§12.8 参照)
 
 EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance()` でアクセスする。
 
@@ -503,7 +501,6 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | `SAFETY_NET_INTERVAL` | 10,000 ms | Safety Net チェック周期 |
 | `VIOLATION_THRESHOLD` | 3 回 | PERSISTENT 遷移に必要な違反回数 |
 | `STATS_LOG_INTERVAL` | 60,000 ms | 統計ログ出力周期 |
-| `JOB_QUERY_INTERVAL` | 5,000 ms | Job Object PID リフレッシュ周期 |
 | `ETW_HEALTH_CHECK_INTERVAL` | 30,000 ms | ETW ヘルスチェック周期 |
 | `ETW_RECEPTION_THREAD_WINDOW_MS` | 120,000 ms | 低遅延の ETW セッションの受信の確認 (ThreadStart。§15.3) |
 | `ETW_RECEPTION_PROCESS_WINDOW_MS` | 600,000 ms | 低遅延の ETW セッションの受信の確認 (ProcessStart。§15.3) |
@@ -1670,7 +1667,7 @@ ON のときは、Service が `[PERF]` で始まる INFO の行を書く (ログ
 
 | 行 | いつ | 内容 |
 |---|---|---|
-| `track` | 新しいプロセスの ETW_PROCESS_START を処理するたび | ETW のイベントの時刻、配信の遅れ (受信 − 発生)、待ち行列の時間、`ApplyOptimization` の各段 (open・path・registry・enforce (うちスレッド処理と件数)・job・wait・map・defer) の時間、プロセス単位の EcoQoS を外した時刻、完了の時刻 |
+| `track` | 新しいプロセスの ETW_PROCESS_START を処理するたび | ETW のイベントの時刻、配信の遅れ (受信 − 発生)、待ち行列の時間、`ApplyOptimization` の各段 (open・path・registry・enforce (うちスレッド処理と件数)・wait・map・defer) の時間、プロセス単位の EcoQoS を外した時刻、完了の時刻 |
 | `enf` | `ApplyOptimization` の外の `PulseEnforceV6` のたび | 要求の種類、時刻、プロセス単位の EcoQoS を外した時刻 (スレッド処理の前)、所要時間、スレッド処理の時間と件数 |
 | `verify` | 遅延検証のたび、とレートリミット内のイベントの確かめ直しのたび | 段 (遅延検証は 1 から。確かめ直しは 0)、時刻、EcoQoS の状態 (状態を読んだ直後、強制の前に書く) |
 | `scan` | `InitialScan` (`full`)・`ScanRunningProcessesForMissedTargets` (`backstop`)・`InitialScanForDegradedMode` (`degraded`) のたび | 一覧の取得と表の作成、準備、子孫の探索の合計 (探索で索引を作る場合は、その構築の時間も)、ルートの数、全体、プロセス数 |
@@ -1777,8 +1774,7 @@ EngineControlLoop()
   │   │
   │   └── PerformPeriodicMaintenance(now)
   │       ├── ETW health (30s): restart if unhealthy
-  │       ├── Job refresh (5s): RefreshJobObjectPids()
-  │       ├── Degraded scan (30s): InitialScanForDegradedMode()
+  │       ├── Degraded scan (20s): InitialScanForDegradedMode()
   │       ├── Liveness check (60s): zombie TrackedProcess 検出・除去
   │       └── Stats log (60s): phase breakdown 出力
   │
@@ -1818,17 +1814,10 @@ ApplyOptimization(pid, name, isChild, parentPid)
   ├── PulseEnforceV6(hProcess, pid, isIntensive=true)
   │   → 5層防御で即座に EcoQoS 解除
   │
-  ├── Job Object (ルートターゲットのみ)
-  │   ├── CreateAndAssignJobObject(pid, hProcess)
-  │   │   ├── IsProcessInJob → true → "pulse-only mode" (Chrome sandbox)
-  │   │   └── CreateJobObjectW → SetInformation(BREAKAWAY_OK) → AssignProcess
-  │   └── 子プロセスの場合: 親の Job Object に属しているか確認
-  │
   ├── TrackedProcess 構造体の構築
   │   ├── phase = AGGRESSIVE
   │   ├── violationCount = 0
   │   ├── processHandle = ScopedHandle(hProcess)
-  │   ├── rootTargetPid, inJobObject, jobAssignmentFailed 設定
   │   └── needsPolicyRetry = resolvedPath.empty()
   │       (true = ETW コールバック時点で QueryFullProcessImageNameW 失敗、SafetyNet でリトライ)
   │
@@ -1882,12 +1871,7 @@ RemoveTrackedProcess(pid)
   │
   │  ──── Phase 4: メモリ解放 ────
   │
-  ├── delete contextToDelete, timerCtxToDelete, deferredCtxToDelete
-  │
-  │  ──── Phase 5: Job Object エントリ削除 ────
-  │
-  └── CSLockGuard(jobCs_)          ← jobCs_ のみ (trackedCs_ は既に解放済み)
-      └── jobObjects_.erase(pid)   ← unique_ptr dtor が CloseHandle を呼ぶ; root 以外は no-op
+  └── delete contextToDelete, timerCtxToDelete, deferredCtxToDelete
 ```
 
 `INVALID_HANDLE_VALUE` を `UnregisterWaitEx` と `DeleteTimerQueueTimer` に渡すことで、実行中のコールバックが完了するまで blocking する。これにより use-after-free を防止する。
@@ -2034,10 +2018,10 @@ DispatchEnforcementRequest(ETW_PRIORITY_CHANGE) [EngineControlLoop 上で実行�
       → lastEtwEnforceTime = now, threadEventCheckSeq を進める
 ```
 
-### 12.8 Stop() 9ステップ シャットダウンシーケンス
+### 12.8 Stop() 8ステップ シャットダウンシーケンス
 
 ```
-図5: Stop() 9ステップ シャットダウンシーケンス
+図5: Stop() 8ステップ シャットダウンシーケンス
 
   Stop()
   │
@@ -2077,14 +2061,11 @@ DispatchEnforcementRequest(ETW_PRIORITY_CHANGE) [EngineControlLoop 上で実行�
   │           → UnregisterWaitEx(h, INVALID_HANDLE_VALUE) (各ハンドル)
   │           → WaitCallbackContext* を delete
   │
-  ├── Step 7: CleanupJobObjects()
-  │           → jobObjects_.clear() (デストラクタで CloseHandle)
-  │
-  ├── Step 8: RegistryPolicyManager::CleanupAllPolicies()
+  ├── Step 7: RegistryPolicyManager::CleanupAllPolicies()
   │           → 全レジストリエントリを解除 (policyMap_ / ifeoMap_ ベース。§10.7)
   │           → マニフェストファイル削除
   │
-  └── Step 9: CleanupHandles()
+  └── Step 8: CleanupHandles()
               → stopEvent_, timerQueue_, configChangeHandle_,
                 safetyNetTimer_, enforcementRequestEvent_,
                 hWakeupEvent_ を順に CloseHandle/解放
@@ -2126,10 +2107,6 @@ PerformPeriodicMaintenance(now)
   │   └── 真 → LOG "Retrying from DEGRADED_ETW" → RestartETW()
   │           (モードは DEGRADED_ETW のまま。受信の確認で NORMAL)
   │
-  ├── Job Object PID リフレッシュ (5s ごと)
-  │   ├── jobObjects_.empty() → skip (ロック取得のみで判定)
-  │   └── RefreshJobObjectPids() → 新しい子プロセスを検出
-  │
   ├── DEGRADED_ETW フォールバックスキャン (20s ごと)
   │   └── InitialScanForDegradedMode()
   │       Toolhelp32 で全プロセスをスキャン
@@ -2155,7 +2132,7 @@ PerformPeriodicMaintenance(now)
   └── 統計ログ出力 (60s ごと)
       └── 条件: count > 0 && (aggressiveCount > 0 || persistentCount > 0)
           (全プロセスが STABLE の場合はログを出力しない)
-          Stats: N tracked (A:x S:y P:z), M jobs, viol=V, wakeup(...)
+          Stats: N tracked (A:x S:y P:z), viol=V, wakeup(...)
       └── 優先度の低下の数 (累計。count > 0 なら、全プロセスが STABLE でも出す。DEBUG)
           Stats: prio(ev:処理した要求 (まとめた後) on:プロセス単位で ON thr:スレッド単位を外した noq:読めない
                  setf:書けない re:確かめ直し reOn:確かめ直しで見つけた drop:一覧からあふれた
@@ -2358,7 +2335,6 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_` |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_` |
-| `jobCs_` | EngineCore | `jobObjects_` |
 | `handlerCs_` | IPCServer | `handlers_` |
 | `cs_` | UnLeafConfig | `targets_`, `configPath_`, `logLevel_` 等 |
 | `cs_` | LightweightLogger | `fileHandle_`, `initialized_`, `rotationEnabled_`, `rotating_` 等 |
@@ -2388,7 +2364,6 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 デッドロックを回避するため、複数のロックを取得する場合は以下の順序を守る:
 
 ```
-jobCs_ → trackedCs_ (RefreshJobObjectPids で使用)
 manifestCs_ → policyCs_ (RegistryPolicyManager の SaveManifest() だけ。policyCs_ の中のコードは manifestCs_ を取らない)
 lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の中のコードは lifecycleMtx_ を取らない。§7.5)
 ```
@@ -2604,120 +2579,15 @@ shouldLog = (now - lastLogTime >= ERROR_LOG_SUPPRESS_MS)
 
 ---
 
-## 16. Job Object 管理
+## 16. Job Object 管理 (廃止)
 
-### 16.1 作成条件
+Job Object の仕組み (ルートの対象を UnLeaf の Job に入れ、5 秒ごとに `QueryInformationJobObject` で Job の中の新しい子を探す) は削除した (未リリース)。理由:
 
-`CreateAndAssignJobObject()` は以下の条件を **すべて** 満たす場合にのみ Job Object を作成する:
+- 対象のハンドルは `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION` (0x1200) だけを持ち、`AssignProcessToJobObject` に要る `PROCESS_SET_QUOTA`・`PROCESS_TERMINATE` がなかった。割り当ては毎回 `ERROR_ACCESS_DENIED` で失敗し、作った Job はすぐ閉じていた (保持された Job は 0。実機で確認)
+- `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` を付けていたので、割り当てられたとしても、子は Job の外で作られる
+- 子の追跡は、ETW の親 PID (`OnProcessStart`、§4) と周期スキャン (`InitialScan`、§12.10) が担う。Job は関わっていなかった
 
-1. ルートターゲットプロセス (`isChild == false`)
-2. プロセスが既に Job Object に属していない (`IsProcessInJob()` → `FALSE`)
-
-**既に Job に属している場合** (Chrome サンドボックスなど):
-
-- Job Object の作成はスキップされる
-- `TrackedProcess` は作成され、`jobAssignmentFailed = true` がセットされる
-- PulseEnforceV6 による EcoQoS 解除は継続する ("pulse-only mode")
-
-Job Object 設定:
-```
-CreateJobObjectW(nullptr, nullptr)  // 無名 Job Object
-
-JOBOBJECT_EXTENDED_LIMIT_INFORMATION:
-  LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
-             | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-```
-
-| フラグ | 意味 |
-|--------|------|
-| `BREAKAWAY_OK` | `CREATE_BREAKAWAY_FROM_JOB` 指定の子プロセスが Job から離脱可能 |
-| `SILENT_BREAKAWAY_OK` | 子プロセスがフラグ指定なしでも暗黙的に Job から離脱可能 |
-
-これらのフラグにより、アプリケーション自身の子プロセス管理 (GPU プロセス、レンダラー等) を阻害しない。
-
-### 16.1.1 JobObjectInfo 構造体
-
-```cpp
-struct JobObjectInfo {
-    HANDLE jobHandle;     // カーネル Job Object ハンドル
-    DWORD  rootPid;       // この Job を作成したルートプロセスの PID
-    bool   isOwnJob;      // true = UnLeaf が作成した Job
-};
-```
-
-- Non-copyable, movable
-- デストラクタで `CloseHandle(jobHandle)` を保証
-- `jobObjects_`: `map<DWORD, unique_ptr<JobObjectInfo>>` で管理。EngineControlLoop スレッド (`RemoveTrackedProcess`, `RefreshJobObjectPids`) と ETW ConsumerThread (`CreateAndAssignJobObject`) の両方からアクセスされるため、**全アクセスは `jobCs_` 取得が必須**。lock 順序は `jobCs_` → `trackedCs_`
-- プロセス終了時のエントリ削除は `RemoveTrackedProcess()` Phase 5 (`jobCs_` 単独) で実施。`trackedCs_` 外で行うことで `RefreshJobObjectPids` との lock inversion を回避
-
-### 16.2 RefreshJobObjectPids 2-pass アルゴリズム
-
-5 秒ごとに `PerformPeriodicMaintenance` から呼ばれ、Job Object 内の新しい子プロセスを検出する。
-
-```
-RefreshJobObjectPids()
-  │
-  │  ════════════════════════════════════════
-  │  Pass 1: ロック保持 (データ収集のみ)
-  │  ════════════════════════════════════════
-  │
-  ├── CSLockGuard(jobCs_)         ← 順序 1
-  ├── CSLockGuard(trackedCs_)     ← 順序 2 (ロック順序は jobCs_ → trackedCs_)
-  │
-  ├── 各 JobObjectInfo (isOwnJob == true のみ):
-  │   │
-  │   ├── QueryInformationJobObject(JobObjectBasicProcessIdList)
-  │   │   ├── スタック上の固定長バッファ:
-  │   │   │   BYTE buffer[sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST)
-  │   │   │              + (MAX_JOB_PIDS - 1) * sizeof(ULONG_PTR)]
-  │   │   │   (MAX_JOB_PIDS = 1024: 最大 1024 プロセス分)
-  │   │   │   動的アロケーションなし (パフォーマンス + 例外安全)
-  │   │   │
-  │   │   └── 失敗 → この Job をスキップ (ハンドル無効化等)
-  │   │
-  │   ├── PID リストを走査:
-  │   │   trackedProcesses_.find(pid) == end → newPids に追加
-  │   │
-  │   └── JobQueryResult { rootPid, newPids[] }
-  │       newPids が空なら jobResults に追加しない
-  │
-  │  ════════════════════════════════════════
-  │  Pass 2: ロック解放 (カーネル操作 + 最適化)
-  │  ════════════════════════════════════════
-  │
-  └── 各 newPid:
-      ├── IsTracked(pid) → true → skip
-      │   (Pass 1-2 間に別スレッドで追加された可能性がある: 二重チェック)
-      │
-      ├── OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)
-      │   失敗 → skip (プロセス終了済み)
-      │
-      ├── QueryFullProcessImageNameW → フルパスからファイル名抽出
-      │   pos = fullPath.find_last_of("\\/")
-      │   name = fullPath.substr(pos + 1)
-      │
-      ├── IsCriticalProcess(name) → skip
-      │
-      └── ApplyOptimization(pid, name, isChild=true, rootPid=result.rootPid)
-          → PulseEnforceV6 + TrackedProcess 登録 + 遅延検証開始
-```
-
-**2-pass の設計意図**:
-- Pass 1 ではカーネル呼び出し (`QueryInformationJobObject`) とメモリ操作のみで、`OpenProcess` や `ApplyOptimization` のような重い処理を避ける
-- Pass 2 でロックを解放してから `OpenProcess` / `ApplyOptimization` を実行することで、他のスレッド (ETW コールバック等) のロック待機時間を最小化する
-- ロック順序 (`jobCs_` → `trackedCs_`) をプロジェクト全体で統一し、デッドロックを防止する
-
-### 16.3 クリーンアップ
-
-```
-CleanupJobObjects()
-  │
-  ├── CSLockGuard(jobCs_)
-  └── jobObjects_.clear()
-      → JobObjectInfo デストラクタ: CloseHandle(jobHandle)
-```
-
-`JobObjectInfo` は non-copyable, movable。デストラクタで `CloseHandle` を保証する。
+動作は変わらない。新しいルートの対象ごとの無駄な呼び出し (`IsProcessInJob`・`CreateJobObjectW`・`SetInformationJobObject`・失敗する割り当て・`CloseHandle`) と、ロック `jobCs_` がなくなった。
 
 ---
 
@@ -2862,7 +2732,6 @@ IsValidTargetEntry(entry)  ← パス
 | `MAX_TRACKED_PROCESSES` | 2,000 | 最大追跡プロセス数 (engine_core.h) |
 | `MAX_PENDING_REMOVALS` | 4,096 | pendingRemoval キュー上限 (engine_core.h) |
 | `MAX_DRAIN_PER_TICK` | 256 | ProcessPendingRemovals 1tick最大ドレイン数 (engine_core.h) |
-| `MAX_JOB_PIDS` | 1,024 | Job Object 最大 PID 数 |
 | `MAX_RETRY_COUNT` | 5 | この回数を超えて連続で失敗したら `[GIVE_UP]` を DEBUG で出す (強制は続ける。§15.2) |
 | `UNLEAF_MIN_INTERVAL_MS` | 10 | 最小インターバル (IPC) |
 | `UNLEAF_MAX_INTERVAL_MS` | 60,000 | 最大インターバル (IPC) |
@@ -2892,7 +2761,6 @@ IsValidTargetEntry(entry)  ← パス
 | `SAFETY_NET_INTERVAL` | 10,000 | Safety Net 間隔 |
 | `VIOLATION_THRESHOLD` | 3 | PERSISTENT 遷移閾値 |
 | `STATS_LOG_INTERVAL` | 60,000 | 統計ログ間隔 |
-| `JOB_QUERY_INTERVAL` | 5,000 | Job Object リフレッシュ間隔 |
 | `ETW_HEALTH_CHECK_INTERVAL` | 30,000 | ETW ヘルスチェック間隔 |
 | `DEGRADED_SCAN_INTERVAL` | 20,000 | 縮退スキャン間隔 |
 | `CONFIG_DEBOUNCE_MS` | 2,000 | 設定変更デバウンス |
@@ -3233,6 +3101,10 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**Job Object の廃止 (Engine)**
+
+- **Job Object の仕組みを削除**: ルートの対象を Job に入れ、5 秒ごとに Job の中の新しい子を探していた。しかし、対象のハンドル (0x1200) には割り当てに要る `PROCESS_SET_QUOTA`・`PROCESS_TERMINATE` がなく、割り当ては毎回 `ERROR_ACCESS_DENIED` で失敗していた (作った Job はすぐ閉じる。保持された Job は 0)。`SILENT_BREAKAWAY_OK` のため、入れたとしても子は Job の外で作られる。子はこれまでどおり ETW の親 PID と周期スキャンで追跡する。動作は変わらず、新しいルートの対象ごとの無駄な呼び出しと、`jobCs_` (ロックの順序 `jobCs_ → trackedCs_`) がなくなる。停止は 8 ステップになり、DEBUG の Stats から jobs の数を除いた (§12.8, §14.3, §16)
 
 **レジストリポリシーの所有の記録 (Engine / 共通)**
 
