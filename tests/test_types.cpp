@@ -106,6 +106,83 @@ TEST(ResolveFinalPathTest, ResolvesAJunctionToTheRealFile) {
     if (rc != 0) GTEST_SKIP() << "mklink /J is not available here";
 }
 
+namespace {
+
+// A folder for the path length tests, in the spelling its final path has (so the lengths are exact)
+class LongFinalPathTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring made = std::wstring(tmp) + L"UnLeafLongPath_" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(made.c_str(), nullptr);
+        base_ = ResolveFinalPath(made);
+        ASSERT_FALSE(base_.empty());
+    }
+    void TearDown() override {
+        for (auto it = made_.rbegin(); it != made_.rend(); ++it) {
+            const std::wstring p = L"\\\\?\\" + *it;
+            if (!DeleteFileW(p.c_str())) RemoveDirectoryW(p.c_str());
+        }
+        RemoveDirectoryW((L"\\\\?\\" + base_).c_str());
+    }
+    std::wstring Dir(const std::wstring& name) {
+        const std::wstring dir = base_ + L"\\" + name;
+        CreateDirectoryW((L"\\\\?\\" + dir).c_str(), nullptr);
+        made_.push_back(dir);
+        return dir;
+    }
+    // An empty .exe in `dir` whose path is exactly `length` characters (created through \\?\ so
+    // it may be longer than MAX_PATH)
+    std::wstring FileOfLength(const std::wstring& dir, size_t length) {
+        const size_t pad = length - dir.size() - 1 - 4;
+        EXPECT_TRUE(pad >= 1 && pad <= 250) << "length " << length;
+        const std::wstring path = dir + L"\\" + std::wstring(pad, L'a') + L".exe";
+        HANDLE f = CreateFileW((L"\\\\?\\" + path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT_NE(f, INVALID_HANDLE_VALUE);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        made_.push_back(path);
+        EXPECT_EQ(path.size(), length);
+        return path;
+    }
+    std::wstring base_;
+    std::vector<std::wstring> made_;
+};
+
+} // namespace
+
+// Paths of 257 to 260 characters (the \\?\ the API adds made them fail before)
+TEST_F(LongFinalPathTest, ResolvesPathsUpToMaxPath) {
+    const std::wstring dir = Dir(L"d");
+    for (size_t length : { size_t{256}, size_t{257}, size_t{258}, size_t{259} }) {
+        const std::wstring path = FileOfLength(dir, length);
+        EXPECT_EQ(ResolveFinalPath(path), CanonicalizePath(path)) << "length " << length;
+    }
+    const std::wstring path260 = FileOfLength(dir, 260);   // opened through \\?\ (one past a plain path)
+    EXPECT_EQ(ResolveFinalPath(L"\\\\?\\" + path260), CanonicalizePath(path260));
+}
+
+// A real path longer than MAX_PATH is not resolved (the product's length limit)
+TEST_F(LongFinalPathTest, LongerThanMaxPathIsEmpty) {
+    const std::wstring path = FileOfLength(Dir(L"d"), 261);
+    EXPECT_EQ(ResolveFinalPath(L"\\\\?\\" + path), L"");
+}
+
+// A short link to a long real file: the real path is resolved up to MAX_PATH, not past it
+TEST_F(LongFinalPathTest, ShortLinkToALongRealFile) {
+    const std::wstring real = Dir(L"real");
+    const std::wstring at257 = FileOfLength(real, 257);
+    const std::wstring at261 = FileOfLength(real, 261);
+    const std::wstring link = base_ + L"\\l";
+    const std::wstring cmd = L"cmd /c mklink /J \"" + link + L"\" \"" + real + L"\" >nul 2>&1";
+    if (_wsystem(cmd.c_str()) != 0) GTEST_SKIP() << "mklink /J is not available here";
+    made_.insert(made_.begin(), link);   // removed last (after the files, before the base)
+    auto viaLink = [&](const std::wstring& p) { return link + p.substr(real.size()); };
+    EXPECT_EQ(ResolveFinalPath(viaLink(at257)), CanonicalizePath(at257));
+    EXPECT_EQ(ResolveFinalPath(viaLink(at261)), L"");
+}
+
 // ============================================================
 // IsValidProcessNameTest
 // ============================================================

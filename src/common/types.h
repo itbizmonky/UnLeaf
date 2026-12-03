@@ -434,18 +434,24 @@ inline std::wstring CanonicalizePath(const std::wstring& rawPath) {
 
 // The path an existing file really has once every symbolic link and junction on the way is
 // resolved, in the CanonicalizePath() form: the path a running process of that file reports.
-// Empty if the file cannot be opened or the path is too long for the buffer.
+// Empty if the file cannot be opened, or if the path is longer than MAX_PATH once the \\?\ prefix
+// is dropped (the limit a target entry has).
 inline std::wstring ResolveFinalPath(const std::wstring& path) {
     HANDLE h = CreateFileW(path.c_str(), 0,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return L"";
-    wchar_t buf[MAX_PATH + 4] = {};
-    const DWORD len = GetFinalPathNameByHandleW(h, buf, MAX_PATH + 4,
+    // Room for a MAX_PATH path in its longest form: \\?\UNC\ adds 6 characters to \\server, plus the NUL
+    constexpr DWORD kCapacity = MAX_PATH + 8;
+    wchar_t buf[kCapacity] = {};
+    const DWORD len = GetFinalPathNameByHandleW(h, buf, kCapacity,
                                                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     CloseHandle(h);
-    if (len == 0 || len > MAX_PATH) return L"";
-    return CanonicalizePath(std::wstring(buf, len));   // also drops the \\?\ prefix
+    // 0: failed. kCapacity or more: the size it needs (with the NUL), so longer than the limit anyway
+    if (len == 0 || len >= kCapacity) return L"";
+    std::wstring result = CanonicalizePath(std::wstring(buf, len));   // also drops the \\?\ prefix
+    if (result.size() > MAX_PATH) return L"";
+    return result;
 }
 
 /// CanonicalizePath() / ResolveProcessPath() が返す canonical 形式かを厳密チェック。

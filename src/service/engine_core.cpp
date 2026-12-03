@@ -3767,49 +3767,10 @@ std::wstring EngineCore::ResolveProcessPath(HANDLE hProcess) const {
 
     std::wstring rawPath(rawBuf, rawSize);
 
-    // For running processes, use GetFinalPathNameByHandleW for symlink resolution
-    HANDLE hFile = CreateFileW(
-        rawPath.c_str(), 0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        // Process file inaccessible — fall back to CanonicalizePath
-        return CanonicalizePath(rawPath);
-    }
-
-    wchar_t buf[MAX_PATH + 4] = {};
-    DWORD len = GetFinalPathNameByHandleW(
-        hFile, buf, MAX_PATH + 4,
-        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(hFile);
-
-    if (len == 0 || len > MAX_PATH) {
-        return CanonicalizePath(rawPath);
-    }
-
-    std::wstring result(buf, len);
-
-    // \\?\UNC\server\share -> \\server\share
-    if (result.size() >= 8 &&
-        result[0] == L'\\' && result[1] == L'\\' &&
-        result[2] == L'?'  && result[3] == L'\\' &&
-        (result[4] == L'U' || result[4] == L'u') &&
-        (result[5] == L'N' || result[5] == L'n') &&
-        (result[6] == L'C' || result[6] == L'c') &&
-        result[7] == L'\\') {
-        result = L"\\\\" + result.substr(8);
-    }
-    // \\?\ -> remove prefix
-    else if (result.size() >= 4 &&
-             result[0] == L'\\' && result[1] == L'\\' &&
-             result[2] == L'?'  && result[3] == L'\\') {
-        result = result.substr(4);
-    }
-
-    // Fold case the way the registry compares names (see FoldCase)
-    return FoldCase(result);
+    // The final path (symbolic links and junctions resolved), the same resolution as a registered
+    // path's real path. The file cannot be opened, or the path is too long: the reported path as it is.
+    std::wstring resolved = ResolveFinalPath(rawPath);
+    return resolved.empty() ? CanonicalizePath(rawPath) : resolved;
 }
 
 void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {

@@ -1482,7 +1482,7 @@ ApplyProactivePolicies() [Start (InitialScan の前) / HandleConfigChange 時]
 
 **追跡中に対象になったプロセス**: 対象でない子は、追跡・強制されてもレジストリの設定を持たない。設定の読み込みで、その名前やパスが対象に加わったときは、`ApplyPoliciesToTrackedTargets()` が、追跡したときに保存したパス (`fullPath`) で判断し、欠けている設定を書く (次の起動を待たない)。
 
-**ファイル I/O**: 判断そのもの (集合との比較) はファイルを開かない。検出側のプロセスのパスの取得 (`ResolveProcessPath()`。実行ファイルを開いて `GetFinalPathNameByHandleW`) は、この変更の前から同じで、新しい呼び出しは足していない。登録パスの実体の解決 (`ResolveFinalPath()`) は、`ApplyProactivePolicies()` (設定の読み込みと Service の起動) でだけ行う。`ApplyPoliciesToTrackedTargets()` は保存済みのパスを使うので、ファイルを開かない。
+**ファイル I/O**: 判断そのもの (集合との比較) はファイルを開かない。検出側のプロセスのパスの取得 (`ResolveProcessPath()`。実行ファイルを開いて `GetFinalPathNameByHandleW`) は、この変更の前から同じで、新しい呼び出しは足していない。登録パスの実体の解決 (`ResolveFinalPath()`) は、`ApplyProactivePolicies()` (設定の読み込みと Service の起動) でだけ行う。`ResolveProcessPath()` も、プロセスが報告したパスの最終パスを `ResolveFinalPath()` で求める (開けない、または解決できないときは報告されたパスを `CanonicalizePath()` したもの)。長さの上限は 2 つある。(1) `ResolveFinalPath()` が返す最終パスは、`\\?\` を除いて `MAX_PATH` (260) 文字まで (対象の登録の上限と同じ)。これを超える最終パスは解決しない。短い登録パスから解決した実体のパスは、260 文字まで扱える。(2) `ResolveProcessPath()` がプロセスから取得するパス (`QueryFullProcessImageNameW`、終端込みで `MAX_PATH`) は 259 文字まで。プロセスが報告するパスが 260 文字以上のときはパスが空になり、パスの照合もファイル名の救済 (`TryApplyByPath`) も行わない。実体のパスの PowerThrottling の記録を書くのは、上の規則どおり、実体のファイル名が登録パスと同じ場合だけ。`ApplyPoliciesToTrackedTargets()` は保存済みのパスを使うので、ファイルを開かない。
 
 **制限** (ユーザー承認済み):
 
@@ -3191,6 +3191,11 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**長さ 257〜260 文字の実体のパスの解決 (Engine)**
+
+- `ResolveFinalPath()` と `ResolveProcessPath()` は、`GetFinalPathNameByHandleW` の戻り値を `\\?\` の 4 文字を含んだまま `MAX_PATH` と比べていたため、通常の表記で 257 文字以上の最終パスを解決できなかった。リンクで登録した対象の実体のパスが 257〜260 文字だと、設定の読み込みで実体のパスが求まらず、次のようになっていた: 実体のファイル名が登録パスと同じなら、実体のパスの PowerThrottling の記録が書かれなかった (追跡は、プロセスが報告するパスを取得できる 257〜259 文字ならファイル名の救済で行われていた)。ファイル名が違う実体を単独で起動すると、追跡されなかった (プロセスが報告するパスが 257〜259 文字の場合)。戻り値はバッファに収まったかで判定し、長さの上限は接頭辞を除いたパスに当てる (§10.5)。`ResolveProcessPath()` は最終パスの解決に `ResolveFinalPath()` を使う。
+- 変わらない上限: プロセスが報告するパスそのもの (`QueryFullProcessImageNameW`) は 259 文字までしか取得しない。プロセスが報告するパスが 260 文字以上のときは、パスもファイル名の救済も使えず、今までどおりパスでは照合されない (§10.5)。
 
 **スキャンのプロセスの一覧を軽く (Engine)**
 
