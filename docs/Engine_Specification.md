@@ -351,7 +351,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
-  │ 確かめ直し          │   100ms ごとに 1.2 秒、両方の単位を読み直す
+  │ 確かめ直し          │   200ms ごとに 1.2 秒、両方の単位を読み直す
   │ (pid, tid) を登録   │   (WFMO の待ち時間で回す。§5.2)
   └─────────────────────┘
 
@@ -646,9 +646,9 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
   - **失敗の後の保留**: 強制でプロセス単位の EcoQoS を外せなかったとき (アクセスの拒否など。`PulseEnforceV6` が false) は、その時刻を記録し (`TrackedProcess::prioEnforceFailTime`)、そのプロセスの優先度の低下での強制 (イベントと確かめ直し) を 1 秒 (`kPriorityEnforceRetryHoldMs`) 控える (`engine_logic::IsPriorityEnforceHeld`)。外せない同じ EcoQoS に、イベントや確かめ直しのたびに全スレッドをたどり直さないため。控えている間も、そのスレッドの確認 (スレッド単位) と、フェーズのほかの確認 (遅延検証、5 秒の周期、Safety Net、スレッドの生成) は続く。どの経路の強制 (遅延検証、5 秒の周期、Safety Net、スレッドの生成、優先度の低下) でも、外せたら記録を消す (強制の前に読んだ状態のキャッシュも、強制の後は使わない)。控えた強制は、確かめ直しの 1 回りの強制の上限に数えない。ON を見つけて控えた確認は、キューにあるスレッドの生成の要求を確認済みにしない (`threadEventCheckSeq`・`lastEtwEnforceTime` を進めない。それらの要求は、今までどおりの強制やレートリミットの確かめ直しに進む)。数は `prioEnforceFailed_`・`prioEnforceHeld_`。
 - **スレッド単位**: プロセス単位が OFF なら、そのスレッドだけを確かめ、ON なら外す (`ClearThreadThrottlingIfOn`。§6.2.2)。優先度は変えない (アプリが下げた優先度は戻さない。ユーザーの決定)。
 - **確かめ直し**: EcoQoS は優先度の少し後に付くことがあり、片方の単位を外した直後にもう片方が付くこともある。そこで、見つけたかどうかによらず、その (PID, スレッド ID) を確かめ直しの一覧 (`priorityRechecks_`、制御スレッドだけが触る) に入れる (`engine_logic::MergePriorityRecheck`。同じ組は期限を延ばす。最大 1,024 件で、あふれたら期限の最も近いものを捨てる。捨てた数は `prioRecheckDropped_`)。期限は最後の低下から 1.2 秒 (`kPriorityRecheckWindowMs`)。
-  - **回り方**: 100ms (`kPriorityRecheckTickMs`) ごとに 1 回り、一覧の全件を確かめる (`ProcessPriorityRechecks`)。専用のタイマーやハンドルは使わず、制御ループの WFMO の待ち時間 (`engine_logic::PriorityRecheckWaitMs`) で起きる (§12.3)。プロセス単位は、1 回りにつき PID ごとに 1 回、キャッシュを捨てて読み直す。そのプロセスを強制した回りでは、スレッド単位は確かめない。1 回りの強制は 8 プロセスまで (`kPriorityRecheckMaxEnforcePerTick`)。超えたら残りは次の回り (待ち 0。キューの要求を先に処理する) に回す。追跡が外れた PID の項目は確かめずに消す。
+  - **回り方**: 200ms (`kPriorityRecheckTickMs`) ごとに 1 回り、一覧の全件を確かめる (`ProcessPriorityRechecks`)。専用のタイマーやハンドルは使わず、制御ループの WFMO の待ち時間 (`engine_logic::PriorityRecheckWaitMs`) で起きる (§12.3)。プロセス単位は、1 回りにつき PID ごとに 1 回、キャッシュを捨てて読み直す。そのプロセスを強制した回りでは、スレッド単位は確かめない。1 回りの強制は 8 プロセスまで (`kPriorityRecheckMaxEnforcePerTick`)。超えたら残りは次の回り (待ち 0。キューの要求を先に処理する) に回す。追跡が外れた PID の項目は確かめずに消す。
   - **終わり**: 1 回りが全件を確かめ終えたら、その回りの開始の時刻で期限が来た項目を消す (`engine_logic::PruneExpiredPriorityRechecks`)。期限の後の最初の回りが最後の確認になる。
-  - **ほかの確認との関係**: 確かめ直しで読んだ状態は、それより前にキューに入った ETW Thread Start の要求を覆う (`threadEventCheckSeq` を進める。AGGRESSIVE と、ON を見つけて強制を控えたときは進めない)。ETW Thread Start のレートリミットの起点 (`lastEtwEnforceTime`) は進めない (100ms ごとの回りが、スレッドの生成での確認を確かめ直しのタイマーに回し続けないように)。優先度の低下の要求そのものの確認は、STABLE・PERSISTENT で起点を進める。
+  - **ほかの確認との関係**: 確かめ直しで読んだ状態は、それより前にキューに入った ETW Thread Start の要求を覆う (`threadEventCheckSeq` を進める。AGGRESSIVE と、ON を見つけて強制を控えたときは進めない)。ETW Thread Start のレートリミットの起点 (`lastEtwEnforceTime`) は進めない (`kPriorityRecheckTickMs` ごとの回りが、スレッドの生成での確認を確かめ直しのタイマーに回し続けないように)。優先度の低下の要求そのものの確認は、STABLE・PERSISTENT で起点を進める。
 - **Safety Net での救済**: 優先度の低下のイベントを取りこぼしたときや、優先度を下げずにスレッドに EcoQoS を付けたときのために、Safety Net (10 秒) ごとに追跡中のプロセスを PID の順に 8 つずつ (`kRescueProcessesPerSafetyNet`、`engine_logic::NextRescueBatch` で前回の続きから) 選び、全スレッドのスレッド単位の EcoQoS を、ON のものだけ外す (`ClearThreadThrottlingForProcessIfOn`。§12.6)。追跡するプロセスが変わらなければ、N プロセスを約 ceil(N/8)×10 秒で一巡する (これは走査の周期で、解除の上限ではない。解除には、そのプロセスのスレッドをたどれること、そのスレッドを読み書きできることが要る。失敗したプロセスやスレッドは飛ばして次へ進む)。その間にプロセスを強制すれば、そのときにも外れる。スレッドの状態を読めない環境では救済しない。
 - **スレッドの状態を読めない環境**: `Start()` で一度だけ、Service 自身のスレッドで読めるかを確かめる (`CanQueryThreadThrottling`)。読めなければ、スレッド単位の確認・確かめ直しのスレッド単位・救済はしない (スレッド単位は強制の Step 5 だけ)。INFO `[THREAD_QOS] thread power throttling query unavailable, thread-level clearing limited to enforcement` を 1 回出す。読めない・書けないのが対象のスレッドだけのときは、そのスレッドを飛ばす (数は `prioQueryFailed_`・`prioSetFailed_`)。
 - **数**: 60 秒ごとの `Stats: prio(...)` (§12.9) と `[DIAG]` の `prioEv`・`prioLow` (§7.2)。
@@ -2911,7 +2911,7 @@ IsValidTargetEntry(entry)  ← パス
 
 | 定数名 | 値 | 説明 |
 |--------|-----|------|
-| `kPriorityRecheckTickMs` (engine_logic.h) | 100 ms | 確かめ直しの 1 回りの間隔 |
+| `kPriorityRecheckTickMs` (engine_logic.h) | 200 ms | 確かめ直しの 1 回りを始める間隔 |
 | `kPriorityRecheckWindowMs` (engine_logic.h) | 1,200 ms | 最後の優先度の低下から確かめ直す時間 |
 | `kPriorityRecheckMaxEntries` (engine_logic.h) | 1,024 | 確かめ直しの一覧の上限 (あふれたら期限の最も近いものを捨てる) |
 | `kPriorityRecheckMaxEnforcePerTick` (engine_logic.h) | 8 | 1 回りで強制するプロセスの上限 (残りは次の回り) |
@@ -3209,7 +3209,7 @@ IsValidTargetEntry(entry)  ← パス
 
 - **優先度の低下で確かめる**: EcoQoS を付けるアプリは、同時にスレッドの優先度を下げる (実測)。ETW のキーワードに CPU_PRIORITY (`0x80`) を加え (低遅延の設定は `0xB0`)、追跡中のプロセスのスレッドの優先度が下がったら、フェーズによらず、レートリミットなしでプロセス単位の EcoQoS を確かめる。ON なら、フェーズに応じて強制する (STABLE は違反、AGGRESSIVE は遅延検証での違反、PERSISTENT は周期の確認と同じ扱い)。これまでは、次のスレッドの生成、遅延検証、5 秒の周期、Safety Net の 10 秒まで、付けられたことに気づかなかった (§3.4, §5.2, §7.1, §7.2, §12.7)
 - **スレッド単位の EcoQoS も外す**: プロセス単位が OFF なら、優先度を下げたスレッドを読み、EcoQoS が ON のときだけ外す。優先度は変えない (アプリが下げた優先度は戻さない)。OS 任せのスレッド (ControlMask 0) には書かない。スレッドの状態を読めない環境では、強制のときのスレッドの処理だけにする (§6.2.2)
-- **確かめ直し**: EcoQoS は優先度の少し後に付くことがあるので、優先度を下げたスレッドとそのプロセスを、100ms ごとに 1.2 秒、両方の単位で確かめ直す。制御ループの待ち時間で回し、タイマーやスレッドは増やさない (§5.2, §12.3)
+- **確かめ直し**: EcoQoS は優先度の少し後に付くことがあるので、優先度を下げたスレッドとそのプロセスを、200ms ごとに 1.2 秒、両方の単位で確かめ直す。制御ループの待ち時間で回し、タイマーやスレッドは増やさない (§5.2, §12.3)
 - **Safety Net での救済**: 優先度の低下のイベントがないときのために、Safety Net ごとに追跡中のプロセスを 8 つずつ選び、全スレッドのスレッド単位の EcoQoS を外す (§12.6)
 - **重複の除去を純粋関数に**: NON-CRITICAL の要求の重複の除去を `engine_logic::DedupNonCritical` に移し、優先度の低下は (PID, スレッド ID) ごとにまとめる (§4.3.1)
 - **外せなかったときの保留**: 強制でプロセス単位の EcoQoS を外せなかったプロセスは、優先度の低下での強制を 1 秒控える (そのスレッドの確認とフェーズのほかの確認は続く。どの経路でも外せたら保留を解く) (§5.2)

@@ -1915,8 +1915,8 @@ void EngineCore::ProcessPriorityRechecks() {
                 tp.lastCheckTime = now;
                 // Thread start requests queued before this read are covered by it (not when EcoQoS was
                 // found on and the enforcement was held back). The rate limit of the thread start
-                // checks is left alone: rounds come every 100 ms, and would keep putting those checks
-                // off to their re-check timers.
+                // checks is left alone: rounds come every kPriorityRecheckTickMs, and would keep putting
+                // those checks off to their re-check timers.
                 if (phaseBefore != ProcessPhase::AGGRESSIVE && !(ecoQoSOn && !processEnforced)) {
                     tp.threadEventCheckSeq = tp.ecoQosCacheQueueSeq;
                 }

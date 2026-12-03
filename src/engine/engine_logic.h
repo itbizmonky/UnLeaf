@@ -305,7 +305,7 @@ struct PriorityRecheck {
     uint64_t endMs;   // after its first tick at or after this time it is removed (0: remove now)
 };
 
-constexpr uint32_t kPriorityRecheckTickMs            = 100;
+constexpr uint32_t kPriorityRecheckTickMs            = 200;
 constexpr uint32_t kPriorityRecheckWindowMs          = 1200;
 constexpr size_t   kPriorityRecheckMaxEntries        = 1024;
 constexpr uint32_t kPriorityRecheckMaxEnforcePerTick = 8;   // the rest waits for the next round
