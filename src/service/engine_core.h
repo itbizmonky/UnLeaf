@@ -53,6 +53,8 @@ struct EnforcementRequest {
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
+    bool parentTracked = false; // ETW_PROCESS_START: the parent was tracked at the callback
+    uint32_t targetGeneration = 0; // ETW_PROCESS_START: EngineCore::targetGeneration_ at the callback
     bool earlyParent = false; // ETW_PROCESS_START: queued only because its parent's start request was still
                               // pending (not yet tracked) at the callback (engine_logic::DecideProcessStart)
 #ifdef UNLEAF_PERF_TRACE
@@ -586,6 +588,13 @@ private:
     // when evicted. The callback queues a child of a pending parent (DecideProcessStart). Never held
     // together with trackedCs_.
     engine_logic::PendingStarts pendingStarts_;
+    // Tracked parents removed while a start request naming them was queued, with the last queue number
+    // at the removal: those requests are still dispatched as children (engine_logic::RemovedParents).
+    // Control thread only (ProcessPendingRemovals and the dispatch), no lock.
+    engine_logic::RemovedParents removedParents_;
+    // Moved on by a config reload after it untracked the processes no longer targets: a start request's
+    // parentTracked counts only in the generation it was read in (engine_logic::IsChildOfTrackedParent)
+    std::atomic<uint32_t> targetGeneration_{0};
     std::atomic<uint32_t> enforcementDropCount_{0};
     std::atomic<uint32_t> criticalDropCount_{0};    // §9.14-A: HARD_LIMIT 超過によるドロップ数
     std::atomic<uint32_t> criticalEvictCount_{0};   // §9.14-A: TOTAL_LIMIT eviction（rotation）数（drop とは区別）

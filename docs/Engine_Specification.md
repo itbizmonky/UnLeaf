@@ -435,11 +435,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | 分類 NON-CRITICAL | ETW_THREAD_START / ETW_PRIORITY_CHANGE (高頻度・SOFT_LIMIT でドロップ可) |
 | 生産者 | ETW コールバック、Timer Queue コールバック |
 | 消費者 | EngineControlThread (`ProcessEnforcementQueue`) |
-| 通知 | `enforcementRequestEvent_` (Auto-Reset Event、両キュー空→非空遷移時のみ) |
+| 通知 | `enforcementRequestEvent_` (Auto-Reset Event)。投入時は両キューが空から非空になったとき、取り出し時は CRITICAL に残件があるとき |
 | 上限 | SOFT_LIMIT=4,096 (NON-CRITICAL 個別) / HARD_LIMIT=8,192 (CRITICAL 個別) / TOTAL_LIMIT=8,192 (合計絶対) |
 | バースト制限 | CRITICAL は最大 512 件/tick 処理。残件があれば `enforcementRequestEvent_` を通知し直し、次の起床で続きを処理する (`engine_logic::RunCriticalTick`)。空になれば通知しない |
 | TOTAL 超過時 | nonCritical 追い出し → nonCritical 空なら最古 CRITICAL eviction (完全喪失より最古破棄を優先) |
-| 処理待ちの起動 | `pendingStarts_` (`engine_logic::PendingStarts`、PID ごとの件数、`queueCs_` で保護)。ETW_PROCESS_START を CRITICAL に入れたときに加え、その処理の最後 (`ApplyOptimization` などが返った後) と、最古 CRITICAL の eviction で減らす。HARD_LIMIT で受け入れなかった要求は加えない。コールバックは、親がここにあれば子の要求も入れる (§12.7) |
+| 処理待ちの起動 | `pendingStarts_` (`engine_logic::PendingStarts`、PID ごとの件数と親の PID ごとの件数、`queueCs_` で保護)。ETW_PROCESS_START を CRITICAL に入れたときに加え、その処理の最後 (`ApplyOptimization` などが返った後) と、最古 CRITICAL の eviction で減らす。HARD_LIMIT で受け入れなかった要求は加えない。コールバックは、親がここにあれば子の要求も入れる (§12.7)。親の PID ごとの件数は、下の「プロセス終了の処理を後回しにしない」で使う |
 
 ```
 図6: Enforcement Queue フロー (§9.14-A 2-queue)
@@ -475,7 +475,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 - `EnqueueRequest()` は **両キューが空だった場合のみ** `SetEvent()` を呼ぶ。これにより不要なイベントシグナルを抑制する。
 - **512 件を超えた CRITICAL の残り**: イベントは自動リセットで、`EnqueueRequest()` は空 → 非空のときしか通知しない。そこで `ProcessEnforcementQueue()` は、取り出した後に残件があれば自分で通知し直す (`engine_logic::RunCriticalTick`: 取り出し → 残件があれば通知 → 処理。この分岐はテストと共有する)。以前は通知し直さなかったため、残りは次の別の起床 (Safety Net の 10 秒など) まで処理されなかった。空になれば通知しないので、待機時の起床は増えない。`HandleSafetyNetCheck()` から呼んだ場合も同じ。
-- **プロセス終了の処理を後回しにしない**: `WaitForMultipleObjects` は番号の小さい通知を先に返すので、強制の要求 (3) が続く間 (512 件を超えた残りでも、処理中に入った新しい要求でも)、プロセス終了の通知 (4) は選ばれない。そこで、強制の要求で起きた回は、残件の有無にかかわらず `ProcessEnforcementQueue()` の後に `hWakeupEvent_` を 0 待ちで確かめ、立っていれば `ProcessPendingRemovals()` (256 件まで。残りがあれば自分で通知し直す) も同じ回に行う。待機時の起床は増えない。
+- **プロセス終了の処理を後回しにしない**: `WaitForMultipleObjects` は番号の小さい通知を先に返すので、強制の要求 (3) が続く間 (512 件を超えた残りでも、処理中に入った新しい要求でも)、プロセス終了の通知 (4) は選ばれない。そこで、強制の要求で起きた回は、残件の有無にかかわらず `ProcessEnforcementQueue()` の後に `hWakeupEvent_` を 0 待ちで確かめ、立っていれば `ProcessPendingRemovals()` (256 件まで。残りがあれば自分で通知し直す) も同じ回に行う。待機時の起床は増えない。この 0 待ちは起床ではないので、`wakeupProcessExit_` は数えない (主待機が `WAIT_PROCESS_EXIT` を返したときだけ数える)。
+  - **削除した親の子**: 同じ回に親の終了を処理すると、親より先に受け付けた子の起動の要求が、親の削除の後に処理されることがある (以前は、両方の通知が立てば強制の要求が先だった)。子の要求の処理は親が追跡中かで子として追跡するかを決めるので、次の 2 つで、受け付けた時点の親子関係を保つ。
+    - コールバックで親が追跡中だった要求は、その結果 (`parentTracked`) と、その時点の対象の世代 (`targetGeneration_`) を要求に持たせ、処理の時点で親が削除されていても子として追跡する。設定の読み込みは、対象でなくなったプロセスの追跡を解除した (`CleanupRemovedTargets()`) 後に世代を進めるので、読み込みの前の世代の `parentTracked` は数えない (設定から外した親の子は、新しい設定で判断する)。コールバックは世代を、追跡中の親より先に読む。
+    - `ProcessPendingRemovals()` は、削除の前に `queueCs_` の下で、キューにある起動の要求が親として指すか (`PendingStarts::ContainsChildOf`) と、最後に振った番号 (`enqueueSeq_`) を読む。追跡中だった親を削除したときは、その番号を `removedParents_` (`engine_logic::RemovedParents`。制御スレッドだけ) に残し、番号がそれ以下の要求 (削除の前に受け付けた子。親の処理待ちの間に受け付けた子も) は、子として追跡する。削除の後に受け付けた要求 (上限で外した親がまだ起動する子や、PID の再利用) は子にしない。その親を指す要求がキューになくなれば、記録は消える。設定の読み込みでもすべて消す (新しい設定で判断する)。
+    - どちらも、終了と上限による削除の前に処理した場合と同じ結果になる (`engine_logic::IsChildOfTrackedParent`)。主待機の終了の処理でも同じ。
 - `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
 #### 4.3.2 pendingRemovalPids_ (プロセス終了通知キュー)
@@ -1210,6 +1214,7 @@ configChangePending_ = HandleConfigChange()
   │     │
   │     ▼
   │   CleanupRemovedTargets() (不要プロセスの追跡解除)
+  │   targetGeneration_++、removedParents_.Clear() (キューにある子の要求は新しい設定で判断。§4.3.1)
   │     │
   │     ▼
   │   ApplyPoliciesToTrackedTargets() (追跡中に対象になったプロセスのレジストリの設定。§10.5)
@@ -1449,7 +1454,7 @@ T<TAB>chrome.exe<TAB>2<TAB>c:\program files\google\chrome\application\chrome.exe
 v5 はリアクティブ (ETW 検出時のみ) からプロアクティブ (config 起点) に移行。
 
 ```
-ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
+ApplyProactivePolicies() [Start (InitialScan の前) / HandleConfigChange 時]
   ├── path target (IsPathEntry=true)
   │   ├── CanonicalizePath(target.name) → canonical path (登録パス)
   │   ├── FileExistsW(canonical) ?
@@ -1481,7 +1486,7 @@ ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
 
 **制限** (ユーザー承認済み):
 
-- 実体のパスは、設定の読み込みと Service の起動のときにだけ解決する。リンクで登録したパス指定の対象のリンク先が稼働中に変わった場合や、設定の読み込みのときに登録先が使えなかった (ファイルがない、共有が応答しない) 場合、新しい実体のパスから起動したプロセスの PowerThrottling は、次の設定の読み込みか Service の再起動まで書かない。その名前の IFEO と、プロセス単位の強制 (EcoQoS の解除と HIGH) は効く。登録パスそのものから起動したものは書く。
+- 実体のパスは、設定の読み込みと Service の起動のときにだけ解決する。リンクで登録したパス指定の対象のリンク先が稼働中に変わった場合や、設定の読み込みのときに登録先が使えなかった (ファイルがない、共有が応答しない) 場合、新しい実体のパスから起動したプロセスの PowerThrottling は、次の設定の読み込みか Service の再起動まで書かない。新しい実体のファイル名が登録パスと同じなら、その名前の IFEO と、プロセス単位の強制 (EcoQoS の解除と HIGH) は効く (名前が違う場合は、下の「パス指定の対象の照合」の制限)。登録パスそのものから起動したものは書く。
 - 実体のファイルの名前が登録パスと違うリンク (例: `current\tool.exe` → `v2\tool-2.0.exe`) の実体のパスには、PowerThrottling も IFEO も書かない (設定の読み込みや再起動のあとも)。実体の名前の IFEO は、設定にない名前に PC 全体で効くため。このようなリンク先も、追跡・強制はする (下の「パス指定の対象の照合」)。
 
 **パス指定の対象の照合 (追跡・強制)**: 照合の集合は `engine_logic::BuildPathMatchSets()` で、レジストリの `BuildPolicyPaths()` と同じ入力 (登録パスとその名前、実体のパス) から作る。
@@ -1495,13 +1500,17 @@ ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
 - `RefreshTargetSet()` (`Initialize` の中、Service が RUNNING を報告する前) は、登録パスと登録名だけを入れ、ファイルを開かない (応答しない共有があっても、Service の起動を妨げない)。実体のパスは `ApplyProactivePolicies()` (Service の起動と設定の読み込み) が、レジストリのために解決したものをそのまま使い、`policyPaths_` と同じ `targetCs_` の区間で 3 つの集合を入れ替える。どちらの呼び出しも `InitialScan()` の前なので、続くスキャンは実体のパスで照合する。ファイルを開く回数は変わらない (登録ごとに 1 回)。
 - 設定の読み込みでは、`RefreshTargetSet()` から `ApplyProactivePolicies()` までの間だけ、実体のパスがない集合になる。この間に単独で起動した実体は、直後の `InitialScan()` が拾う。`CleanupRemovedTargets()` は `ApplyProactivePolicies()` の後なので、実体のパスで判断する (追跡中の実体を外さない)。
 - 名前の違うファイルへのリンクの実体は、単独で起動しても追跡・強制する (EcoQoS の解除と HIGH、遅延検証)。レジストリには書かない (上の制限のまま)。以前は、照合に登録パスとその名前しかなかったため、単独で起動すると追跡されなかった。同じ名前の実体 (ジャンクション) のパスも `targetPathSet_` に入るので、スキャンの完全一致と `CleanupRemovedTargets()` でも一致する。
-- 制限: 実体のパスは設定の読み込みと Service の起動のときにだけ解決する (稼働中にリンク先が変わった場合、新しい実体の単独の起動は、次の読み込みか再起動まで追跡されない)。ETW の停止の検知 (`HasAnyTargetRunning`) と 30 秒の控え (`TryApplyIfMissedTarget`) は、実体の名前を見ない (20 秒の周期スキャンが拾う)。
+- 制限: 実体のパスは設定の読み込みと Service の起動のときにだけ解決する。稼働中にリンク先が変わった場合、次の読み込みか再起動までの、新しい実体の単独の起動は次のとおり。
+  - 新しい実体のファイル名が登録パスと同じ: ETW の経路のファイル名の控え (`TryApplyByPath`) と、30 秒の控え (`TryApplyIfMissedTarget`。Safety Net の中なので、追跡中のプロセスがないときは動かない) で追跡・強制する。20 秒の周期スキャン (通常・縮退) はパスの完全一致を求めるので、新しいパスは読み込みまで拾わない (ETW が止まっている間は、この取りこぼしが残る)。その名前の IFEO は効く。新しい実体のパスの PowerThrottling は書かない (上の制限)。
+  - 新しい実体のファイル名が登録パスと違い、その名前もパスもほかに登録がない: 追跡も強制もしない。IFEO も PowerThrottling も書かない (読み込みや再起動のあとも、レジストリには書かない)。
+  - どちらも、追跡中のプロセスの子として起動した場合は、子として追跡・強制する。
+- ETW の停止の検知 (`HasAnyTargetRunning`) と 30 秒の控え (`TryApplyIfMissedTarget`) は、実体の名前を見ない (20 秒の周期スキャンが拾う)。
 
 ### 10.6 ライフサイクル
 
 | 操作 | メソッド | 呼び出し元 | 説明 |
 |------|---------|-----------|------|
-| プロアクティブ適用 | `ApplyProactivePolicies()` | EngineCore::Initialize / HandleConfigChange | config 全エントリへポリシー適用 |
+| プロアクティブ適用 | `ApplyProactivePolicies()` | EngineCore::Start (`InitialScan()` の前) / HandleConfigChange | config 全エントリへポリシー適用 |
 | フルポリシー適用 | `ApplyPolicy()` | ApplyProactivePolicies / ETW fallback / SafetyNet の再試行 (§12.6) / ApplyPoliciesToTrackedTargets | PT + IFEO (先行記録 → 書き込み → 値の確認)。ApplyProactivePolicies 以外は `ApplyTargetRegistryPolicy()` を通り、設定した対象のプロセスだけ (§10.5) |
 | IFEO のみ適用 | `ApplyIFEOOnly()` | ApplyProactivePolicies | name-only target 用 |
 | config 整合 | `ReconcileWithConfig()` | ApplyProactivePolicies | 設定にないエントリを解除 (stateVersion_ race 防止)。設定から外れたパスの PT の記録は、同じ exe 名の別のパスが残っていても解除する。名前だけの対象は、その名前のすべてのパスの PT を残す。IFEO の記録は、その名前を使う対象が残っている間は残す |
@@ -1742,9 +1751,10 @@ Start()
   │      内部で孤児 ETW セッションの掃除を実施 (§12.11)
   │      成功 → NORMAL モード
   │      失敗 → DEGRADED_ETW モード
-  ├── 5. InitialScan() (既存プロセスのスキャン)
-  ├── 6. SetWaitableTimer(safetyNetTimer_, 10s periodic)
-  └── 7. engineControlThread_ = thread(EngineControlLoop)
+  ├── 5. ApplyProactivePolicies() (レジストリのポリシーと、パス指定の対象の実体のパスの解決。§10.5)
+  ├── 6. InitialScan() (既存プロセスのスキャン。実体のパスでも照合する)
+  ├── 7. SetWaitableTimer(safetyNetTimer_, 10s periodic)
+  └── 8. engineControlThread_ = thread(EngineControlLoop)
 ```
 
 ### 12.3 EngineControlLoop() の詳細
@@ -1783,7 +1793,7 @@ EngineControlLoop()
   │   │   │   wakeupEnforcementRequest_++
   │   │   │   ProcessEnforcementQueue()   (CRITICAL の残件があれば通知し直す)
   │   │   │   WaitForSingleObject(hWakeupEvent_, 0) が立っていれば
-  │   │   │     wakeupProcessExit_++、ProcessPendingRemovals()
+  │   │   │     ProcessPendingRemovals()  (起床として数えない)
   │   │   │
   │   │   └── WAIT_PROCESS_EXIT
   │   │       wakeupProcessExit_++
@@ -1961,7 +1971,8 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   ├── stopRequested_ → return
   ├── IsCriticalProcess(imageName) → return
   │
-  ├── この順に読む: targetName = IsTargetName(imageName)
+  ├── この順に読む: targetGeneration = targetGeneration_ (設定の読み込みで進む)
+  │                 targetName = IsTargetName(imageName)
   │                 parentPending = IsPendingStart(parentPid)   (queueCs_)
   │                 parentTracked = IsTrackedParent(parentPid)  (trackedCs_)
   ├── decision = engine_logic::DecideProcessStart(targetName, parentPending, parentTracked,
@@ -1970,7 +1981,7 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   │     earlyParent = !targetName && parentPending && !parentTracked && !pathTargets
   │
   └── decision.enqueue → EnqueueRequest(ETW_PROCESS_START, pid, parentPid, imageName, imagePath,
-                                        earlyParent)
+                                        earlyParent, parentTracked, targetGeneration)
                   ※ ApplyOptimization は呼ばない
                   ※ ETW コールバックスレッドでブロッキング OS 呼び出しを行わない設計
                   ※ 今回足した `[TRACK] Early child:` は制御スレッドで出す。コールバックから同期で
@@ -1980,17 +1991,21 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
 ```
 DispatchEnforcementRequest(ETW_PROCESS_START) [EngineControlLoop 上で実行]
   │
-  ├── IsTrackedParent(req.parentPid) → ApplyOptimization(isChild=true, parentPid)
+  ├── IsChildOfTrackedParent(IsTrackedParent(req.parentPid), req.parentTracked,
+  │                          req.targetGeneration == targetGeneration_,
+  │                          removedParents_.Covers(req.parentPid, req.queueSeq))
+  │     → ApplyOptimization(isChild=true, parentPid)  (親の削除の後でも、削除の前に受け付けた子。§4.3.1)
   │     req.earlyParent で、この処理で新しく追跡に加えたら (前後の IsTracked)
   │       → LOG_DEBUG "[TRACK] Early child: <name> (PID: <pid>) parent=<ppid>"
   ├── IsTargetName(req.imageName)   → ApplyOptimization(isChild=false, parentPid=0)
   ├── HasPathTargets()              → TryApplyByPath(pid, imageName)
   └── 最後に pendingStarts_ から req.pid を減らす (queueCs_。trackedCs_ は持たない)
+      その親を指す要求がなくなれば removedParents_ の記録を消す
       (この順序は engine_logic::DispatchProcessStart(apply, done) で守る。キューから取り出した
        時点で減らすと、取り出してから追跡に加えるまでの間に届いた子を、また取りこぼす)
 ```
 
-**処理待ちの親 (未リリース)**: 親の起動の要求がまだキューにある (制御ループが追跡に加える前) 間に、親が子を起動すると、コールバックの時点では `IsTrackedParent` が偽になる。以前はこの子の要求をキューに入れず、周期スキャン (20 秒) まで EcoQoS が外れなかった (実機で、ルートの子 20 個中 4 個、追跡を始めたばかりの子の孫 16 個中 8 個。3〜19 秒)。今は親が処理待ち (`pendingStarts_`) なら子の要求も入れ、子かどうかは処理の時点の `IsTrackedParent` で決める。起動の要求は CRITICAL のキューに入った順に処理され、コールバックは 1 本のスレッドで届いた順に呼ばれるので、子の要求の処理の時点では、親の処理は終わっている。孫・ひ孫も同じ規則で続く。
+**処理待ちの親 (未リリース)**: 親の起動の要求がまだキューにある (制御ループが追跡に加える前) 間に、親が子を起動すると、コールバックの時点では `IsTrackedParent` が偽になる。以前はこの子の要求をキューに入れず、周期スキャン (20 秒) まで EcoQoS が外れなかった (実機で、ルートの子 20 個中 4 個、追跡を始めたばかりの子の孫 16 個中 8 個。3〜19 秒)。今は親が処理待ち (`pendingStarts_`) なら子の要求も入れ、子かどうかは処理の時点で、下の図の `IsChildOfTrackedParent` で決める (親が今追跡中のほか、処理待ちだった親が子の処理の前に追跡され、終了で削除された場合も、削除の時点の記録 `removedParents_` で子として扱う。§4.3.1)。起動の要求は CRITICAL のキューに入った順に処理され、コールバックは 1 本のスレッドで届いた順に呼ばれるので、子の要求の処理の時点では、親の処理は終わっている。孫・ひ孫も同じ規則で続く。
 
 - **読む順序**: `IsPendingStart` を `IsTrackedParent` より先に読む。処理の側は「追跡に加える → `pendingStarts_` から減らす」の順なので、処理待ちでなくなったのを見た後に読む `IsTrackedParent` は、追跡に加えた結果を必ず見る。逆の順だと、2 つの読みの間に親の処理が終わった場合に両方とも偽になる。
 - **親が対象でなかった場合**: パスの対象の照合に外れた、`OpenProcess` に失敗した等で親が追跡されなければ、子も今までどおり追跡されない。
@@ -2365,9 +2380,11 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
 | `DispatchProcessStart` | `void(Apply&&, Done&&)` (テンプレート) | 起動の要求の処理の順序: 追跡 (`apply`) の後に処理待ちから減らす (`done`)。§12.7 |
 | `BuildPathMatchSets` | `PathMatchSets(const std::vector<RegisteredPath>&, resolveRealPath)` | パス指定の対象の照合の集合: 完全一致のパス (登録パスと実体のパス)、登録パスのファイル名、それと違う実体のファイル名 (スキャンの絞り込みだけ)。§10.5 |
+| `RemovedParents` | クラス (`OnRemoved`・`Covers`・`OnChildDone`・`Clear`・`Size`) | 子の起動の要求がキューにある間に削除した追跡中の親と、削除の時点の最後の番号。番号がそれ以下の要求は子として処理する。その親を指す要求がなくなれば消える。制御スレッドだけ (§4.3.1) |
+| `IsChildOfTrackedParent` | `bool(bool, bool, bool, bool) noexcept` | 起動の要求を子として処理するか: 親が今追跡中、コールバックで追跡中だった (設定の読み込みで世代が進んでいなければ)、削除の前に受け付けた (`RemovedParents`) のどれか (§4.3.1, §12.7) |
 | `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
 | `RunCriticalTick` | `void(Take&&, Signal&&, Dispatch&&)` (テンプレート) | キューの 1 回の処理: 取り出し (`take`。残りがあれば true) → 残りがあれば通知 (`signal`) → 処理 (`dispatch`)。製品とテストが共有する再通知の分岐。§4.3.1 |
-| `PendingStarts` | クラス (`Add`・`Remove`・`Contains`・`Size`) | キューに入れてまだ処理を終えていない起動の要求の PID ごとの件数 (同じ PID の 2 件は両方終わるまで残る。ない PID の `Remove` は何もしない)。呼び出し側のロック (`queueCs_`) の下で使う (§4.3.1) |
+| `PendingStarts` | クラス (`Add`・`Remove`・`Contains`・`ContainsChildOf`・`Size`) | キューに入れてまだ処理を終えていない起動の要求の PID ごとの件数 (同じ PID の 2 件は両方終わるまで残る。ない PID の `Remove` は何もしない) と、親の PID ごとの件数 (0 は数えない。`ContainsChildOf`)。ない PID の `Remove` は、親の件数も減らさない。呼び出し側のロック (`queueCs_`) の下で使う (§4.3.1) |
 | `DedupNonCritical` | `void(const NonCriticalItem*, size_t, pmr::vector<KeptRequest>&, DedupCounts&, pmr::memory_resource*)` | NON-CRITICAL の要求の重複の除去 (スレッドの生成は PID、優先度の低下は (PID, スレッド ID) ごとに 1 件。最初の出現の順で、番号は最も新しいもの。§4.3.1) |
 | `ParsePriorityChangeLayout` | `PriorityChangeLayout(const vector<PriorityChangeField>&)` | TDH のフィールドの名前と大きさから、CpuBasePriorityChange の 4 つのフィールドの位置を決める (詰めて並ぶ 1・2・4 バイトの整数だけ有効。§7.2) |
 | `ReadPriorityChange` | `bool(const PriorityChangeLayout&, const uint8_t*, size_t, PriorityChange&)` | 学んだ位置からペイロードを読む (リトルエンディアン、長さを確かめる。§7.2) |
@@ -2389,7 +2406,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | 変数名 | 所属クラス | 保護対象 |
 |--------|-----------|---------|
 | `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_` |
-| `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7) |
+| `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7)。`removedParents_` はロックなし (制御スレッドだけ) |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
 | `handlerCs_` | IPCServer | `handlers_` |
@@ -3167,7 +3184,8 @@ IsValidTargetEntry(entry)  ← パス
 **512 件を超えた CRITICAL の要求の残り (Engine)**
 
 - 1 回の処理で取り出す CRITICAL の要求は 512 件まで。残りがあっても通知し直さなかったため、残りは次の別の起床 (Safety Net の 10 秒など) まで処理されなかった。残りがあれば `ProcessEnforcementQueue()` が通知し直す (`engine_logic::TakeCriticalBatch`・`RunCriticalTick`)。空になれば通知しないので、待機時の起床は増えない。
-- 強制の要求が続く間は、番号の大きいプロセス終了の通知が選ばれなかった。強制の要求で起きた回に、プロセス終了の通知も 0 待ちで確かめて処理する (§4.2, §4.3.1)。
+- 強制の要求が続く間は、番号の大きいプロセス終了の通知が選ばれなかった。強制の要求で起きた回に、プロセス終了の通知も 0 待ちで確かめて処理する (§4.2, §4.3.1)。この 0 待ちは起床として数えない。
+- 同じ回に親の終了を処理しても、親の削除の前に受け付けた子の起動の要求は子として追跡する (コールバックで親が追跡中だった結果を要求に持たせ、削除の前に受け付けた要求は `engine_logic::RemovedParents` で見分ける)。そうしないと、追跡中の親が子を起動してすぐ終了したとき、受け付け済みの子が追跡されなくなる。設定の読み込みで外した親の子は、新しい設定で判断する (対象の世代 `targetGeneration_`) (§4.3.1, §12.7)。
 
 **追跡の前に起動した子の取りこぼし (Engine)**
 

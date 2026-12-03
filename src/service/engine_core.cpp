@@ -409,12 +409,21 @@ void EngineCore::Start() {
         LOG_ERROR(L"Engine: Failed to set Safety Net timer");
     }
 
+    // The counts for the log, read before the control thread starts (it can reload the config)
+    size_t nameTargetCount = 0;
+    size_t pathTargetCount = 0;
+    {
+        CSLockGuard lock(targetCs_);
+        nameTargetCount = targetNameSet_.size();
+        pathTargetCount = pathTargetCount_;
+    }
+
     // Start single EngineControlThread
     engineControlThread_ = std::thread(&EngineCore::EngineControlLoop, this);
 
     wchar_t startBuf[128];
     swprintf_s(startBuf, L"EngineCore started: %zu name + %zu path targets, %s mode, Event-Driven, SafetyNet=10s",
-               targetNameSet_.size(), pathTargetCount_,
+               nameTargetCount, pathTargetCount,
                (operationMode_ == OperationMode::NORMAL ? L"NORMAL" : L"DEGRADED_ETW"));
     LOG_DEBUG(startBuf);
 }
@@ -632,6 +641,9 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     // A parent whose own start request is still queued is not tracked yet: its child is queued too,
     // and the dispatch (after the parent's, in queue order) decides. The pending parent is read
     // before the tracked one (engine_logic::DecideProcessStart).
+    // The target generation is read before the tracked parent: a config reload untracks first, then
+    // moves the generation on, so a parent seen as tracked here is seen with the older generation.
+    const uint32_t targetGeneration = targetGeneration_.load();
     const bool targetName = IsTargetName(imageName);
     const bool parentPending = IsPendingStart(parentPid);
     const bool parentTracked = IsTrackedParent(parentPid);
@@ -640,6 +652,8 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     if (decision.enqueue) {
         EnforcementRequest req(pid, parentPid, imageName, imagePath);
         req.earlyParent = decision.earlyParent;
+        req.parentTracked = parentTracked;
+        req.targetGeneration = targetGeneration;
         EnqueueRequest(req);
     }
 }
@@ -767,9 +781,10 @@ void EngineCore::EngineControlLoop() {
                 // coming (requests left over the per-pass limit, or new ones queued during this
                 // pass), a process exit waiting behind them would never be picked. A zero wait
                 // takes its signal here (auto-reset); ProcessPendingRemovals handles up to its
-                // per-pass limit and signals again itself when some are left.
+                // per-pass limit and signals again itself when some are left. A child's start request
+                // queued before its parent's removal is still dispatched as a child (removedParents_).
+                // Not a wakeup: wakeupProcessExit_ counts the waits only.
                 if (WaitForSingleObject(hWakeupEvent_, 0) == WAIT_OBJECT_0) {
-                    wakeupProcessExit_.fetch_add(1);
                     ProcessPendingRemovals();
                 }
                 break;
@@ -865,7 +880,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                     if ((cnt & 0xFF) == 0)
                         LOG_ALERT(L"[QUEUE] TOTAL-LIMIT evict oldest CRITICAL evict=" + std::to_wstring(cnt + 1));
                     if (criticalQueue_.front().type == EnforcementRequestType::ETW_PROCESS_START)
-                        pendingStarts_.Remove(criticalQueue_.front().pid);
+                        pendingStarts_.Remove(criticalQueue_.front().pid, criticalQueue_.front().parentPid);
                     criticalQueue_.pop_front();
                 } else {
                     // criticalQueue_ も空 = TOTAL_LIMIT=0 設定など異常構成 → 受け入れ不能
@@ -875,7 +890,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
             }
             criticalQueue_.push_back(req);
             criticalQueue_.back().queueSeq = enqueueSeq_.fetch_add(1) + 1;
-            if (req.type == EnforcementRequestType::ETW_PROCESS_START) pendingStarts_.Add(req.pid);
+            if (req.type == EnforcementRequestType::ETW_PROCESS_START) pendingStarts_.Add(req.pid, req.parentPid);
         }
     }
     if (wasEmpty) {
@@ -979,7 +994,11 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
         // then sees it as tracked (if it was tracked). engine_logic::DispatchProcessStart keeps the order.
         engine_logic::DispatchProcessStart(
             [&] {
-                if (IsTrackedParent(req.parentPid)) {
+                // A child of a tracked parent: tracked now, or at the callback, or removed after this
+                // request was queued (the result it would have had if dispatched before the removal)
+                if (engine_logic::IsChildOfTrackedParent(IsTrackedParent(req.parentPid), req.parentTracked,
+                                                         req.targetGeneration == targetGeneration_.load(),
+                                                         removedParents_.Covers(req.parentPid, req.queueSeq))) {
                     const bool wasTracked = IsTracked(req.pid);
                     ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath);
                     // A child the callback queued only because its parent was still pending (before the
@@ -998,8 +1017,13 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 }
             },
             [&] {
-                CSLockGuard lock(queueCs_);
-                pendingStarts_.Remove(req.pid);
+                bool childQueued = false;
+                {
+                    CSLockGuard lock(queueCs_);
+                    pendingStarts_.Remove(req.pid, req.parentPid);
+                    childQueued = pendingStarts_.ContainsChildOf(req.parentPid);
+                }
+                removedParents_.OnChildDone(req.parentPid, childQueued);
             });
         PERF_ONLY(perf::TrackEnd();)
         return;
@@ -1298,6 +1322,11 @@ bool EngineCore::HandleConfigChange() {
     // Remove tracked processes that are no longer targets
     CleanupRemovedTargets();
 
+    // A child's start request queued before this point is judged by the parents tracked under the new
+    // config: what the callback saw tracked and the removed parents recorded no longer count
+    targetGeneration_.fetch_add(1);
+    removedParents_.Clear();
+
     // Tracked processes (children) that became targets get the registry policies they lack
     ApplyPoliciesToTrackedTargets();
 
@@ -1589,7 +1618,7 @@ void EngineCore::ProcessPendingRemovals() {
 #endif
     constexpr size_t MAX_DRAIN_PER_TICK = 256;
 
-    std::queue<DWORD> pending;
+    std::vector<uint32_t> pending;
     bool hasRemaining = false;
     {
         CSLockGuard lock(pendingRemovalCs_);
@@ -1606,7 +1635,7 @@ void EngineCore::ProcessPendingRemovals() {
         // Take up to MAX_DRAIN_PER_TICK items per tick (load leveling)
         size_t toTake = std::min(backlogSize, MAX_DRAIN_PER_TICK);
         for (size_t i = 0; i < toTake; ++i) {
-            pending.push(pendingRemovalPids_.front());
+            pending.push_back(pendingRemovalPids_.front());
             pendingRemovalPids_.pop();
         }
 
@@ -1618,15 +1647,30 @@ void EngineCore::ProcessPendingRemovals() {
         hasRemaining = !pendingRemovalPids_.empty();
     }
 
+    // Whether a child's start request naming each of them is queued, and the last queue number, read
+    // together before the removals: a request queued up to that number is still dispatched as a child
+    // after its parent's removal (removedParents_). One queued later is not.
+    std::vector<uint8_t> childQueued(pending.size(), 0);
+    uint64_t lastSeq = 0;
+    if (!pending.empty()) {
+        CSLockGuard lock(queueCs_);
+        lastSeq = enqueueSeq_.load();
+        for (size_t i = 0; i < pending.size(); ++i) {
+            childQueued[i] = pendingStarts_.ContainsChildOf(pending[i]) ? 1 : 0;
+        }
+    }
+
     // Signal OUTSIDE lock — minimizes lock hold time for push-side contention.
     // This guarantees: while items remain, the next drain is always scheduled.
     if (hasRemaining) {
         SetEvent(hWakeupEvent_);
     }
 
-    while (!pending.empty()) {
-        RemoveTrackedProcess(pending.front());
-        pending.pop();
+    for (size_t i = 0; i < pending.size(); ++i) {
+        // Only a process tracked until now (the control thread is the only one that removes)
+        const bool wasTracked = childQueued[i] && IsTracked(pending[i]);
+        RemoveTrackedProcess(pending[i]);
+        if (wasTracked) removedParents_.OnRemoved(pending[i], true, lastSeq);
     }
 }
 

@@ -397,21 +397,77 @@ void DedupNonCritical(const NonCriticalItem* items, size_t count,
                       std::pmr::memory_resource* scratch = std::pmr::get_default_resource());
 
 // The process start requests queued and not yet dispatched, counted per pid (two requests of one pid,
-// such as a reused pid, keep it until both are done). Not thread-safe: the caller holds its lock.
+// such as a reused pid, keep it until both are done), and per parent pid (0 = none, not counted).
+// Not thread-safe: the caller holds its lock.
 class PendingStarts {
 public:
-    void Add(uint32_t pid) { ++counts_[pid]; }
-    // One request of `pid` done (dispatched or dropped). A pid with none is left as it is.
-    void Remove(uint32_t pid) {
-        auto it = counts_.find(pid);
-        if (it == counts_.end()) return;
-        if (--it->second == 0) counts_.erase(it);
+    void Add(uint32_t pid, uint32_t parentPid = 0) {
+        ++counts_[pid];
+        if (parentPid != 0) ++parentCounts_[parentPid];
+    }
+    // One request of `pid` (with the parent it was added with) done (dispatched or dropped). A pid with
+    // none is left as it is, and then its parent's count is not touched either.
+    void Remove(uint32_t pid, uint32_t parentPid = 0) {
+        if (!Decrement(counts_, pid)) return;
+        if (parentPid != 0) Decrement(parentCounts_, parentPid);
     }
     bool Contains(uint32_t pid) const { return counts_.find(pid) != counts_.end(); }
+    // A start request of a child of `parentPid` is queued and not yet done
+    bool ContainsChildOf(uint32_t parentPid) const {
+        return parentPid != 0 && parentCounts_.find(parentPid) != parentCounts_.end();
+    }
     size_t Size() const { return counts_.size(); }
 private:
+    static bool Decrement(std::unordered_map<uint32_t, uint32_t>& m, uint32_t key) {
+        auto it = m.find(key);
+        if (it == m.end()) return false;
+        if (--it->second == 0) m.erase(it);
+        return true;
+    }
     std::unordered_map<uint32_t, uint32_t> counts_;
+    std::unordered_map<uint32_t, uint32_t> parentCounts_;
 };
+
+// Tracked parents removed (exit or eviction) while a start request naming them as the parent was queued,
+// with the last queue number given out at the removal. A start request queued up to that number is
+// dispatched as if the parent were still tracked: the same result as when it was dispatched before the
+// removal. One queued later is not (a new child of a reused pid, or of an evicted process). The entry
+// goes when no request naming that parent is queued. Not thread-safe: the control thread only.
+class RemovedParents {
+public:
+    // A tracked process removed. `childQueued` (PendingStarts::ContainsChildOf) and `lastSeq` (the last
+    // queue number given out) are read together under the queue lock before the removal. Without a
+    // queued child nothing changes (an entry of an earlier process with this pid stays for its children).
+    void OnRemoved(uint32_t pid, bool childQueued, uint64_t lastSeq) {
+        if (!childQueued) return;
+        auto& seq = seqs_[pid];
+        if (lastSeq > seq) seq = lastSeq;
+    }
+    // A request with queue number `queueSeq` naming `parentPid` was queued while it was tracked
+    bool Covers(uint32_t parentPid, uint64_t queueSeq) const {
+        auto it = seqs_.find(parentPid);
+        return it != seqs_.end() && queueSeq != 0 && queueSeq <= it->second;
+    }
+    // A start request naming `parentPid` done; `childQueued`: ContainsChildOf after it
+    void OnChildDone(uint32_t parentPid, bool childQueued) {
+        if (!childQueued) seqs_.erase(parentPid);
+    }
+    void Clear() { seqs_.clear(); }
+    size_t Size() const { return seqs_.size(); }
+private:
+    std::unordered_map<uint32_t, uint64_t> seqs_;
+};
+
+// Whether a process start request is dispatched as a child of a tracked parent: the parent is tracked
+// now, or was at the callback (`parentTrackedAtCallback`: the parent may exit between the callback's
+// check and the dispatch) and no config reload has untracked processes since (`sameTargetGeneration`:
+// a parent taken off the targets is judged by the new config), or was removed after this request was
+// queued (RemovedParents, cleared by a config reload).
+inline bool IsChildOfTrackedParent(bool parentTrackedNow, bool parentTrackedAtCallback,
+                                   bool sameTargetGeneration, bool coveredByRemovedParent) noexcept {
+    return parentTrackedNow || (parentTrackedAtCallback && sameTargetGeneration) ||
+           coveredByRemovedParent;
+}
 
 // What the ETW process start callback does with a new process.
 struct ProcessStartDecision {

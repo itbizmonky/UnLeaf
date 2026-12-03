@@ -1327,6 +1327,200 @@ TEST(PendingStartsTest, RemovingAnAbsentPidDoesNothing) {
     EXPECT_TRUE(p.Contains(100));   // the extra Remove did not leave a debt
 }
 
+// The parent pid of each queued start request is counted too (0 = none, not counted)
+TEST(PendingStartsTest, CountsTheParentOfEachRequest) {
+    PendingStarts p;
+    EXPECT_FALSE(p.ContainsChildOf(100));
+    p.Add(200, 100);
+    p.Add(201, 100);
+    p.Add(300, 0);
+    EXPECT_TRUE(p.ContainsChildOf(100));
+    EXPECT_FALSE(p.ContainsChildOf(0));
+    EXPECT_FALSE(p.ContainsChildOf(200));
+    p.Remove(200, 100);
+    EXPECT_TRUE(p.ContainsChildOf(100));    // 201 is still queued
+    p.Remove(201, 100);
+    EXPECT_FALSE(p.ContainsChildOf(100));
+    p.Remove(201, 100);                      // an extra Remove leaves no debt
+    p.Add(202, 100);
+    EXPECT_TRUE(p.ContainsChildOf(100));
+}
+
+// R2-3 (Gate2): a Remove of a pid with no request does not touch the parent's count of another child
+TEST(PendingStartsTest, RemovingAnAbsentChildKeepsTheParentsOtherChild) {
+    PendingStarts p;
+    p.Add(200, 100);
+    p.Remove(201, 100);
+    EXPECT_TRUE(p.ContainsChildOf(100));    // 200 is still queued
+    p.Remove(200, 100);
+    EXPECT_FALSE(p.ContainsChildOf(100));
+}
+
+using engine_logic::IsChildOfTrackedParent;
+using engine_logic::RemovedParents;
+
+TEST(IsChildOfTrackedParentTest, AllInputs) {
+    for (int bits = 0; bits < 16; ++bits) {
+        const bool now = bits & 1, atCallback = bits & 2, sameGen = bits & 4, covered = bits & 8;
+        EXPECT_EQ(IsChildOfTrackedParent(now, atCallback, sameGen, covered),
+                  now || (atCallback && sameGen) || covered) << bits;
+    }
+}
+
+// The model of the control thread and the callback used by the RemovedParents tests: the tracked table,
+// the queue numbers and the pending starts, with the same calls as the product (OnProcessStart,
+// ProcessPendingRemovals, the dispatch of a start request).
+namespace {
+struct ChildModel {
+    std::set<uint32_t> tracked;
+    PendingStarts starts;
+    RemovedParents removed;
+    uint64_t seq = 0;
+    uint32_t generation = 0;
+    struct Req { uint32_t pid, parent; bool parentTracked; uint64_t seq; uint32_t generation; };
+    // the callback: reads the tracked parent, then queues (the parent may be removed in between: `check`)
+    Req Queue(uint32_t pid, uint32_t parent, bool parentTrackedAtCheck) {
+        starts.Add(pid, parent);
+        return {pid, parent, parentTrackedAtCheck, ++seq, generation};
+    }
+    void RemoveTracked(uint32_t pid) {
+        const bool childQueued = starts.ContainsChildOf(pid);
+        const uint64_t lastSeq = seq;
+        const bool wasTracked = childQueued && tracked.count(pid) == 1;
+        tracked.erase(pid);
+        if (wasTracked) removed.OnRemoved(pid, true, lastSeq);
+    }
+    // the dispatch: true if tracked as a child
+    bool Dispatch(const Req& r) {
+        const bool child = IsChildOfTrackedParent(tracked.count(r.parent) == 1, r.parentTracked,
+                                                  r.generation == generation, removed.Covers(r.parent, r.seq));
+        if (child) tracked.insert(r.pid);
+        starts.Remove(r.pid, r.parent);
+        removed.OnChildDone(r.parent, starts.ContainsChildOf(r.parent));
+        return child;
+    }
+    // HandleConfigChange: CleanupRemovedTargets untracks the processes no longer targets, then the
+    // generation moves on and the removed parents are cleared
+    void ConfigReload(const std::set<uint32_t>& untracked) {
+        for (uint32_t pid : untracked) tracked.erase(pid);
+        ++generation;
+        removed.Clear();
+    }
+};
+}  // namespace
+
+// R1-1 (Gate2): a child queued while its parent was tracked; the parent's exit is handled in the same
+// pass, before the child's request is dispatched in the next batch: still a child
+TEST(RemovedParentsTest, ChildQueuedBeforeTheParentsRemovalIsStillAChild) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto child = m.Queue(200, 100, true);
+    m.RemoveTracked(100);
+    EXPECT_TRUE(m.Dispatch(child));
+    EXPECT_EQ(m.tracked, (std::set<uint32_t>{200}));
+    EXPECT_EQ(m.removed.Size(), 0u);           // gone with the last queued child
+}
+
+// R1-1 (Gate2 r2): the callback saw the parent tracked, the parent was removed, then the request was
+// queued (after the removal's queue number): still a child (the parent was tracked at the callback)
+TEST(RemovedParentsTest, ChildCheckedBeforeAndQueuedAfterTheRemovalIsStillAChild) {
+    ChildModel m;
+    m.tracked = {100};
+    m.RemoveTracked(100);                       // no child queued yet: nothing recorded
+    EXPECT_EQ(m.removed.Size(), 0u);
+    const auto child = m.Queue(200, 100, true);
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// A child queued while its parent's start request was pending (earlyParent): the parent is tracked by
+// its dispatch, then removed before the child's dispatch: still a child
+TEST(RemovedParentsTest, EarlyChildOfAParentRemovedBeforeItsDispatchIsStillAChild) {
+    ChildModel m;
+    const auto parent = m.Queue(100, 0, false);
+    const auto child = m.Queue(200, 100, false);
+    m.tracked.insert(parent.pid);               // the parent's dispatch tracks it (a target)
+    m.starts.Remove(parent.pid, parent.parent);
+    m.RemoveTracked(100);
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// R2-2 (Gate2): a request queued after the parent's removal (an evicted parent that keeps starting
+// children, or a reused pid) is not a child; the record is not extended by it
+TEST(RemovedParentsTest, ChildQueuedAfterTheRemovalIsNotAChild) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto first = m.Queue(200, 100, true);
+    m.RemoveTracked(100);
+    const auto later = m.Queue(201, 100, false);
+    EXPECT_TRUE(m.Dispatch(first));
+    EXPECT_FALSE(m.Dispatch(later));
+    EXPECT_EQ(m.tracked, (std::set<uint32_t>{200}));
+    EXPECT_EQ(m.removed.Size(), 0u);
+}
+
+// A second removal of the same pid that is no longer tracked (exit after eviction) does not move the
+// recorded number forward
+TEST(RemovedParentsTest, RemovalOfAnUntrackedPidRecordsNothing) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto first = m.Queue(200, 100, true);
+    m.RemoveTracked(100);
+    const auto later = m.Queue(201, 100, false);
+    m.RemoveTracked(100);                       // not tracked any more
+    EXPECT_FALSE(m.removed.Covers(100, later.seq));
+    EXPECT_TRUE(m.removed.Covers(100, first.seq));
+}
+
+// R3-1 (Gate2): the parent is taken off the targets by a config reload while its child's request (the
+// callback saw the parent tracked, after the new target set but before the cleanup) is queued: the
+// child, not a target itself, is not tracked
+TEST(RemovedParentsTest, ParentTakenOffTheTargetsByAReloadDoesNotMakeAChild) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto child = m.Queue(200, 100, true);
+    m.ConfigReload({100});
+    EXPECT_FALSE(m.Dispatch(child));
+    EXPECT_TRUE(m.tracked.empty());
+}
+
+// A reload that keeps the parent: the child is still a child (tracked now)
+TEST(RemovedParentsTest, ReloadThatKeepsTheParentStillMakesAChild) {
+    ChildModel m;
+    m.tracked = {100};
+    const auto child = m.Queue(200, 100, true);
+    m.ConfigReload({});
+    EXPECT_TRUE(m.Dispatch(child));
+}
+
+// A parent removed by its exit, then a reload: the record is cleared, the child is judged by the
+// parents tracked under the new config (none)
+TEST(RemovedParentsTest, ReloadClearsTheRecordOfAnExitedParent) {
+    ChildModel m;
+    const auto parent = m.Queue(100, 0, false);
+    const auto child = m.Queue(200, 100, false);
+    m.tracked.insert(parent.pid);
+    m.starts.Remove(parent.pid, parent.parent);
+    m.RemoveTracked(100);
+    m.ConfigReload({});
+    EXPECT_FALSE(m.Dispatch(child));
+}
+
+// A removal without a queued child records nothing and keeps an earlier record of the pid
+TEST(RemovedParentsTest, OnRemovedWithoutAQueuedChildChangesNothing) {
+    RemovedParents r;
+    r.OnRemoved(100, false, 5);
+    EXPECT_FALSE(r.Covers(100, 1));
+    r.OnRemoved(100, true, 5);
+    r.OnRemoved(100, false, 9);
+    EXPECT_TRUE(r.Covers(100, 5));
+    EXPECT_FALSE(r.Covers(100, 6));
+    EXPECT_FALSE(r.Covers(100, 0));             // a request without a queue number
+    r.OnChildDone(100, true);
+    EXPECT_EQ(r.Size(), 1u);
+    r.OnChildDone(100, false);
+    EXPECT_EQ(r.Size(), 0u);
+}
+
 // All 16 inputs
 TEST(DecideProcessStartTest, AllInputs) {
     for (int bits = 0; bits < 16; ++bits) {
