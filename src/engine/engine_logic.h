@@ -377,4 +377,46 @@ void DedupNonCritical(const NonCriticalItem* items, size_t count,
                       std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
                       std::pmr::memory_resource* scratch = std::pmr::get_default_resource());
 
+// The process start requests queued and not yet dispatched, counted per pid (two requests of one pid,
+// such as a reused pid, keep it until both are done). Not thread-safe: the caller holds its lock.
+class PendingStarts {
+public:
+    void Add(uint32_t pid) { ++counts_[pid]; }
+    // One request of `pid` done (dispatched or dropped). A pid with none is left as it is.
+    void Remove(uint32_t pid) {
+        auto it = counts_.find(pid);
+        if (it == counts_.end()) return;
+        if (--it->second == 0) counts_.erase(it);
+    }
+    bool Contains(uint32_t pid) const { return counts_.find(pid) != counts_.end(); }
+    size_t Size() const { return counts_.size(); }
+private:
+    std::unordered_map<uint32_t, uint32_t> counts_;
+};
+
+// What the ETW process start callback does with a new process.
+struct ProcessStartDecision {
+    bool enqueue;       // queue a process start request (the dispatch decides what it is)
+    bool earlyParent;   // queued only because its parent's start request was still pending (not yet
+                        // tracked): before the pending parents were checked, this child was missed
+};
+
+// Inputs, read in this order by the callback: the name is a target; the parent's start request is
+// queued and not yet done (PendingStarts); the parent is tracked; there are path targets (every
+// process is queued then). The pending parent is read before the tracked one: the dispatch tracks a
+// process before it removes it from the pending ones, so a parent seen as no longer pending is seen
+// as tracked by the later read.
+ProcessStartDecision DecideProcessStart(bool targetName, bool parentPending, bool parentTracked,
+                                        bool pathTargets) noexcept;
+
+// The dispatch of one process start request: `apply` (tracks the process if it is one), then `done`
+// (removes it from the pending starts). In this order: a callback for a child that comes while the
+// parent is taken out of the queue but not yet tracked still sees the parent pending
+// (DecideProcessStart). Removing it earlier (when taken out of the queue) would bring the miss back.
+template <class Apply, class Done>
+void DispatchProcessStart(Apply&& apply, Done&& done) {
+    apply();
+    done();
+}
+
 } // namespace engine_logic

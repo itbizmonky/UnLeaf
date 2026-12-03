@@ -627,11 +627,20 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     if (IsCriticalProcess(imageName)) return;
 
     // ETW callback thread: no blocking OS calls allowed.
-    // IsTargetName/IsTrackedParent/HasPathTargets are atomic/read-only (μs).
+    // IsTargetName/IsPendingStart/IsTrackedParent/HasPathTargets are atomic/read-only (μs).
     // Heavy work (OpenProcess, registry policies, etc.) is deferred to EngineControlLoop.
-    bool isTarget = IsTargetName(imageName) || IsTrackedParent(parentPid) || HasPathTargets();
-    if (isTarget) {
-        EnqueueRequest(EnforcementRequest(pid, parentPid, imageName, imagePath));
+    // A parent whose own start request is still queued is not tracked yet: its child is queued too,
+    // and the dispatch (after the parent's, in queue order) decides. The pending parent is read
+    // before the tracked one (engine_logic::DecideProcessStart).
+    const bool targetName = IsTargetName(imageName);
+    const bool parentPending = IsPendingStart(parentPid);
+    const bool parentTracked = IsTrackedParent(parentPid);
+    const auto decision = engine_logic::DecideProcessStart(targetName, parentPending, parentTracked,
+                                                           HasPathTargets());
+    if (decision.enqueue) {
+        EnforcementRequest req(pid, parentPid, imageName, imagePath);
+        req.earlyParent = decision.earlyParent;
+        EnqueueRequest(req);
     }
 }
 
@@ -830,7 +839,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                 uint32_t cnt = criticalDropCount_.fetch_add(1, std::memory_order_relaxed);
                 if ((cnt & 0xFF) == 0)
                     LOG_ALERT(L"[QUEUE] CRITICAL HARD drop=" + std::to_wstring(cnt + 1));
-                return;
+                return;   // not queued: not pending either
             }
 
             // CRITICAL: 合計上限超過時の処理（TOTAL_LIMIT 絶対保証）
@@ -846,6 +855,8 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                     uint32_t cnt = criticalEvictCount_.fetch_add(1, std::memory_order_relaxed);
                     if ((cnt & 0xFF) == 0)
                         LOG_ALERT(L"[QUEUE] TOTAL-LIMIT evict oldest CRITICAL evict=" + std::to_wstring(cnt + 1));
+                    if (criticalQueue_.front().type == EnforcementRequestType::ETW_PROCESS_START)
+                        pendingStarts_.Remove(criticalQueue_.front().pid);
                     criticalQueue_.pop_front();
                 } else {
                     // criticalQueue_ も空 = TOTAL_LIMIT=0 設定など異常構成 → 受け入れ不能
@@ -855,6 +866,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
             }
             criticalQueue_.push_back(req);
             criticalQueue_.back().queueSeq = enqueueSeq_.fetch_add(1) + 1;
+            if (req.type == EnforcementRequestType::ETW_PROCESS_START) pendingStarts_.Add(req.pid);
         }
     }
     if (wasEmpty) {
@@ -870,6 +882,9 @@ void EngineCore::ProcessEnforcementQueue() {
         CSLockGuard lock(queueCs_);
         // CRITICAL: バースト制限あり（CPU 安定化のため）
         // 残件は criticalQueue_ に留まり次回呼び出しで処理される（re-enqueue 不要）
+        // A process start request taken out here stays in pendingStarts_ until its dispatch is done
+        // (engine_logic::DispatchProcessStart): do not remove it here, or a child that comes between
+        // here and the parent's tracking is missed again (§12.7).
         const int toDrain = std::min(static_cast<int>(criticalQueue_.size()), ENFORCEMENT_CRITICAL_PER_TICK);
         for (int i = 0; i < toDrain; i++) {
             critical.push_back(std::move(criticalQueue_.front()));
@@ -942,13 +957,32 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
     if (req.type == EnforcementRequestType::ETW_PROCESS_START) {
         if (stopRequested_.load()) return;
         PERF_ONLY(perf::TrackBegin(req.pid, req.perfEventFt, req.perfRecvFt);)
-        if (IsTrackedParent(req.parentPid)) {
-            ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath);
-        } else if (IsTargetName(req.imageName)) {
-            ApplyOptimization(req.pid, req.imageName, false, 0, req.imagePath);
-        } else if (HasPathTargets()) {
-            TryApplyByPath(req.pid, req.imageName);
-        }
+        // Track it first, then no longer pending: a callback that sees this pid as no longer pending
+        // then sees it as tracked (if it was tracked). engine_logic::DispatchProcessStart keeps the order.
+        engine_logic::DispatchProcessStart(
+            [&] {
+                if (IsTrackedParent(req.parentPid)) {
+                    const bool wasTracked = IsTracked(req.pid);
+                    ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath);
+                    // A child the callback queued only because its parent was still pending (before the
+                    // pending parents were checked it was missed until a scan), now newly tracked.
+                    // ApplyOptimization's result is the first enforcement's, not the tracking.
+                    if (req.earlyParent && !wasTracked && IsTracked(req.pid)) {
+                        wchar_t logBuf[256];
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[TRACK] Early child: %s (PID: %lu) parent=%lu",
+                                     req.imageName.c_str(), req.pid, req.parentPid);
+                        LOG_DEBUG(logBuf);
+                    }
+                } else if (IsTargetName(req.imageName)) {
+                    ApplyOptimization(req.pid, req.imageName, false, 0, req.imagePath);
+                } else if (HasPathTargets()) {
+                    TryApplyByPath(req.pid, req.imageName);
+                }
+            },
+            [&] {
+                CSLockGuard lock(queueCs_);
+                pendingStarts_.Remove(req.pid);
+            });
         PERF_ONLY(perf::TrackEnd();)
         return;
     }
@@ -1522,7 +1556,7 @@ bool EngineCore::TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName) {
     if (!isNameTarget && !maybePathTarget) return false;
 
     // Delegate to existing ApplyOptimization — handles IsTracked check + path resolution
-    return ApplyOptimization(pid, exeName, false, 0);
+    return ApplyOptimizationFromScan(pid, exeName, false, 0);
 }
 
 // Drain pending process removal queue (called from EngineControlLoop thread only)
@@ -3069,7 +3103,7 @@ void EngineCore::InitialScanForDegradedMode() {
             bool isChild = IsTrackedParent(parentPid);
 
             if (isNameTarget || isChild) {
-                ApplyOptimization(pid, name, isChild, parentPid);
+                ApplyOptimizationFromScan(pid, name, isChild, parentPid);
                 continue;
             }
 
@@ -3168,7 +3202,7 @@ void EngineCore::InitialScan() {
 
         if (localNameTargets.find(lowerName) != localNameTargets.end()) {
             if (!IsCriticalProcess(info.name) && !IsTracked(pid)) {
-                ApplyOptimization(pid, info.name, false, 0);
+                ApplyOptimizationFromScan(pid, info.name, false, 0);
             }
 
             // Collect and optimize descendants
@@ -3179,7 +3213,7 @@ void EngineCore::InitialScan() {
 
             for (const auto& [childPid, childName] : descendants) {
                 if (!IsTracked(childPid)) {
-                    ApplyOptimization(childPid, childName, true, pid);
+                    ApplyOptimizationFromScan(childPid, childName, true, pid);
                 }
             }
         }
@@ -3216,7 +3250,7 @@ void EngineCore::InitialScan() {
                 PERF_ONLY(perf::DescEnd();)
                 for (const auto& [childPid, childName] : descendants) {
                     if (!IsTracked(childPid)) {
-                        ApplyOptimization(childPid, childName, true, pid);
+                        ApplyOptimizationFromScan(childPid, childName, true, pid);
                     }
                 }
             }
@@ -3768,6 +3802,24 @@ bool EngineCore::IsTrackedParent(DWORD parentPid) const {
     CSLockGuard lock(trackedCs_);
     auto it = trackedProcesses_.find(parentPid);
     return it != trackedProcesses_.end();
+}
+
+bool EngineCore::IsPendingStart(DWORD parentPid) const {
+    CSLockGuard lock(queueCs_);
+    return pendingStarts_.Contains(parentPid);
+}
+
+bool EngineCore::ApplyOptimizationFromScan(DWORD pid, const std::wstring& name, bool isChild,
+                                           DWORD parentPid) {
+    const bool wasTracked = IsTracked(pid);
+    const bool result = ApplyOptimization(pid, name, isChild, parentPid);
+    if (!wasTracked && IsTracked(pid)) {
+        wchar_t logBuf[256];
+        _snwprintf_s(logBuf, _TRUNCATE, L"[SCAN] Picked up: %s (PID: %lu) Child=%d",
+                     name.c_str(), pid, isChild ? 1 : 0);
+        LOG_DEBUG(logBuf);
+    }
+    return result;
 }
 
 void EngineCore::RefreshTargetSet() {

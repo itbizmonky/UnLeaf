@@ -53,6 +53,8 @@ struct EnforcementRequest {
     DWORD parentPid;         // ETW_PROCESS_START: parent PID (0 if none)
     std::wstring imageName;  // ETW_PROCESS_START: process image name
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
+    bool earlyParent = false; // ETW_PROCESS_START: queued only because its parent's start request was still
+                              // pending (not yet tracked) at the callback (engine_logic::DecideProcessStart)
 #ifdef UNLEAF_PERF_TRACE
     // Measurement trace only: the times of the ETW event this request was built for (0 if not in a callback)
     uint64_t perfEventFt = perf::tl_eventFt;
@@ -490,6 +492,10 @@ private:
     // Try to apply optimization for a single process if it matches a target (SafetyNet recovery)
     // Returns true if optimization was applied (new tracking started)
     bool TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName);
+    // ApplyOptimization from a scan (InitialScan, InitialScanForDegradedMode, TryApplyIfMissedTarget).
+    // A process it newly tracks is logged ("[SCAN] Picked up:", DEBUG): one the ETW path did not
+    // track first. Returns ApplyOptimization's result.
+    bool ApplyOptimizationFromScan(DWORD pid, const std::wstring& name, bool isChild, DWORD parentPid);
 
     // §9.18: Lightweight Toolhelp32 probe used by ETW stall detection.
     // Returns true if at least one running process matches targetNameSet_ /
@@ -507,6 +513,8 @@ private:
 
     // Check if parent is being tracked
     bool IsTrackedParent(DWORD parentPid) const;
+    // Check if a process start request of the parent is queued and not yet dispatched (pendingStarts_)
+    bool IsPendingStart(DWORD parentPid) const;
 
     // === Configuration ===
 
@@ -569,6 +577,11 @@ private:
     std::deque<EnforcementRequest> criticalQueue_;
     std::deque<EnforcementRequest> nonCriticalQueue_;
     mutable CriticalSection queueCs_;   // ZERO-I/O, no blocking — deque ops only
+    // ETW_PROCESS_START requests queued and not yet done, per pid (guarded by queueCs_). Added when
+    // queued, removed at the end of their dispatch (after ApplyOptimization tracked the process) or
+    // when evicted. The callback queues a child of a pending parent (DecideProcessStart). Never held
+    // together with trackedCs_.
+    engine_logic::PendingStarts pendingStarts_;
     std::atomic<uint32_t> enforcementDropCount_{0};
     std::atomic<uint32_t> criticalDropCount_{0};    // §9.14-A: HARD_LIMIT 超過によるドロップ数
     std::atomic<uint32_t> criticalEvictCount_{0};   // §9.14-A: TOTAL_LIMIT eviction（rotation）数（drop とは区別）

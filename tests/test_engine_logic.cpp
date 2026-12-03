@@ -1282,3 +1282,105 @@ TEST(NextRescueBatchTest, GoesOnWhenTheListChanges) {
     EXPECT_EQ(NextRescueBatch({ 4, 12, 16 }, 8, 2), (std::vector<uint32_t>{ 12, 16 }));   // 8 is gone
     EXPECT_EQ(NextRescueBatch({ 4, 8, 10, 12 }, 8, 2), (std::vector<uint32_t>{ 10, 12 }));
 }
+
+// ============================================================
+// PendingStarts / DecideProcessStart
+// ============================================================
+
+using engine_logic::DecideProcessStart;
+using engine_logic::PendingStarts;
+
+TEST(PendingStartsTest, AddRemoveContains) {
+    PendingStarts p;
+    EXPECT_FALSE(p.Contains(100));
+    p.Add(100);
+    EXPECT_TRUE(p.Contains(100));
+    EXPECT_FALSE(p.Contains(104));
+    p.Remove(100);
+    EXPECT_FALSE(p.Contains(100));
+    EXPECT_EQ(p.Size(), 0u);
+}
+
+// Two requests of one pid (a reused pid): the first one done does not drop the second
+TEST(PendingStartsTest, CountsTwoRequestsOfOnePid) {
+    PendingStarts p;
+    p.Add(100);
+    p.Add(100);
+    p.Remove(100);
+    EXPECT_TRUE(p.Contains(100));
+    p.Remove(100);
+    EXPECT_FALSE(p.Contains(100));
+}
+
+// Removing a pid that has no request changes nothing (no negative count)
+TEST(PendingStartsTest, RemovingAnAbsentPidDoesNothing) {
+    PendingStarts p;
+    p.Remove(100);
+    EXPECT_FALSE(p.Contains(100));
+    p.Add(100);
+    p.Remove(200);
+    EXPECT_TRUE(p.Contains(100));
+    p.Remove(100);
+    p.Remove(100);
+    p.Add(100);
+    EXPECT_TRUE(p.Contains(100));   // the extra Remove did not leave a debt
+}
+
+// All 16 inputs
+TEST(DecideProcessStartTest, AllInputs) {
+    for (int bits = 0; bits < 16; ++bits) {
+        const bool name = bits & 1, pending = bits & 2, tracked = bits & 4, path = bits & 8;
+        const auto d = DecideProcessStart(name, pending, tracked, path);
+        EXPECT_EQ(d.enqueue, name || pending || tracked || path) << bits;
+        EXPECT_EQ(d.earlyParent, !name && pending && !tracked && !path) << bits;
+    }
+}
+
+// The case the callback used to miss: the parent's request still queued, not yet tracked
+TEST(DecideProcessStartTest, QueuesAChildOfAPendingParent) {
+    const auto d = DecideProcessStart(false, true, false, false);
+    EXPECT_TRUE(d.enqueue);
+    EXPECT_TRUE(d.earlyParent);
+    // the same child without the pending parent: not queued (as before)
+    EXPECT_FALSE(DecideProcessStart(false, false, false, false).enqueue);
+    // the parent being tracked while still pending (inside its dispatch): queued as before, not early
+    const auto t = DecideProcessStart(false, true, true, false);
+    EXPECT_TRUE(t.enqueue);
+    EXPECT_FALSE(t.earlyParent);
+}
+
+// The parent's request is taken out of the queue and being dispatched, not yet tracked, when its
+// child's callback comes: the child is still queued (the parent stays pending until its dispatch is
+// done), and once the parent is done it is tracked, so a later child is queued as before.
+TEST(DispatchProcessStartTest, AChildDuringItsParentsDispatchIsQueued) {
+    using engine_logic::DispatchProcessStart;
+    PendingStarts pending;
+    std::set<uint32_t> tracked;
+    const uint32_t parent = 100;
+    pending.Add(parent);   // the parent's request was queued
+
+    bool childQueued = false, childEarly = false;
+    std::vector<std::string> order;
+    DispatchProcessStart(
+        [&] {
+            // inside the parent's dispatch, before it is tracked: the child's callback
+            auto d = DecideProcessStart(false, pending.Contains(parent), tracked.count(parent) != 0, false);
+            childQueued = d.enqueue;
+            childEarly = d.earlyParent;
+            tracked.insert(parent);   // ApplyOptimization tracks the parent
+            order.push_back("apply");
+        },
+        [&] {
+            pending.Remove(parent);
+            order.push_back("done");
+        });
+
+    EXPECT_TRUE(childQueued);
+    EXPECT_TRUE(childEarly);
+    EXPECT_EQ(order, (std::vector<std::string>{ "apply", "done" }));
+    EXPECT_FALSE(pending.Contains(parent));
+    // a child that comes after the parent's dispatch: queued through the tracked parent, not early
+    auto later = DecideProcessStart(false, pending.Contains(parent), tracked.count(parent) != 0, false);
+    EXPECT_TRUE(later.enqueue);
+    EXPECT_FALSE(later.earlyParent);
+}

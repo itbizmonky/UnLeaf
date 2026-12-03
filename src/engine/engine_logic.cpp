@@ -427,4 +427,12 @@ void DedupNonCritical(const NonCriticalItem* items, size_t count,
     }
 }
 
+ProcessStartDecision DecideProcessStart(bool targetName, bool parentPending, bool parentTracked,
+                                        bool pathTargets) noexcept {
+    ProcessStartDecision d;
+    d.enqueue = targetName || parentPending || parentTracked || pathTargets;
+    d.earlyParent = !targetName && parentPending && !parentTracked && !pathTargets;
+    return d;
+}
+
 } // namespace engine_logic
