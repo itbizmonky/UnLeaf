@@ -407,6 +407,7 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │    │                            FindNextChangeNotification()
   │    ├── WAIT_SAFETY_NET (2)    → HandleSafetyNetCheck()
   │    ├── WAIT_ENFORCEMENT (3)   → ProcessEnforcementQueue()
+  │    │                            hWakeupEvent_ が立っていれば ProcessPendingRemovals() も (0 待ち)
   │    └── WAIT_PROCESS_EXIT (4)  → ProcessPendingRemovals()
   │
   │    // Debounced config reload
@@ -436,7 +437,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | 消費者 | EngineControlThread (`ProcessEnforcementQueue`) |
 | 通知 | `enforcementRequestEvent_` (Auto-Reset Event、両キュー空→非空遷移時のみ) |
 | 上限 | SOFT_LIMIT=4,096 (NON-CRITICAL 個別) / HARD_LIMIT=8,192 (CRITICAL 個別) / TOTAL_LIMIT=8,192 (合計絶対) |
-| バースト制限 | CRITICAL は最大 512 件/tick 処理 (残件は次 tick で継続、re-enqueue 不要) |
+| バースト制限 | CRITICAL は最大 512 件/tick 処理。残件があれば `enforcementRequestEvent_` を通知し直し、次の起床で続きを処理する (`engine_logic::RunCriticalTick`)。空になれば通知しない |
 | TOTAL 超過時 | nonCritical 追い出し → nonCritical 空なら最古 CRITICAL eviction (完全喪失より最古破棄を優先) |
 | 処理待ちの起動 | `pendingStarts_` (`engine_logic::PendingStarts`、PID ごとの件数、`queueCs_` で保護)。ETW_PROCESS_START を CRITICAL に入れたときに加え、その処理の最後 (`ApplyOptimization` などが返った後) と、最古 CRITICAL の eviction で減らす。HARD_LIMIT で受け入れなかった要求は加えない。コールバックは、親がここにあれば子の要求も入れる (§12.7) |
 
@@ -460,9 +461,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
         │
         ▼
   ProcessEnforcementQueue()
-        │  CSLockGuard(queueCs_)
-        │  CRITICAL: 最大512件をdeque先頭からpop
-        │  NON-CRITICAL: swap(nonCritical, nonCriticalQueue_)
+        │  RunCriticalTick(take, signal, dispatch)   [engine_logic]
+        │  take:   CSLockGuard(queueCs_)
+        │          CRITICAL: TakeCriticalBatch で最大512件を deque 先頭から (残件の有無も)
+        │          NON-CRITICAL: swap(nonCritical, nonCriticalQueue_)
+        │  signal: 残件があれば SetEvent(enforcementRequestEvent_)   (ロックの外)
         │
         ▼
   CRITICAL 優先処理 → NON-CRITICAL (PMR dedup)
@@ -471,6 +474,8 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 ```
 
 - `EnqueueRequest()` は **両キューが空だった場合のみ** `SetEvent()` を呼ぶ。これにより不要なイベントシグナルを抑制する。
+- **512 件を超えた CRITICAL の残り**: イベントは自動リセットで、`EnqueueRequest()` は空 → 非空のときしか通知しない。そこで `ProcessEnforcementQueue()` は、取り出した後に残件があれば自分で通知し直す (`engine_logic::RunCriticalTick`: 取り出し → 残件があれば通知 → 処理。この分岐はテストと共有する)。以前は通知し直さなかったため、残りは次の別の起床 (Safety Net の 10 秒など) まで処理されなかった。空になれば通知しないので、待機時の起床は増えない。`HandleSafetyNetCheck()` から呼んだ場合も同じ。
+- **プロセス終了の処理を後回しにしない**: `WaitForMultipleObjects` は番号の小さい通知を先に返すので、強制の要求 (3) が続く間 (512 件を超えた残りでも、処理中に入った新しい要求でも)、プロセス終了の通知 (4) は選ばれない。そこで、強制の要求で起きた回は、残件の有無にかかわらず `ProcessEnforcementQueue()` の後に `hWakeupEvent_` を 0 待ちで確かめ、立っていれば `ProcessPendingRemovals()` (256 件まで。残りがあれば自分で通知し直す) も同じ回に行う。待機時の起床は増えない。
 - `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
 #### 4.3.2 pendingRemovalPids_ (プロセス終了通知キュー)
@@ -1763,7 +1768,9 @@ EngineControlLoop()
   │   │   │
   │   │   ├── WAIT_ENFORCEMENT_REQUEST
   │   │   │   wakeupEnforcementRequest_++
-  │   │   │   ProcessEnforcementQueue()
+  │   │   │   ProcessEnforcementQueue()   (CRITICAL の残件があれば通知し直す)
+  │   │   │   WaitForSingleObject(hWakeupEvent_, 0) が立っていれば
+  │   │   │     wakeupProcessExit_++、ProcessPendingRemovals()
   │   │   │
   │   │   └── WAIT_PROCESS_EXIT
   │   │       wakeupProcessExit_++
@@ -2344,6 +2351,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
 | `DispatchProcessStart` | `void(Apply&&, Done&&)` (テンプレート) | 起動の要求の処理の順序: 追跡 (`apply`) の後に処理待ちから減らす (`done`)。§12.7 |
+| `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
+| `RunCriticalTick` | `void(Take&&, Signal&&, Dispatch&&)` (テンプレート) | キューの 1 回の処理: 取り出し (`take`。残りがあれば true) → 残りがあれば通知 (`signal`) → 処理 (`dispatch`)。製品とテストが共有する再通知の分岐。§4.3.1 |
 | `PendingStarts` | クラス (`Add`・`Remove`・`Contains`・`Size`) | キューに入れてまだ処理を終えていない起動の要求の PID ごとの件数 (同じ PID の 2 件は両方終わるまで残る。ない PID の `Remove` は何もしない)。呼び出し側のロック (`queueCs_`) の下で使う (§4.3.1) |
 | `DedupNonCritical` | `void(const NonCriticalItem*, size_t, pmr::vector<KeptRequest>&, DedupCounts&, pmr::memory_resource*)` | NON-CRITICAL の要求の重複の除去 (スレッドの生成は PID、優先度の低下は (PID, スレッド ID) ごとに 1 件。最初の出現の順で、番号は最も新しいもの。§4.3.1) |
 | `ParsePriorityChangeLayout` | `PriorityChangeLayout(const vector<PriorityChangeField>&)` | TDH のフィールドの名前と大きさから、CpuBasePriorityChange の 4 つのフィールドの位置を決める (詰めて並ぶ 1・2・4 バイトの整数だけ有効。§7.2) |
@@ -2827,7 +2836,7 @@ IsValidTargetEntry(entry)  ← パス
 | `ENFORCEMENT_QUEUE_SOFT_LIMIT` | 4,096 | NON-CRITICAL キュー個別上限 |
 | `ENFORCEMENT_QUEUE_HARD_LIMIT` | 8,192 | CRITICAL キュー個別上限 |
 | `ENFORCEMENT_QUEUE_TOTAL_LIMIT` | 8,192 | 2キュー合計絶対上限 (`static_assert` でビルド強制) |
-| `ENFORCEMENT_CRITICAL_PER_TICK` | 512 | 1 tick CRITICAL 処理上限 (CPU バースト防止) |
+| `ENFORCEMENT_CRITICAL_PER_TICK` | 512 | 1 tick CRITICAL 処理上限 (CPU バースト防止。残件は通知し直して次の起床で処理) |
 | `MAX_SAFETY_SCAN_PER_TICK` | 64 | SafetyNet ラウンドロビン 1 tick スキャン上限 (§9.14-E) |
 | `SAFETY_SCAN_BACKSTOP_MS` | 30,000 | SafetyNet 30 秒バックストップ (ETW silent drop 対応, §9.14-E) |
 | `PERIODIC_FULL_SCAN_INTERVAL` | 20,000 | NORMAL モード周期 `InitialScan()` 間隔 ms。ETW 状態によらず EcoQoS 検知遅延上限を 20s に保証 (§9.18) |
@@ -3135,6 +3144,11 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**512 件を超えた CRITICAL の要求の残り (Engine)**
+
+- 1 回の処理で取り出す CRITICAL の要求は 512 件まで。残りがあっても通知し直さなかったため、残りは次の別の起床 (Safety Net の 10 秒など) まで処理されなかった。残りがあれば `ProcessEnforcementQueue()` が通知し直す (`engine_logic::TakeCriticalBatch`・`RunCriticalTick`)。空になれば通知しないので、待機時の起床は増えない。
+- 強制の要求が続く間は、番号の大きいプロセス終了の通知が選ばれなかった。強制の要求で起きた回に、プロセス終了の通知も 0 待ちで確かめて処理する (§4.2, §4.3.1)。
 
 **追跡の前に起動した子の取りこぼし (Engine)**
 

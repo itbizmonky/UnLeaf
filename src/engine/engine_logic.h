@@ -2,6 +2,7 @@
 // engine_logic.h — Pure C++ decision logic for UnLeaf Engine
 // NO Windows headers. NO Win32 APIs. NO OS-specific types.
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory_resource>
@@ -417,6 +418,39 @@ template <class Apply, class Done>
 void DispatchProcessStart(Apply&& apply, Done&& done) {
     apply();
     done();
+}
+
+// Up to `maxCount` requests taken from the front of a queue, in order, and whether any are left.
+template <class T>
+struct CriticalBatch {
+    std::deque<T> batch;
+    bool remaining = false;
+};
+
+template <class T>
+CriticalBatch<T> TakeCriticalBatch(std::deque<T>& queue, size_t maxCount) {
+    CriticalBatch<T> out;
+    const size_t n = (queue.size() < maxCount) ? queue.size() : maxCount;
+    for (size_t i = 0; i < n; ++i) {
+        out.batch.push_back(std::move(queue.front()));
+        queue.pop_front();
+    }
+    out.remaining = !queue.empty();
+    return out;
+}
+
+// One pass over the enforcement queue: `take` (takes a batch out under the queue lock; true when
+// requests are left), then `signal` if requests are left, then `dispatch` (handles the batch).
+// The queue's event is auto-reset and is otherwise signalled only when the queue goes from empty to
+// non-empty: without `signal` the requests left would wait for some other wakeup. The queue never
+// signals itself once it is empty, so an idle engine wakes no more often than before. Signalled
+// before the dispatch, so a stop or another wait between the two passes is not held back.
+template <class Take, class Signal, class Dispatch>
+void RunCriticalTick(Take&& take, Signal&& signal, Dispatch&& dispatch) {
+    if (take()) {
+        signal();
+    }
+    dispatch();
 }
 
 } // namespace engine_logic

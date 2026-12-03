@@ -316,8 +316,12 @@ private:
     // Enqueue an enforcement request (called from ETW callbacks and timers)
     void EnqueueRequest(const EnforcementRequest& req);
 
-    // Process all queued enforcement requests
+    // Process the queued enforcement requests: up to ENFORCEMENT_CRITICAL_PER_TICK CRITICAL ones (the
+    // event is signalled again when some are left) and all NON-CRITICAL ones
     void ProcessEnforcementQueue();
+    // The second half of ProcessEnforcementQueue: dispatches a batch taken out of the queues
+    void DispatchQueuedRequests(const std::deque<EnforcementRequest>& critical,
+                                std::deque<EnforcementRequest>& nonCritical);
 
     // Dispatch a single enforcement request
     void DispatchEnforcementRequest(const EnforcementRequest& req);

@@ -763,6 +763,15 @@ void EngineCore::EngineControlLoop() {
             case WAIT_OBJECT_0 + WAIT_ENFORCEMENT_REQUEST:
                 wakeupEnforcementRequest_.fetch_add(1);
                 ProcessEnforcementQueue();
+                // The wait returns the lowest signalled index: while enforcement requests keep
+                // coming (requests left over the per-pass limit, or new ones queued during this
+                // pass), a process exit waiting behind them would never be picked. A zero wait
+                // takes its signal here (auto-reset); ProcessPendingRemovals handles up to its
+                // per-pass limit and signals again itself when some are left.
+                if (WaitForSingleObject(hWakeupEvent_, 0) == WAIT_OBJECT_0) {
+                    wakeupProcessExit_.fetch_add(1);
+                    ProcessPendingRemovals();
+                }
                 break;
 
             case WAIT_OBJECT_0 + WAIT_PROCESS_EXIT:
@@ -878,22 +887,31 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
 // §9.14-A: CRITICAL を先に処理（バースト制限付き）、NON-CRITICAL は PMR dedup 適用。
 void EngineCore::ProcessEnforcementQueue() {
     std::deque<EnforcementRequest> critical, nonCritical;
-    {
-        CSLockGuard lock(queueCs_);
-        // CRITICAL: バースト制限あり（CPU 安定化のため）
-        // 残件は criticalQueue_ に留まり次回呼び出しで処理される（re-enqueue 不要）
-        // A process start request taken out here stays in pendingStarts_ until its dispatch is done
-        // (engine_logic::DispatchProcessStart): do not remove it here, or a child that comes between
-        // here and the parent's tracking is missed again (§12.7).
-        const int toDrain = std::min(static_cast<int>(criticalQueue_.size()), ENFORCEMENT_CRITICAL_PER_TICK);
-        for (int i = 0; i < toDrain; i++) {
-            critical.push_back(std::move(criticalQueue_.front()));
-            criticalQueue_.pop_front();
-        }
-        // NON-CRITICAL: 全量スワップ
-        std::swap(nonCritical, nonCriticalQueue_);
-    }
+    engine_logic::RunCriticalTick(
+        [&] {
+            CSLockGuard lock(queueCs_);
+            // CRITICAL: バースト制限あり（CPU 安定化のため）。残件は criticalQueue_ に留まる。
+            // A process start request taken out here stays in pendingStarts_ until its dispatch is done
+            // (engine_logic::DispatchProcessStart): do not remove it here, or a child that comes between
+            // here and the parent's tracking is missed again (§12.7).
+            auto taken = engine_logic::TakeCriticalBatch(
+                criticalQueue_, static_cast<size_t>(ENFORCEMENT_CRITICAL_PER_TICK));
+            critical = std::move(taken.batch);
+            // NON-CRITICAL: 全量スワップ
+            std::swap(nonCritical, nonCriticalQueue_);
+            return taken.remaining;
+        },
+        [&] {
+            // Requests left over the per-pass limit: the auto-reset event is signalled again only
+            // here (EnqueueRequest signals on empty -> non-empty), so the next wakeup handles them.
+            // Outside the queue lock.
+            SetEvent(enforcementRequestEvent_);
+        },
+        [&] { DispatchQueuedRequests(critical, nonCritical); });
+}
 
+void EngineCore::DispatchQueuedRequests(const std::deque<EnforcementRequest>& critical,
+                                        std::deque<EnforcementRequest>& nonCritical) {
     // CRITICAL を先に処理（フェーズ遷移・プロセス検出を優先）
     for (const auto& req : critical) {
         if (stopRequested_.load()) return;

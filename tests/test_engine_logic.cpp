@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include "engine/engine_logic.h"
+#include <deque>
 #include <functional>
 #include <map>
 #include <random>
@@ -1383,4 +1384,76 @@ TEST(DispatchProcessStartTest, AChildDuringItsParentsDispatchIsQueued) {
     auto later = DecideProcessStart(false, pending.Contains(parent), tracked.count(parent) != 0, false);
     EXPECT_TRUE(later.enqueue);
     EXPECT_FALSE(later.earlyParent);
+}
+
+// ============================================================================
+// TakeCriticalBatch / RunCriticalTick ([ENG-5]: the CRITICAL requests left over the per-pass limit)
+// ============================================================================
+
+using engine_logic::TakeCriticalBatch;
+using engine_logic::RunCriticalTick;
+
+TEST(TakeCriticalBatchTest, EmptyQueue) {
+    std::deque<int> q;
+    auto b = TakeCriticalBatch(q, 512);
+    EXPECT_TRUE(b.batch.empty());
+    EXPECT_FALSE(b.remaining);
+}
+
+TEST(TakeCriticalBatchTest, FewerThanTheLimit) {
+    std::deque<int> q{1, 2, 3};
+    auto b = TakeCriticalBatch(q, 512);
+    EXPECT_EQ(b.batch, (std::deque<int>{1, 2, 3}));
+    EXPECT_FALSE(b.remaining);
+    EXPECT_TRUE(q.empty());
+}
+
+TEST(TakeCriticalBatchTest, ExactlyTheLimit) {
+    std::deque<int> q{1, 2, 3};
+    auto b = TakeCriticalBatch(q, 3);
+    EXPECT_EQ(b.batch.size(), 3u);
+    EXPECT_FALSE(b.remaining);
+}
+
+TEST(TakeCriticalBatchTest, MoreThanTheLimitKeepsTheOrder) {
+    std::deque<int> q{1, 2, 3, 4, 5};
+    auto b = TakeCriticalBatch(q, 2);
+    EXPECT_EQ(b.batch, (std::deque<int>{1, 2}));
+    EXPECT_TRUE(b.remaining);
+    EXPECT_EQ(q, (std::deque<int>{3, 4, 5}));
+}
+
+// The production pass (ProcessEnforcementQueue) through the same RunCriticalTick, with the
+// auto-reset event replaced by a flag: 513 requests are handled in two wakeups, the event is
+// signalled once (for the one left), and nothing wakes the queue once it is empty. Without the
+// signal in RunCriticalTick, the second wakeup never comes and one request stays queued.
+TEST(RunCriticalTickTest, RequestsLeftOverTheLimitAreHandledOnTheNextWakeup) {
+    std::deque<int> queue;
+    for (int i = 0; i < 513; ++i) queue.push_back(i);
+    bool eventSet = true;   // EnqueueRequest signalled it on empty -> non-empty
+    int signals = 0, wakeups = 0;
+    std::vector<size_t> handled;
+    std::vector<int> order;
+
+    for (int guard = 0; eventSet && guard < 10; ++guard) {
+        eventSet = false;   // the wait takes the auto-reset signal
+        ++wakeups;
+        std::deque<int> batch;
+        RunCriticalTick(
+            [&] {
+                order.push_back(1);
+                auto b = TakeCriticalBatch(queue, 512);
+                batch = std::move(b.batch);
+                return b.remaining;
+            },
+            [&] { order.push_back(2); ++signals; eventSet = true; },
+            [&] { order.push_back(3); handled.push_back(batch.size()); });
+    }
+
+    EXPECT_EQ(wakeups, 2);
+    EXPECT_EQ(signals, 1);
+    EXPECT_EQ(handled, (std::vector<size_t>{512, 1}));
+    EXPECT_TRUE(queue.empty());
+    EXPECT_FALSE(eventSet);   // an empty queue does not wake the loop again
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 1, 3}));   // take, signal (when left), dispatch
 }
