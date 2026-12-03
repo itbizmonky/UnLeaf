@@ -221,6 +221,30 @@ std::map<std::wstring, std::wstring> BuildPolicyPaths(
     return paths;
 }
 
+PathMatchSets BuildPathMatchSets(const std::vector<RegisteredPath>& registered,
+                                 const std::function<std::wstring(const std::wstring&)>& resolveRealPath) {
+    PathMatchSets sets;
+    for (const auto& r : registered) {
+        if (r.path.empty() || r.exeName.empty()) continue;
+        sets.paths.insert(r.path);
+        sets.fileNames.insert(r.exeName);
+    }
+    if (resolveRealPath) {
+        for (const auto& r : registered) {
+            if (r.path.empty() || r.exeName.empty()) continue;
+            const std::wstring realPath = resolveRealPath(r.path);
+            if (realPath.empty()) continue;
+            sets.paths.insert(realPath);
+            const size_t sep = realPath.find_last_of(L"\\/");
+            const std::wstring realName = (sep != std::wstring::npos) ? realPath.substr(sep + 1) : realPath;
+            if (!realName.empty() && sets.fileNames.count(realName) == 0) {
+                sets.aliasFileNames.insert(realName);
+            }
+        }
+    }
+    return sets;
+}
+
 RegistryPolicyDecision DecideRegistryPolicy(const std::wstring& lowerName, const std::wstring& path,
                                             const std::set<std::wstring>& nameTargets,
                                             const std::map<std::wstring, std::wstring>& policyPaths) {

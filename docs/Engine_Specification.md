@@ -1482,7 +1482,20 @@ ApplyProactivePolicies() [Initialize / HandleConfigChange 時]
 **制限** (ユーザー承認済み):
 
 - 実体のパスは、設定の読み込みと Service の起動のときにだけ解決する。リンクで登録したパス指定の対象のリンク先が稼働中に変わった場合や、設定の読み込みのときに登録先が使えなかった (ファイルがない、共有が応答しない) 場合、新しい実体のパスから起動したプロセスの PowerThrottling は、次の設定の読み込みか Service の再起動まで書かない。その名前の IFEO と、プロセス単位の強制 (EcoQoS の解除と HIGH) は効く。登録パスそのものから起動したものは書く。
-- 実体のファイルの名前が登録パスと違うリンク (例: `current\tool.exe` → `v2\tool-2.0.exe`) の実体のパスには、PowerThrottling も IFEO も書かない (設定の読み込みや再起動のあとも)。実体の名前の IFEO は、設定にない名前に PC 全体で効くため。このようなリンク先は、単独で起動すると追跡されない (`TryApplyByPath` の絞り込み。この変更の前から同じ)。追跡中のプロセスの子として起動した場合は追跡され、プロセス単位の強制は効く。
+- 実体のファイルの名前が登録パスと違うリンク (例: `current\tool.exe` → `v2\tool-2.0.exe`) の実体のパスには、PowerThrottling も IFEO も書かない (設定の読み込みや再起動のあとも)。実体の名前の IFEO は、設定にない名前に PC 全体で効くため。このようなリンク先も、追跡・強制はする (下の「パス指定の対象の照合」)。
+
+**パス指定の対象の照合 (追跡・強制)**: 照合の集合は `engine_logic::BuildPathMatchSets()` で、レジストリの `BuildPolicyPaths()` と同じ入力 (登録パスとその名前、実体のパス) から作る。
+
+| 集合 (`targetCs_`) | 内容 | 使う所 |
+|---|---|---|
+| `targetPathSet_` | 登録パスと、解決できた実体のパス (名前の違うファイルへのリンクの実体も含む) | 完全一致 (`IsTargetPath` → `TryApplyByPath`、スキャンのパスの照合、`CleanupRemovedTargets`) |
+| `pathTargetFileNames_` | 登録パスのファイル名 | スキャンの絞り込みと、ETW の経路のファイル名の控え (`TryApplyByPath`。完全一致しなくても、この名前なら追跡する) |
+| `pathTargetAliasNames_` | 実体のファイル名のうち、登録パスのファイル名にないもの | スキャンの絞り込みだけ (ファイル名の控えには使わない。同じ名前の別の場所のプロセスは追跡しない) |
+
+- `RefreshTargetSet()` (`Initialize` の中、Service が RUNNING を報告する前) は、登録パスと登録名だけを入れ、ファイルを開かない (応答しない共有があっても、Service の起動を妨げない)。実体のパスは `ApplyProactivePolicies()` (Service の起動と設定の読み込み) が、レジストリのために解決したものをそのまま使い、`policyPaths_` と同じ `targetCs_` の区間で 3 つの集合を入れ替える。どちらの呼び出しも `InitialScan()` の前なので、続くスキャンは実体のパスで照合する。ファイルを開く回数は変わらない (登録ごとに 1 回)。
+- 設定の読み込みでは、`RefreshTargetSet()` から `ApplyProactivePolicies()` までの間だけ、実体のパスがない集合になる。この間に単独で起動した実体は、直後の `InitialScan()` が拾う。`CleanupRemovedTargets()` は `ApplyProactivePolicies()` の後なので、実体のパスで判断する (追跡中の実体を外さない)。
+- 名前の違うファイルへのリンクの実体は、単独で起動しても追跡・強制する (EcoQoS の解除と HIGH、遅延検証)。レジストリには書かない (上の制限のまま)。以前は、照合に登録パスとその名前しかなかったため、単独で起動すると追跡されなかった。同じ名前の実体 (ジャンクション) のパスも `targetPathSet_` に入るので、スキャンの完全一致と `CleanupRemovedTargets()` でも一致する。
+- 制限: 実体のパスは設定の読み込みと Service の起動のときにだけ解決する (稼働中にリンク先が変わった場合、新しい実体の単独の起動は、次の読み込みか再起動まで追跡されない)。ETW の停止の検知 (`HasAnyTargetRunning`) と 30 秒の控え (`TryApplyIfMissedTarget`) は、実体の名前を見ない (20 秒の周期スキャンが拾う)。
 
 ### 10.6 ライフサイクル
 
@@ -2351,6 +2364,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
 | `DispatchProcessStart` | `void(Apply&&, Done&&)` (テンプレート) | 起動の要求の処理の順序: 追跡 (`apply`) の後に処理待ちから減らす (`done`)。§12.7 |
+| `BuildPathMatchSets` | `PathMatchSets(const std::vector<RegisteredPath>&, resolveRealPath)` | パス指定の対象の照合の集合: 完全一致のパス (登録パスと実体のパス)、登録パスのファイル名、それと違う実体のファイル名 (スキャンの絞り込みだけ)。§10.5 |
 | `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
 | `RunCriticalTick` | `void(Take&&, Signal&&, Dispatch&&)` (テンプレート) | キューの 1 回の処理: 取り出し (`take`。残りがあれば true) → 残りがあれば通知 (`signal`) → 処理 (`dispatch`)。製品とテストが共有する再通知の分岐。§4.3.1 |
 | `PendingStarts` | クラス (`Add`・`Remove`・`Contains`・`Size`) | キューに入れてまだ処理を終えていない起動の要求の PID ごとの件数 (同じ PID の 2 件は両方終わるまで残る。ない PID の `Remove` は何もしない)。呼び出し側のロック (`queueCs_`) の下で使う (§4.3.1) |
@@ -2377,7 +2391,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_` |
 | `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7) |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
-| `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_` |
+| `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
 | `handlerCs_` | IPCServer | `handlers_` |
 | `cs_` | UnLeafConfig | `targets_`, `configPath_`, `logLevel_` 等 |
 | `cs_` | LightweightLogger | `fileHandle_`, `initialized_`, `rotationEnabled_`, `rotating_` 等 |
@@ -3144,6 +3158,11 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**名前の違うリンク先を単独で起動したときの追跡 (Engine)**
+
+- パスで指定した対象を、名前の違うファイルへのリンク (例: `current\tool.exe` → `v2\tool-2.0.exe`) で登録した場合、実体を追跡していない親から単独で起動すると追跡されなかった (照合に登録パスとその名前しかなく、プロセスは実体のパスを報告するため)。照合の集合に実体のパスを加え (`engine_logic::BuildPathMatchSets`)、スキャンの絞り込みに実体の名前を加えた。実体の名前はファイル名の控えには使わない (同じ名前の別の場所のプロセスは追跡しない)。レジストリの規則は変わらない (実体のパスとその名前には書かない)。
+- 実体のパスは、今までどおり `ApplyProactivePolicies()` (RUNNING の後) でだけ解決し、その結果を照合にも使う。`RefreshTargetSet()` (RUNNING の前) はファイルを開かない。ログの path targets の数は、登録した数 (`pathTargetCount_`) (§10.5)。
 
 **512 件を超えた CRITICAL の要求の残り (Engine)**
 

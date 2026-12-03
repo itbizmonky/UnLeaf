@@ -1457,3 +1457,58 @@ TEST(RunCriticalTickTest, RequestsLeftOverTheLimitAreHandledOnTheNextWakeup) {
     EXPECT_FALSE(eventSet);   // an empty queue does not wake the loop again
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 1, 3}));   // take, signal (when left), dispatch
 }
+
+// ============================================================================
+// BuildPathMatchSets ([ENG-1]: a link to a differently named file started on its own)
+// ============================================================================
+
+using engine_logic::BuildPathMatchSets;
+
+TEST(BuildPathMatchSetsTest, JunctionWithTheSameFileName) {
+    const auto sets = BuildPathMatchSets({{L"c:\\apps\\current\\tool.exe", L"tool.exe"}},
+        [](const std::wstring&) { return std::wstring(L"c:\\apps\\v2\\tool.exe"); });
+    EXPECT_EQ(sets.paths, (std::set<std::wstring>{L"c:\\apps\\current\\tool.exe", L"c:\\apps\\v2\\tool.exe"}));
+    EXPECT_EQ(sets.fileNames, (std::set<std::wstring>{L"tool.exe"}));
+    EXPECT_TRUE(sets.aliasFileNames.empty());
+}
+
+TEST(BuildPathMatchSetsTest, LinkToADifferentlyNamedFileIsMatchedByItsRealPath) {
+    const auto sets = BuildPathMatchSets({{L"c:\\apps\\current\\tool.exe", L"tool.exe"}},
+        [](const std::wstring&) { return std::wstring(L"c:\\apps\\v2\\tool-2.0.exe"); });
+    EXPECT_EQ(sets.paths, (std::set<std::wstring>{L"c:\\apps\\current\\tool.exe", L"c:\\apps\\v2\\tool-2.0.exe"}));
+    // the real name is only a pre-filter of the scans, never the file name fallback
+    EXPECT_EQ(sets.fileNames, (std::set<std::wstring>{L"tool.exe"}));
+    EXPECT_EQ(sets.aliasFileNames, (std::set<std::wstring>{L"tool-2.0.exe"}));
+    // what is written to the registry stays the registered path only (unchanged rule)
+    const auto policy = engine_logic::BuildPolicyPaths({{L"c:\\apps\\current\\tool.exe", L"tool.exe"}},
+        [](const std::wstring&) { return std::wstring(L"c:\\apps\\v2\\tool-2.0.exe"); });
+    EXPECT_EQ(policy.size(), 1u);
+    EXPECT_EQ(policy.count(L"c:\\apps\\v2\\tool-2.0.exe"), 0u);
+}
+
+TEST(BuildPathMatchSetsTest, UnresolvedRealPathKeepsTheRegisteredPathOnly) {
+    const auto sets = BuildPathMatchSets({{L"c:\\apps\\tool.exe", L"tool.exe"}},
+        [](const std::wstring&) { return std::wstring(); });
+    EXPECT_EQ(sets.paths, (std::set<std::wstring>{L"c:\\apps\\tool.exe"}));
+    EXPECT_TRUE(sets.aliasFileNames.empty());
+    const auto noResolver = BuildPathMatchSets({{L"c:\\apps\\tool.exe", L"tool.exe"}}, nullptr);
+    EXPECT_EQ(noResolver.paths, sets.paths);
+}
+
+TEST(BuildPathMatchSetsTest, RealNameOfAnotherRegisteredTargetIsNotAnAlias) {
+    const auto sets = BuildPathMatchSets(
+        {{L"c:\\a\\one.exe", L"one.exe"}, {L"c:\\b\\two.exe", L"two.exe"}},
+        [](const std::wstring& p) {
+            return (p == L"c:\\a\\one.exe") ? std::wstring(L"c:\\c\\two.exe") : std::wstring();
+        });
+    EXPECT_EQ(sets.paths.count(L"c:\\c\\two.exe"), 1u);
+    EXPECT_TRUE(sets.aliasFileNames.empty());
+}
+
+TEST(BuildPathMatchSetsTest, EmptyEntriesAreSkipped) {
+    const auto sets = BuildPathMatchSets({{L"", L"tool.exe"}, {L"c:\\apps\\tool.exe", L""}},
+        [](const std::wstring&) { return std::wstring(L"c:\\x\\y.exe"); });
+    EXPECT_TRUE(sets.paths.empty());
+    EXPECT_TRUE(sets.fileNames.empty());
+    EXPECT_TRUE(sets.aliasFileNames.empty());
+}

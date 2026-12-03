@@ -599,8 +599,16 @@ private:
 
     // Target process sets (all protected by targetCs_)
     std::set<std::wstring> targetNameSet_;       // lowercase exe names (name-only targets)
-    std::set<std::wstring> targetPathSet_;       // GetFinalPathNameByHandleW-normalized full paths
-    std::set<std::wstring> pathTargetFileNames_; // exe name part of each targetPathSet_ entry (pre-filter)
+    // Path targets (engine_logic::BuildPathMatchSets). RefreshTargetSet puts in the registered paths
+    // and names only (it opens no file: it runs before the Service reports RUNNING);
+    // ApplyProactivePolicies adds the real paths it resolves (before every InitialScan).
+    std::set<std::wstring> targetPathSet_;       // GetFinalPathNameByHandleW-normalized full paths:
+                                                 // registered paths and their real paths
+    std::set<std::wstring> pathTargetFileNames_; // the registered paths' exe names (pre-filter and the
+                                                 // file name fallback)
+    std::set<std::wstring> pathTargetAliasNames_; // real paths' exe names that differ from the
+                                                  // registered ones (the scans' pre-filter only)
+    size_t                 pathTargetCount_ = 0; // path targets configured (for the logs)
     std::atomic<bool>      hasPathTargets_;      // lock-free: true when targetPathSet_ non-empty
     // Paths of the path targets that may get registry policies (each registered path and its real
     // path through junctions and symbolic links, when the real file has the same name), each with

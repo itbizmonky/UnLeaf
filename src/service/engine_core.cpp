@@ -414,7 +414,7 @@ void EngineCore::Start() {
 
     wchar_t startBuf[128];
     swprintf_s(startBuf, L"EngineCore started: %zu name + %zu path targets, %s mode, Event-Driven, SafetyNet=10s",
-               targetNameSet_.size(), targetPathSet_.size(),
+               targetNameSet_.size(), pathTargetCount_,
                (operationMode_ == OperationMode::NORMAL ? L"NORMAL" : L"DEGRADED_ETW"));
     LOG_DEBUG(startBuf);
 }
@@ -1292,7 +1292,7 @@ bool EngineCore::HandleConfigChange() {
 
     wchar_t cfgBuf[96];
     swprintf_s(cfgBuf, L"[CONFIG] Reloaded: %zu name + %zu path targets",
-               targetNameSet_.size(), targetPathSet_.size());
+               targetNameSet_.size(), pathTargetCount_);
     LOG_DEBUG(cfgBuf);
 
     // Remove tracked processes that are no longer targets
@@ -3093,14 +3093,21 @@ void EngineCore::InitialScanForDegradedMode() {
     std::set<std::wstring> localNameTargets;
     std::set<std::wstring> localPathTargets;
     std::set<std::wstring> localPathFileNames;
+    std::set<std::wstring> localPathAliasNames;
     bool pathTargetsActive = false;
     {
         CSLockGuard lock(targetCs_);
-        localNameTargets   = targetNameSet_;
-        localPathTargets   = targetPathSet_;
-        localPathFileNames = pathTargetFileNames_;
-        pathTargetsActive  = !localPathTargets.empty();
+        localNameTargets    = targetNameSet_;
+        localPathTargets    = targetPathSet_;
+        localPathFileNames  = pathTargetFileNames_;
+        localPathAliasNames = pathTargetAliasNames_;
+        pathTargetsActive   = !localPathTargets.empty();
     }
+    // Pre-filter of the path check: a registered file name, or the name of a real file a registered
+    // link points to (the exact path match below decides)
+    auto maybePathTarget = [&](const std::wstring& lowerName) {
+        return localPathFileNames.count(lowerName) > 0 || localPathAliasNames.count(lowerName) > 0;
+    };
 
     PROCESSENTRY32W pe32;
     pe32.dwSize = sizeof(PROCESSENTRY32W);
@@ -3126,7 +3133,7 @@ void EngineCore::InitialScanForDegradedMode() {
             }
 
             // Path-based check
-            if (pathTargetsActive && localPathFileNames.count(lowerName) > 0) {
+            if (pathTargetsActive && maybePathTarget(lowerName)) {
                 DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
                 HANDLE hProc = OpenProcess(access, FALSE, pid);
                 if (hProc) {
@@ -3204,14 +3211,21 @@ void EngineCore::InitialScan() {
     std::set<std::wstring> localNameTargets;
     std::set<std::wstring> localPathTargets;
     std::set<std::wstring> localPathFileNames;
+    std::set<std::wstring> localPathAliasNames;
     bool pathTargetsActive = false;
     {
         CSLockGuard lock(targetCs_);
-        localNameTargets   = targetNameSet_;
-        localPathTargets   = targetPathSet_;
-        localPathFileNames = pathTargetFileNames_;
-        pathTargetsActive  = !localPathTargets.empty();
+        localNameTargets    = targetNameSet_;
+        localPathTargets    = targetPathSet_;
+        localPathFileNames  = pathTargetFileNames_;
+        localPathAliasNames = pathTargetAliasNames_;
+        pathTargetsActive   = !localPathTargets.empty();
     }
+    // Pre-filter of the path check: a registered file name, or the name of a real file a registered
+    // link points to (the exact path match below decides)
+    auto maybePathTarget = [&](const std::wstring& lowerName) {
+        return localPathFileNames.count(lowerName) > 0 || localPathAliasNames.count(lowerName) > 0;
+    };
     PERF_ONLY(perf::ScanMark(perf::kScanPrep);)
 
     // Phase A: name-based scan (unchanged behavior)
@@ -3245,7 +3259,7 @@ void EngineCore::InitialScan() {
             // Skip processes already matched by name
             if (localNameTargets.count(FoldCase(info.name))) continue;
             // Pre-filter: skip if exe name not in any path target
-            if (localPathFileNames.count(FoldCase(info.name)) == 0) continue;
+            if (!maybePathTarget(FoldCase(info.name))) continue;
 
             // Open with full permissions needed for optimization
             DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
@@ -3874,10 +3888,14 @@ void EngineCore::RefreshTargetSet() {
     }
 
     // Update sets under lock
+    // The registered paths and names only: the real paths are added by ApplyProactivePolicies (this
+    // runs in Initialize, before the Service reports RUNNING, and opens no file)
     CSLockGuard lock(targetCs_);
     targetNameSet_.clear();
     targetPathSet_.clear();
     pathTargetFileNames_.clear();
+    pathTargetAliasNames_.clear();
+    pathTargetCount_ = pathEntries.size();
 
     for (auto& name : nameEntries) {
         targetNameSet_.insert(std::move(name));
@@ -3958,9 +3976,22 @@ void EngineCore::ApplyProactivePolicies() {
     for (const auto& entry : policyPaths) {
         desiredPaths.insert(entry.first);
     }
+    // The match sets for tracking: the same registered paths and real paths, a real path of a link to
+    // a differently named file included (tracked and enforced, never written to the registry). Set
+    // here, after the Service reports RUNNING, with the real paths already resolved above (one open
+    // per registered file), and before the InitialScan that follows every call.
+    engine_logic::PathMatchSets matchSets = engine_logic::BuildPathMatchSets(
+        registeredPaths, [&realPaths](const std::wstring& registered) {
+            const auto it = realPaths.find(registered);
+            return (it != realPaths.end()) ? it->second : std::wstring();
+        });
     {
         CSLockGuard lock(targetCs_);
         policyPaths_ = std::move(policyPaths);
+        targetPathSet_ = std::move(matchSets.paths);
+        pathTargetFileNames_ = std::move(matchSets.fileNames);
+        pathTargetAliasNames_ = std::move(matchSets.aliasFileNames);
+        hasPathTargets_.store(!targetPathSet_.empty(), std::memory_order_release);
     }
 
     // Reconcile: remove policies no longer in config

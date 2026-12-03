@@ -211,6 +211,24 @@ std::map<std::wstring, std::wstring> BuildPolicyPaths(
     const std::vector<RegisteredPath>& registered,
     const std::function<std::wstring(const std::wstring&)>& resolveRealPath);
 
+// The sets that decide which processes are path targets (tracking and enforcement only; what is
+// written to the registry is BuildPolicyPaths).
+struct PathMatchSets {
+    std::set<std::wstring> paths;           // exact match: the registered paths and their real paths
+    std::set<std::wstring> fileNames;       // the registered paths' file names (file name fallback and
+                                            // the scans' pre-filter)
+    std::set<std::wstring> aliasFileNames;  // the real paths' file names that are not in fileNames (a
+                                            // link to a differently named file): the scans' pre-filter
+                                            // only, never the file name fallback
+};
+
+// Built from the same inputs as BuildPolicyPaths: every real path is matched (also one of a link to a
+// differently named file, which BuildPolicyPaths leaves out), so that the real file started on its own
+// is tracked. `resolveRealPath` returns an empty string when the real path is not known (the file does
+// not exist, or it could not be opened). Empty entries are skipped.
+PathMatchSets BuildPathMatchSets(const std::vector<RegisteredPath>& registered,
+                                 const std::function<std::wstring(const std::wstring&)>& resolveRealPath);
+
 // What a detected or tracked process may write to the registry (IFEO and PowerThrottling).
 enum class RegistryPolicyAction {
     None,            // not a configured target (a child that is not a target, or a process that
