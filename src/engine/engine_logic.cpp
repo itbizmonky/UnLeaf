@@ -276,6 +276,36 @@ ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes) {
     return index;
 }
 
+Lineage ExtendLineage(const Lineage& base, const ImageIdentity& self) {
+    if (base && base->count(self) > 0) return base;
+    auto out = base ? std::make_shared<std::set<ImageIdentity>>(*base)
+                    : std::make_shared<std::set<ImageIdentity>>();
+    out->insert(self);
+    return out;
+}
+
+Lineage MergeLineage(const Lineage& a, const Lineage& b) {
+    if (!b || a == b) return a;
+    if (!a) return b;
+    if (std::includes(a->begin(), a->end(), b->begin(), b->end())) return a;
+    if (std::includes(b->begin(), b->end(), a->begin(), a->end())) return b;
+    auto out = std::make_shared<std::set<ImageIdentity>>(*a);
+    out->insert(b->begin(), b->end());
+    return out;
+}
+
+bool ImageMatchesTargets(const ImageIdentity& image, const TargetMatchSets& targets) {
+    return targets.names.count(image.name) > 0 ||
+           (!image.path.empty() && targets.paths.count(image.path) > 0) ||
+           targets.pathFileNames.count(image.name) > 0;
+}
+
+bool LineageMatchesTargets(const Lineage& lineage, const TargetMatchSets& targets) {
+    return lineage && std::any_of(lineage->begin(), lineage->end(), [&](const ImageIdentity& image) {
+        return ImageMatchesTargets(image, targets);
+    });
+}
+
 std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid) {
     std::vector<uint32_t> out;
     std::unordered_set<uint32_t> visited{ rootPid };

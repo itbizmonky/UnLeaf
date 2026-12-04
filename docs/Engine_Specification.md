@@ -478,9 +478,10 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **プロセス終了の処理を後回しにしない**: `WaitForMultipleObjects` は番号の小さい通知を先に返すので、強制の要求 (3) が続く間 (512 件を超えた残りでも、処理中に入った新しい要求でも)、プロセス終了の通知 (4) は選ばれない。そこで、強制の要求で起きた回は、残件の有無にかかわらず `ProcessEnforcementQueue()` の後に `hWakeupEvent_` を 0 待ちで確かめ、立っていれば `ProcessPendingRemovals()` (256 件まで。残りがあれば自分で通知し直す) も同じ回に行う。待機時の起床は増えない。この 0 待ちは起床ではないので、`wakeupProcessExit_` は数えない (主待機が `WAIT_PROCESS_EXIT` を返したときだけ数える)。
   - **削除した親の子**: 同じ回に親の終了を処理すると、親より先に受け付けた子の起動の要求が、親の削除の後に処理されることがある (以前は、両方の通知が立てば強制の要求が先だった)。子の要求の処理は親が追跡中かで子として追跡するかを決めるので、次の 2 つで、受け付けた時点の親子関係を保つ。
     - コールバックで親が追跡中だった要求は、その結果 (`parentTracked`) と、その時点の対象の世代 (`targetGeneration_`) を要求に持たせ、処理の時点で親が削除されていても子として追跡する。設定の読み込みは、照合の集合 (名前の対象・登録パスと実体のパス・登録パスのファイル名・それと違う実体のファイル名。`engine_logic::TargetMatchSets`) が読み込みの前後で変わったときだけ、対象でなくなったプロセスの追跡を解除した (`CleanupRemovedTargets()`) 後に、`trackedCs_` の下で世代を進める。そのときは、読み込みの前の世代の `parentTracked` は数えない (設定から外した親の子は、新しい設定で判断する)。集合が変わらない読み込み (ログの設定や Manager のウィンドウの位置の保存、INI の更新時刻だけの変化) では世代を進めない。コールバックは、追跡中の親と世代を `trackedCs_` の下で組で読む (`IsTrackedParent(parentPid, &generation)`)。追跡の解除そのものは今までどおり `trackedCs_` の外で行い (`RemoveTrackedProcess` はコールバックの完了を待つ)、解除の途中で読まれた古い世代の組は、処理の時点の世代の比較で数えない。
-    - `ProcessPendingRemovals()` は、削除の前に `queueCs_` の下で、キューにある起動の要求が親として指すか (`PendingStarts::ContainsChildOf`) と、最後に振った番号 (`enqueueSeq_`) を読む。追跡中だった親を削除したときは、その番号を `removedParents_` (`engine_logic::RemovedParents`。制御スレッドだけ) に残し、番号がそれ以下の要求 (削除の前に受け付けた子。親の処理待ちの間に受け付けた子も) は、子として追跡する。削除の後に受け付けた要求 (上限で外した親がまだ起動する子や、PID の再利用) は子にしない。その親を指す要求がキューになくなれば、記録は消える。照合の集合が変わった設定の読み込みでもすべて消す (新しい設定で判断する)。
+    - `ProcessPendingRemovals()` は、削除の前に `queueCs_` の下で、キューにある起動の要求が親として指すか (`PendingStarts::ContainsChildOf`) と、最後に振った番号 (`enqueueSeq_`) を読む。追跡中だった親を削除したときは、その番号と親の系譜 (§9.4) を `removedParents_` (`engine_logic::RemovedParents`。制御スレッドだけ) に残し、番号がそれ以下の要求 (削除の前に受け付けた子。親の処理待ちの間に受け付けた子も) は、子として追跡する。削除の後に受け付けた要求 (上限で外した親がまだ起動する子や、PID の再利用) は子にしない。その親を指す要求がキューになくなれば、記録は消える。照合の集合が変わった設定の読み込みでもすべて消す (新しい設定で判断する)。
     - どちらも、終了と上限による削除の前に処理した場合と同じ結果になる (`engine_logic::IsChildOfTrackedParent`)。主待機の終了の処理でも同じ。
-    - 集合が変わらない読み込みでも `CleanupRemovedTargets()` は今までどおり行う。それが外したプロセス (親が終わった子など) を親とする、キューにある子の要求は、同じ世代の `parentTracked` や削除の記録で子として扱われることがある。どれも対象から外したのではない親で、読み込みの前に処理していれば子として追跡したもの。
+    - 集合が変わらない読み込みでも `CleanupRemovedTargets()` は今までどおり行うが、系譜で判定する (§9.4) ので、何も外さない。
+    - 子として追跡するプロセスの系譜の元 (§9.4) も、子とした根拠と同じ条件で選ぶ (`engine_logic::ChildAncestorLineage`): コールバックで写した親の系譜 (`req.parentLineage`) は同じ世代のときだけ、削除した親の記録の系譜は記録が要求を含む (`Covers`) ときだけ使い、両方なら合わせる。どちらもなければ、今追跡中の親の系譜。
     - **残る制限**: 照合の集合が変わった読み込みの後は、その前に読んだ「親は追跡中」(古い世代) と、その前の削除の記録は、要求の処理の時点で数えない。子の要求は、処理の時点で親が追跡されておらず、コールバックでの観測も今の世代のものでなく、その要求の番号を含む削除の記録も残っていなければ、子にしない (取りこぼす側。誤って子にはしない)。親の観測から子の要求の処理までの間 (キューに入れる前でも、キューで待つ間でも) に照合の集合が変わる読み込みがあり、処理の前に親が削除されると、こうなりうる。親の削除が読み込みより前なら、記録は読み込みで消える。読み込みより後でも、親の削除がその要求の受け付けより前なら、記録はその要求を含まない。
 - `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
@@ -1218,7 +1219,8 @@ configChangePending_ = HandleConfigChange()
   │   LOG_DEBUG "[CONFIG] Reloaded: N name + M path targets" (変わらなければ " (targets unchanged)")
   │     │
   │     ▼
-  │   CleanupRemovedTargets() (不要プロセスの追跡解除。集合が変わらなくても行う)
+  │   CleanupRemovedTargets() (系譜で判定し、対象でなくなったプロセスの追跡を解除。§9.4。
+  │                            集合が変わらなければ何も外れない)
   │   targetsChanged のときだけ: targetGeneration_++ (trackedCs_ の下)、removedParents_.Clear()
   │     (キューにある子の要求は新しい設定で判断。§4.3.1)
   │     │
@@ -1229,30 +1231,50 @@ configChangePending_ = HandleConfigChange()
   │   InitialScan() (新ターゲットのスキャン)
 ```
 
-### 9.4 CleanupRemovedTargets
+### 9.4 CleanupRemovedTargets (系譜による判定)
 
-設定リロード後、ターゲットリストから削除されたプロセスの追跡を解除する。
+設定の読み込みのたびに、対象でなくなったプロセスの追跡を解除する。判定は、親が今追跡の表にあるかではなく、**追跡した理由 (系譜) が今の設定の対象に当たるか**で行う (未リリース)。
+
+**系譜** (`TrackedProcess::lineage`、`engine_logic::Lineage`): 追跡中のプロセスごとに、自身と、追跡の時点の祖先の (畳んだ名前, 正規化したパス。未解決なら空) の集合 (`ImageIdentity`)。
+
+- 登録 (`ApplyOptimizationWithHandle`) のときに `trackedCs_` の外で作り (`ExtendLineage(祖先の集合, 本人)`)、挿入と一緒に表に入れる。親と子で同じ集合を共有し、本人がすでに入っていれば親の集合をそのまま使う (同じ実行ファイルが繰り返し起動しても増えない)。
+- 登録の後に変わるのは、Safety Net が未解決だったパスを解決したときだけ: 本人の (名前, 解決したパス) を足す (`trackedCs_` の下で差し替える)。以後に起動した子は、それを継ぐ。ほかのプロセスは足さない (走査で PID を再利用した別の対象が親に見えても、入らない)。
+- 祖先の集合: ETW の子は §4.3.1 (`ChildAncestorLineage`)。縮退モードの走査の子は、今追跡中の親の系譜。全スキャンの子孫とルートは §12.10 (`ScanAncestorLineages`。子孫には、そのスキャンで登録したルートの今の系譜と (名前, パス) も足す)。30 秒の控えの走査 (`TryApplyIfMissedTarget`) は、一覧の親が追跡中ならその系譜。ETW のルート (名前・パス・ファイル名の救済) は空。
+- 削除した親の記録 (`removedParents_`) は、その親の系譜も持ち、記録と一緒に消える。
 
 ```
 CleanupRemovedTargets()
   │
-  ├── targetSet_ のローカルコピーを取得
+  ├── targets = CopyTargetMatchSets() (照合の集合の写し。targetCs_)
   │
   ├── CSLockGuard(trackedCs_)
-  │   ├── First pass: 有効なルート PID を収集
-  │   │   ルートプロセスかつ targetSet_ に存在 → validRootPids
-  │   │
-  │   └── Second pass: 削除対象を特定
-  │       ├── 子プロセス:
-  │       │   親が trackedProcesses_ に存在しない AND 自身がターゲット名でない → remove
-  │       └── ルートプロセス:
-  │           targetSet_ に存在しない → remove
+  │   └── 各追跡中プロセス: 次のどちらにも当たらなければ remove
+  │       ├── LineageMatchesTargets(lineage, targets)  (系譜のどれか)
+  │       └── ImageMatchesTargets({名前, 今の fullPath}, targets)
+  │           (本人の今の姿。追跡の後に Safety Net で解決したパスも使う)
   │
-  └── 各 remove 対象: RemoveTrackedProcess(pid)
-      → タイマーキャンセル、Wait 解除、メモリ解放
+  └── 各 remove 対象: RemoveTrackedProcess(pid) (trackedCs_ の外)
+      LOG_DEBUG "Removed N tracked processes (targets changed)"
 ```
 
-**重要**: 子プロセスは親の存在と自身のターゲット名の両方でフィルタされる。例えば chrome.exe をターゲットから外しても、子プロセスの chrome.exe は自身がターゲット名に一致するため残る。
+**当たるとする条件** (`engine_logic::ImageMatchesTargets`): 名前が名前の対象にある、パスが登録パス (またはその実体のパス) にある、名前が登録パスのファイル名 (`pathFileNames`) にある、のどれか。3 つ目は、ファイル名で追跡する経路に合わせる: ETW の `TryApplyByPath` のファイル名の救済 (パスが取れた場合) と、30 秒の控え `TryApplyIfMissedTarget` (パスに関係なく、ファイル名の候補を追跡する)。そのため、パスが空でも名前が `pathFileNames` にあれば残す。登録パスと違う実体のファイル名 (`pathAliasNames`) は、どちらの経路も使わないので使わない (パスの完全一致だけ)。ルートと子の区別、親の有無は見ない。
+
+どのプロセスも、系譜か本人のどれかが当たったので追跡されている。そのため、照合の集合が変わらない読み込み (ログの設定や Manager のウィンドウの位置の保存) では何も外れない。
+
+**動き**:
+- 対象を外すと、その系統の子孫は、親が先に終了していても同じ回に外れる。
+- 対象の子で自身も対象のものは、親の対象を外しても残る。親の対象が残っていれば、子の対象を外しても残る。
+- 名前の対象を外しても、同じファイル名のパスの対象があれば、追跡中の同名のプロセスは残る (新しく起動した同名のプロセスもファイル名の救済で追跡される)。
+- 親が終了した子は、その系統の対象が設定にある間は残る (終了すれば終了の通知で外れる)。
+
+以前は、子は親が表になく自身の名前が対象でなければ外し、ルートはパスの対象があればパスの完全一致だけで判定していた。そのため、対象を変えない読み込みでも、次のプロセスが外れた。
+- 親が終了した子 (自身は対象でない): どの走査も拾い直さないので、以後 EcoQoS が外れなかった。
+- ファイル名の救済で追跡したルート: 20 秒の全スキャンはパスの完全一致なので拾い直さない。30 秒の控えの走査 (追跡中のプロセスがあるときだけ動く) はファイル名で拾い直しうるが、その走査が届くまでは EcoQoS が外れない (実測では、読み込みの後 15 秒の間、付けた EcoQoS が外れなかった)。
+- パスの対象があるときの名前の対象のルート: 毎回外れて、直後の全スキャンで追跡し直していた (フェーズと違反の回数が消える)。
+
+**残る制限**:
+- 系譜は登録の時点の記録なので、次の場合は子孫が外れる。(a) 追跡の後に祖先を対象に加え、子孫自身の対象を外した。(b) 子孫に渡した祖先の系譜に、祖先の解決済みのパスが入っていなかった (渡した後に Safety Net が解決した。ETW の子がコールバックで写した系譜だけを使う場合、写した後の解決は入らない。削除した親の記録も使う場合は、記録の時点の系譜が入る。§4.3.1) うえで、名前の指定を外して、ファイル名の違う別名のリンクの指定だけを残した。どちらも、同じ読み込みの `InitialScan()` が対象のルートから子孫まで辿れれば、祖先の系譜つきで追跡し直す。祖先や途中の親が終了していると辿れない。
+- 走査の親子の関係は親の PID だけで判断する (以前と同じ)。終了した対象の PID を別の対象が引き継ぐと、残った子はその対象の子に見え、走査で追跡し直すことがある。追跡済みのプロセスの系譜は走査で変えないので、その対象が終了していれば、元の対象を外したときに外れる。
 
 ### 9.5 JSON マイグレーション
 
@@ -1858,6 +1880,8 @@ ApplyOptimization(pid, name, isChild, parentPid)
   │   ├── phase = AGGRESSIVE
   │   ├── violationCount = 0
   │   ├── processHandle = ScopedHandle(hProcess)
+  │   ├── lineage = ExtendLineage(ancestors, {名前, resolvedPath}) (系譜。§9.4。以後は、Safety Net が
+  │   │   パスを解決したときに本人の (名前, パス) を足した集合へ差し替えるだけ)
   │   └── needsPolicyRetry = resolvedPath.empty()
   │       (true = ETW コールバック時点で QueryFullProcessImageNameW 失敗、SafetyNet でリトライ)
   │
@@ -1989,7 +2013,9 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   │     earlyParent = !targetName && parentPending && !parentTracked && !pathTargets
   │
   └── decision.enqueue → EnqueueRequest(ETW_PROCESS_START, pid, parentPid, imageName, imagePath,
-                                        earlyParent, parentTracked, targetGeneration)
+                                        earlyParent, parentTracked, targetGeneration,
+                                        parentLineage)
+                  ※ parentLineage: 追跡中の親の系譜 (世代と同じ trackedCs_ の保持で写す。§9.4)
                   ※ ApplyOptimization は呼ばない
                   ※ ETW コールバックスレッドでブロッキング OS 呼び出しを行わない設計
                   ※ 今回足した `[TRACK] Early child:` は制御スレッドで出す。コールバックから同期で
@@ -2002,7 +2028,8 @@ DispatchEnforcementRequest(ETW_PROCESS_START) [EngineControlLoop 上で実行]
   ├── IsChildOfTrackedParent(IsTrackedParent(req.parentPid), req.parentTracked,
   │                          req.targetGeneration == targetGeneration_,
   │                          removedParents_.Covers(req.parentPid, req.queueSeq))
-  │     → ApplyOptimization(isChild=true, parentPid)  (親の削除の後でも、削除の前に受け付けた子。§4.3.1)
+  │     → ApplyOptimization(isChild=true, parentPid, 祖先 = ChildAncestorLineage(...))
+  │       (親の削除の後でも、削除の前に受け付けた子。祖先の系譜は子とした根拠から選ぶ。§4.3.1)
   │     req.earlyParent で、この処理で新しく追跡に加えたら (前後の IsTracked)
   │       → LOG_DEBUG "[TRACK] Early child: <name> (PID: <pid>) parent=<ppid>"
   ├── IsTargetName(req.imageName)   → ApplyOptimization(isChild=false, parentPid=0)
@@ -2021,7 +2048,7 @@ DispatchEnforcementRequest(ETW_PROCESS_START) [EngineControlLoop 上で実行]
 - **残る制限**:
   - 親が処理の前に終了した (`OpenProcess` に失敗した) 場合は、子も追跡されない。親が名前の対象のルートで、子が対象の名前でもなければ、周期スキャンの起点もないので救えない (以前と同じ)。
   - 親または子の起動の要求が HARD_LIMIT (8,192) で受け入れられなかった場合は、ETW では追跡できない (今の定数では HARD と TOTAL が同じなので、最古の CRITICAL の eviction には入らない)。
-  - ETW のセッションが以前の設定 (CPU ごとのバッファ) に戻った場合、子のイベントが親のイベントより先に届くと、親子関係だけで追跡する子 (子自身は名前の対象でもパスの対象でもない) は ETW では追跡されない。パスの対象がなければ、その時点では親は処理待ちでも追跡中でもないので、子の要求はキューに入らない。パスの対象があれば子の要求は入るが、親より先に処理されるので親子関係を確かめられず、子自身のパスの照合だけになる。子自身が名前の対象なら、親と関係なく追跡される。名前で指定した対象のルートが生きていれば、周期スキャンがその子孫として拾う。パスで指定した対象 (すでに追跡中) だけが起点の場合は、周期スキャンが追跡中のパスの対象を飛ばし、Safety Net の走査も対象の名前・パスでない子を見ないので、子は追跡されないまま残りうる (以前と同じ)。
+  - ETW のセッションが以前の設定 (CPU ごとのバッファ) に戻った場合、子のイベントが親のイベントより先に届くと、親子関係だけで追跡する子 (子自身は名前の対象でもパスの対象でもない) は ETW では追跡されない。パスの対象がなければ、その時点では親は処理待ちでも追跡中でもないので、子の要求はキューに入らない。パスの対象があれば子の要求は入るが、親より先に処理されるので親子関係を確かめられず、子自身のパスの照合だけになる。子自身が名前の対象なら、親と関係なく追跡される。名前で指定した対象のルートや、保存したパスが登録パスに完全一致する追跡中のルートが生きていれば、周期スキャンがその子孫として拾う (§12.10。以前は追跡中のパスの対象を飛ばしていた)。ファイル名の救済だけで追跡したルート (保存したパスが登録パスと違う) だけが起点の場合は、周期スキャンの起点にならず、Safety Net の走査も対象の名前・パスでない子を見ないので、子は追跡されないまま残りうる (以前と同じ)。
   - ETW が止まっている間 (DEGRADED_ETW) は縮退時のスキャンで追跡する。再起動の後、復帰を確かめている間は DEGRADED_ETW のままでも、届いた起動のイベントを処理するので、この仕組みも働く。
 
 **設計変更理由 (v1.1.4)**: `AssignProcessToJobObject` 等の OS 呼び出しが ETW コールバックスレッド上でブロックすると、`consumerThread_.join()` が `EngineControlLoop` を無期限停止させる。ETW コールバックは即時リターンを保証するため、重処理はすべてキュー経由で `EngineControlLoop` に委譲する。
@@ -2225,7 +2252,7 @@ InitialScan()
   ├── Phase 1: 全プロセスマップ構築
   │   ProcessMap: PID → { name, parentPid }
   │
-  ├── Phase 2: ターゲット検出 + 子孫プロセスの再帰収集
+  ├── Phase 2: ルートを集め、子孫を収集し、系譜を求めてから登録する (未リリース)
   │   │
   │   ├── collectDescendants(rootPid, out):
   │   │   最初のルートのときに、processMap から親 → 子の索引を一度だけ作る
@@ -2235,12 +2262,30 @@ InitialScan()
   │   │   循環ガード: 呼び出し (ルート) ごとの visited 集合 (ルート自身を含む) に
   │   │   登録済みの PID は収集・たどらない
   │   │
-  │   └── 各ターゲットプロセス:
-  │       ├── ApplyOptimizationFromScan(pid, name, isChild=false)
-  │       └── 子孫プロセスを収集:
-  │           └── ApplyOptimizationFromScan(childPid, childName, isChild=true, rootPid)
-  │           (ApplyOptimizationFromScan: ApplyOptimization と同じ。新しく追跡に加えたら
-  │            LOG_DEBUG "[SCAN] Picked up: ..."。§12.7)
+  │   ├── 1. ルートを集める (この段階では何も登録しない)
+  │   │   ├── 名前のルート: 名前が名前の対象
+  │   │   └── パスのルート (パスの対象があるとき): 名前が登録パスのファイル名か実体のファイル名で、
+  │   │       名前の対象でなく、クリティカルでない。追跡中なら保存済みのパスで、未追跡なら
+  │   │       OpenProcess と ResolveProcessPath で、登録パスに完全一致するもの
+  │   │       (未追跡のハンドルは登録に引き継ぐ。追跡中のパスのルートも子孫を辿る)
+  │   ├── 2. 各ルートの子孫を収集 (collectDescendants)。追跡していないものがなければ
+  │   │      ここで終わる (ふだんの周期スキャン)
+  │   ├── 3. 系譜の元 (engine_logic::ScanAncestorLineages): 各ルートから辿り、経路の途中の
+  │   │      プロセスすべて (ルートでなくても) の分を子孫に引き継ぐ。各プロセスの分は、
+  │   │      追跡中なら系譜と (名前, 保存パス)、未追跡なら (名前, 解決したパス。なければ空)。
+  │   │      未追跡の名前のルートは、名前がパスの対象のファイル名か実体のファイル名でもあれば、
+  │   │      1. でパスを解決しておく (入れ子のルートのどれから先に子孫を登録しても届くように)。
+  │   │      複数のルートから届けば合わせる。ルートの順序や、ルートを登録できたか
+  │   │      (OpenProcess の失敗など) に依らない
+  │   └── 4. 登録: 名前のルートとその子孫、次にパスのルートとその子孫。未追跡のものを
+  │       ├── ApplyOptimizationFromScan(pid, name, isChild=false, 0, 祖先)
+  │       └── ApplyOptimizationFromScan(childPid, childName, isChild=true, rootPid,
+  │                                     祖先 ∪ ルートの今の系譜と (名前, 保存パス))
+  │           (ルートの今の分: 3. でパスを取らなかった名前のルートが、登録で解決したパスも
+  │            子孫に渡すため。入れ子のルートの実体パスは 3. で渡る)
+  │       (ApplyOptimizationFromScan: ApplyOptimization と同じ。新しく追跡に加えたら
+  │        LOG_DEBUG "[SCAN] Picked up: ..."。§12.7)
+  │       追跡済みのプロセスの系譜は変えない (PID を再利用した別の対象が親に見えても、入らない)
 ```
 
 **プロセスの一覧の取得 (`process_list.cpp`、未リリース)**:
@@ -2405,7 +2450,12 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `ReadProcessStart` | `ProcessStartReads(Name&&, Pending&&, TrackedWithGeneration&&)` (テンプレート) | ETW の起動のコールバックの読みの順: 名前の対象 → 親が処理待ち → 親が追跡中と対象の世代 (組で 1 回に読む)。§4.3.1, §12.7 |
 | `DispatchProcessStart` | `void(Apply&&, Done&&)` (テンプレート) | 起動の要求の処理の順序: 追跡 (`apply`) の後に処理待ちから減らす (`done`)。§12.7 |
 | `BuildPathMatchSets` | `PathMatchSets(const std::vector<RegisteredPath>&, resolveRealPath)` | パス指定の対象の照合の集合: 完全一致のパス (登録パスと実体のパス)、登録パスのファイル名、それと違う実体のファイル名 (スキャンの絞り込みだけ)。§10.5 |
-| `RemovedParents` | クラス (`OnRemoved`・`Covers`・`OnChildDone`・`Clear`・`Size`) | 子の起動の要求がキューにある間に削除した追跡中の親と、削除の時点の最後の番号。番号がそれ以下の要求は子として処理する。その親を指す要求がなくなれば消える。制御スレッドだけ (§4.3.1) |
+| `RemovedParents` | クラス (`OnRemoved`・`Covers`・`LineageOf`・`OnChildDone`・`Clear`・`Size`) | 子の起動の要求がキューにある間に削除した追跡中の親と、削除の時点の最後の番号と親の系譜。番号がそれ以下の要求は子として処理する。その親を指す要求がなくなれば消える。制御スレッドだけ (§4.3.1) |
+| `ImageIdentity`・`Lineage` | 構造体 (名前, パス) と `shared_ptr<const set<ImageIdentity>>` | 追跡中のプロセスの系譜 (自身と追跡の時点の祖先)。登録のときに作り、集合そのものは変えない。Safety Net がパスを解決したときは、本人を足した新しい集合へ差し替える (§9.4) |
+| `ExtendLineage`・`MergeLineage` | `Lineage(const Lineage&, const ImageIdentity&)`・`Lineage(const Lineage&, const Lineage&)` | 系譜に足す・合わせる (すでに含むなら同じ集合を返す) (§9.4) |
+| `ImageMatchesTargets`・`LineageMatchesTargets` | `bool(const ImageIdentity&, const TargetMatchSets&)`・`bool(const Lineage&, const TargetMatchSets&)` | 名前の対象・パス・登録パスのファイル名のどれかに当たるか。設定の読み込みの判定 (§9.4) |
+| `ChildAncestorLineage` | `Lineage(const Lineage&, bool, const Lineage&, bool, const Lineage&)` (inline) | ETW の子の祖先の系譜を、子とした根拠と同じ条件で選ぶ (§4.3.1) |
+| `ScanAncestorLineages` | `unordered_map<uint32_t, Lineage>(const ChildIndex&, const vector<uint32_t>&, Own&&)` (テンプレート) | 全スキャンの子孫ごとの祖先の系譜。経路の途中のプロセスすべての分を引き継ぎ、ルートについて合わせる (§12.10) |
 | `TargetMatchSets` | 構造体 (`names`・`paths`・`pathFileNames`・`pathAliasNames`、`==`・`!=`) | 照合の集合の写し。設定の読み込みの前後で比べ、変わったときだけ世代を進め、削除した親の記録を消す (§4.3.1, §9.3) |
 | `IsChildOfTrackedParent` | `bool(bool, bool, bool, bool) noexcept` | 起動の要求を子として処理するか: 親が今追跡中、コールバックで追跡中だった (照合の集合が変わる設定の読み込みで世代が進んでいなければ)、削除の前に受け付けた (`RemovedParents`) のどれか (§4.3.1, §12.7) |
 | `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
@@ -2431,7 +2481,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 
 | 変数名 | 所属クラス | 保護対象 |
 |--------|-----------|---------|
-| `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_`。`targetGeneration_` (atomic) は、設定の読み込みがこの下で進め、コールバックがこの下で追跡中の親と組で読む (§4.3.1) |
+| `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_`。`targetGeneration_` (atomic) は、設定の読み込みがこの下で進め、コールバックがこの下で追跡中の親と組で読む (§4.3.1)。追跡中のプロセスの系譜 (`lineage`。不変の共有の集合) は、この下で写しを取る (`IsTrackedParent`・`GetTrackedPath`。§9.4) |
 | `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7)。`removedParents_` はロックなし (制御スレッドだけ) |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
@@ -3207,6 +3257,13 @@ IsValidTargetEntry(entry)  ← パス
 - 設定の読み込みは、INI の更新時刻が変わるたびに (ログの設定や Manager のウィンドウの位置の保存だけでも) 対象の世代を進め、削除した親の記録を消していた。そのため、子の起動の要求の処理の前に親の終了と読み込みが重なると (ms の間)、子を追跡しなかった。照合の集合 (`engine_logic::TargetMatchSets`) を読み込みの前後で比べ、変わったときだけ世代を進め記録を消す。DEBUG の `[CONFIG] Reloaded:` に、変わらなかったときは ` (targets unchanged)` を付ける。追跡の判定し直し (`CleanupRemovedTargets()`) とスキャンは今までどおり毎回行う (§4.3.1, §9.3)。
 - コールバックは世代を、追跡中の親とは別に先に読んでいたため、間に読み込みが入ると、追跡中の親を古い世代で持ち、子を追跡しないことがあった。追跡中の親と世代を `trackedCs_` の下で組で読み、世代は追跡の解除の後に `trackedCs_` の下で進める (§4.3.1, §12.7, §14.1)。
 - 残る制限 (照合の集合が変わる読み込みと親の終了が重なったとき) は §4.3.1。
+
+**設定の読み込みで、対象のままのプロセスの追跡が外れる (Engine)**
+
+- 設定の読み込みのたびに (Manager のウィンドウの位置の保存だけでも)、`CleanupRemovedTargets()` が追跡を判定し直し、親が終了した子と、ファイル名の救済で追跡したルートを外していた。親が終了した子はどの走査も拾い直さないので、以後 EcoQoS が外れなかった。ファイル名の救済のルートは、30 秒の控えの走査が届くまで外れなかった (実測。外から付けた EcoQoS が、読み込みの前は 1.7 秒・8 秒で外れ、後は観測した 15 秒の間、付いたまま)。パスの対象があると、名前の対象のルートも毎回外れて追跡し直していた。
+- 各追跡中プロセスに、追跡した理由 (自身と追跡の時点の祖先の名前とパス。系譜) を登録のときに持たせ、読み込みでは系譜か本人の今の姿が今の対象に当たれば残す。対象を変えない読み込みでは何も外れない。対象を外すと、その系統の子孫は親が先に終了していても同じ回に外れる (以前は次の読み込みまで残った) (§9.4)。
+- 全スキャンは、ルートを集めて子孫を辿り、系譜を求めてから登録する (順序やルートの登録の失敗に依らない)。追跡中のパスの対象のルートからも子孫を辿る (§12.10)。ETW の子の系譜は、子とした根拠と同じ条件で選ぶ (§4.3.1, §12.7)。
+- 残る制限は §9.4。
 
 **長さ 257〜260 文字の実体のパスの解決 (Engine)**
 

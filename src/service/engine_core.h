@@ -55,6 +55,7 @@ struct EnforcementRequest {
     std::wstring imagePath;  // ETW_PROCESS_START: full image path
     bool parentTracked = false; // ETW_PROCESS_START: the parent was tracked at the callback
     uint32_t targetGeneration = 0; // ETW_PROCESS_START: EngineCore::targetGeneration_ at the callback
+    engine_logic::Lineage parentLineage; // ETW_PROCESS_START: the parent's, if it was tracked at the callback
     bool earlyParent = false; // ETW_PROCESS_START: queued only because its parent's start request was still
                               // pending (not yet tracked) at the callback (engine_logic::DecideProcessStart)
 #ifdef UNLEAF_PERF_TRACE
@@ -194,6 +195,10 @@ struct TrackedProcess {
     ScopedHandle waitProcessHandle;   // Exit detection handle (SYNCHRONIZE)
     HANDLE waitHandle;                // RegisterWaitForSingleObject handle
     bool isChild;
+    // Why it is tracked: its image and those of the ancestors it was tracked under. Set when it is
+    // tracked; afterwards only its own image with a path resolved later (Safety Net) is added. A config
+    // reload keeps it while one of them matches a target (engine_logic::Lineage). Under trackedCs_.
+    engine_logic::Lineage lineage;
 
     // Phase-based enforcement
     ProcessPhase phase;           // Current monitoring phase
@@ -410,13 +415,16 @@ private:
     // === Process management ===
 
     // Apply optimization to a single process
+    // `ancestors`: the lineage handed on by the processes it is tracked under (a child's; null for a root)
     bool ApplyOptimization(DWORD pid, const std::wstring& name, bool isChild,
-                           DWORD parentPid = 0, const std::wstring& preResolvedPath = L"");
+                           DWORD parentPid = 0, const std::wstring& preResolvedPath = L"",
+                           const engine_logic::Lineage& ancestors = {});
 
     // Inner implementation: receives an already-opened process handle + resolved path
     bool ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name, bool isChild,
                                      DWORD parentPid, ScopedHandle&& scopedHandle,
-                                     const std::wstring& resolvedPath);
+                                     const std::wstring& resolvedPath,
+                                     const engine_logic::Lineage& ancestors = {});
 
     // Update phase for a tracked process
     void UpdatePhase(DWORD pid, ULONGLONG now);
@@ -497,11 +505,13 @@ private:
     void ScanRunningProcessesForMissedTargets(int maxScan);
     // Try to apply optimization for a single process if it matches a target (SafetyNet recovery)
     // Returns true if optimization was applied (new tracking started)
-    bool TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName);
+    // `parentPid`: its parent in the list; when tracked, its lineage is handed on
+    bool TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName, DWORD parentPid = 0);
     // ApplyOptimization from a scan (InitialScan, InitialScanForDegradedMode, TryApplyIfMissedTarget).
     // A process it newly tracks is logged ("[SCAN] Picked up:", DEBUG): one the ETW path did not
     // track first. Returns ApplyOptimization's result.
-    bool ApplyOptimizationFromScan(DWORD pid, const std::wstring& name, bool isChild, DWORD parentPid);
+    bool ApplyOptimizationFromScan(DWORD pid, const std::wstring& name, bool isChild, DWORD parentPid,
+                                   const engine_logic::Lineage& ancestors = {});
 
     // §9.18: Lightweight Toolhelp32 probe used by ETW stall detection.
     // Returns true if at least one running process matches targetNameSet_ /
@@ -518,8 +528,11 @@ private:
     bool CheckLowLatencyEtwSession(ULONGLONG now);
 
     // Check if parent is being tracked. `targetGeneration` (if given): targetGeneration_, read under the
-    // same trackedCs_ hold
-    bool IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration = nullptr) const;
+    // same trackedCs_ hold; `lineage` (if given): the tracked parent's (left as it is when not tracked)
+    bool IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration = nullptr,
+                         engine_logic::Lineage* lineage = nullptr) const;
+    // The stored path (and lineage, if asked) of a tracked process; false when not tracked
+    bool GetTrackedPath(DWORD pid, std::wstring& fullPath, engine_logic::Lineage* lineage = nullptr) const;
     // Check if a process start request of the parent is queued and not yet dispatched (pendingStarts_)
     bool IsPendingStart(DWORD parentPid) const;
 
@@ -545,7 +558,7 @@ private:
     // get the registry policies they lack, as a newly detected process would.
     void ApplyPoliciesToTrackedTargets();
 
-    // Remove tracked processes that are no longer targets
+    // Remove tracked processes whose lineage (and own image) matches no target any more
     void CleanupRemovedTargets();
 
     // A copy of the target match sets (under targetCs_), to tell whether a config reload changed them

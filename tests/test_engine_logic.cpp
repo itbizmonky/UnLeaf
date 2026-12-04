@@ -1546,6 +1546,10 @@ TEST(PendingStartsTest, RemovingAnAbsentChildKeepsTheParentsOtherChild) {
 using engine_logic::IsChildOfTrackedParent;
 using engine_logic::RemovedParents;
 using engine_logic::TargetMatchSets;
+using engine_logic::ImageIdentity;
+using engine_logic::Lineage;
+using engine_logic::ExtendLineage;
+using engine_logic::MergeLineage;
 
 // R4-1: a reload changes the targets only when one of the sets differs
 TEST(TargetMatchSetsTest, EqualOnlyWhenEverySetIsEqual) {
@@ -1592,11 +1596,24 @@ struct ChildModel {
     RemovedParents removed;
     uint64_t seq = 0;
     uint32_t generation = 0;
-    struct Req { uint32_t pid, parent; bool parentTracked; uint64_t seq; uint32_t generation; };
+    struct Req { uint32_t pid, parent; bool parentTracked; uint64_t seq; uint32_t generation; Lineage parentLineage; };
+    // the lineage of each pid as it was last tracked (kept after a removal, as the callback's copy is)
+    std::map<uint32_t, Lineage> lineages;
+    static ImageIdentity Image(uint32_t pid) { return {L"p" + std::to_wstring(pid) + L".exe", L""}; }
+    Lineage Of(uint32_t pid) const {
+        const auto it = lineages.find(pid);
+        return it != lineages.end() ? it->second : Lineage{};
+    }
+    // a root target tracked
+    void TrackRoot(uint32_t pid) {
+        tracked.insert(pid);
+        lineages[pid] = ExtendLineage({}, Image(pid));
+    }
     // the callback: reads the tracked parent, then queues (the parent may be removed in between: `check`)
     Req Queue(uint32_t pid, uint32_t parent, bool parentTrackedAtCheck) {
         starts.Add(pid, parent);
-        return {pid, parent, parentTrackedAtCheck, ++seq, generation};
+        return {pid, parent, parentTrackedAtCheck, ++seq, generation,
+                parentTrackedAtCheck ? Of(parent) : Lineage{}};
     }
     // the callback's reads (engine_logic::ReadProcessStart, as OnProcessStart): `beforeTrackedRead` runs
     // after the callback started, right before the tracked parent is read (a config reload, ...)
@@ -1615,20 +1632,27 @@ struct ChildModel {
     // the callback queues what it read earlier (other steps may run in between)
     Req QueueSeen(uint32_t pid, uint32_t parent, const Seen& seen) {
         starts.Add(pid, parent);
-        return {pid, parent, seen.tracked, ++seq, seen.generation};
+        return {pid, parent, seen.tracked, ++seq, seen.generation, seen.tracked ? Of(parent) : Lineage{}};
     }
     void RemoveTracked(uint32_t pid) {
         const bool childQueued = starts.ContainsChildOf(pid);
         const uint64_t lastSeq = seq;
         const bool wasTracked = childQueued && tracked.count(pid) == 1;
         tracked.erase(pid);
-        if (wasTracked) removed.OnRemoved(pid, true, lastSeq);
+        if (wasTracked) removed.OnRemoved(pid, true, lastSeq, Of(pid));
     }
     // the dispatch: true if tracked as a child
     bool Dispatch(const Req& r) {
-        const bool child = IsChildOfTrackedParent(tracked.count(r.parent) == 1, r.parentTracked,
-                                                  r.generation == generation, removed.Covers(r.parent, r.seq));
-        if (child) tracked.insert(r.pid);
+        const bool parentNow = tracked.count(r.parent) == 1;
+        const bool sameGen = r.generation == generation;
+        const bool covered = removed.Covers(r.parent, r.seq);
+        const bool child = IsChildOfTrackedParent(parentNow, r.parentTracked, sameGen, covered);
+        if (child) {
+            const Lineage ancestors = engine_logic::ChildAncestorLineage(
+                r.parentLineage, sameGen, removed.LineageOf(r.parent), covered, parentNow ? Of(r.parent) : Lineage{});
+            tracked.insert(r.pid);
+            lineages[r.pid] = ExtendLineage(ancestors, Image(r.pid));
+        }
         starts.Remove(r.pid, r.parent);
         removed.OnChildDone(r.parent, starts.ContainsChildOf(r.parent));
         return child;
@@ -1640,6 +1664,14 @@ struct ChildModel {
         if (!targetsChanged) return;
         ++generation;
         removed.Clear();
+    }
+    // the same reload judged by the lineages (CleanupRemovedTargets)
+    void ReloadTargets(const TargetMatchSets& targets, bool targetsChanged = true) {
+        std::set<uint32_t> untracked;
+        for (uint32_t pid : tracked) {
+            if (!engine_logic::LineageMatchesTargets(Of(pid), targets)) untracked.insert(pid);
+        }
+        ConfigReload(untracked, targetsChanged);
     }
 };
 }  // namespace
@@ -1807,6 +1839,213 @@ TEST(RemovedParentsTest, OnRemovedWithoutAQueuedChildChangesNothing) {
     EXPECT_EQ(r.Size(), 1u);
     r.OnChildDone(100, false);
     EXPECT_EQ(r.Size(), 0u);
+}
+
+// The removed parent's lineage comes with the record and goes with it
+TEST(RemovedParentsTest, KeepsTheLineageOfTheRemovedParent) {
+    RemovedParents r;
+    const Lineage parent = ExtendLineage({}, {L"a.exe", L""});
+    r.OnRemoved(100, false, 5, parent);
+    EXPECT_FALSE(r.LineageOf(100));
+    r.OnRemoved(100, true, 5, parent);
+    EXPECT_EQ(r.LineageOf(100), parent);
+    r.OnChildDone(100, false);
+    EXPECT_FALSE(r.LineageOf(100));
+}
+
+// A grandchild queued while its parent (a child) was pending, handled after the child was tracked and
+// exited: it inherits the child's lineage, stays on a reload with the same targets and goes with the
+// last target
+TEST(RemovedParentsTest, GrandchildInheritsTheLineageThroughARemovedChild) {
+    ChildModel m;
+    m.TrackRoot(100);
+    const TargetMatchSets targets{{L"p100.exe"}, {}, {}, {}};
+    const auto child = m.Queue(200, 100, true);
+    const auto grandchild = m.Queue(300, 200, false);
+    m.RemoveTracked(100);
+    EXPECT_TRUE(m.Dispatch(child));
+    m.RemoveTracked(200);
+    EXPECT_TRUE(m.Dispatch(grandchild));
+    m.ReloadTargets(targets, false);
+    EXPECT_EQ(m.tracked, (std::set<uint32_t>{300}));
+    m.ReloadTargets({});
+    EXPECT_TRUE(m.tracked.empty());
+}
+
+// Orphans (the parents exited) stay on any reload while their lineage matches a target, and go on the
+// same reload as it is removed
+TEST(LineageReloadTest, OrphansFollowTheirLineage) {
+    ChildModel m;
+    m.TrackRoot(100);
+    EXPECT_TRUE(m.Dispatch(m.Queue(200, 100, true)));
+    EXPECT_TRUE(m.Dispatch(m.Queue(300, 200, true)));
+    m.RemoveTracked(100);
+    m.RemoveTracked(200);
+    m.ReloadTargets({{L"p100.exe", L"other.exe"}, {}, {}, {}});
+    EXPECT_EQ(m.tracked, (std::set<uint32_t>{300}));
+    m.ReloadTargets({{L"other.exe"}, {}, {}, {}});
+    EXPECT_TRUE(m.tracked.empty());
+}
+
+TEST(LineageTest, ExtendKeepsTheSamePointerForAKnownImage) {
+    const Lineage a = ExtendLineage({}, {L"a.exe", L""});
+    ASSERT_TRUE(a);
+    EXPECT_EQ(a->size(), 1u);
+    const Lineage ab = ExtendLineage(a, {L"b.exe", L"c:\\b.exe"});
+    EXPECT_EQ(ab->size(), 2u);
+    EXPECT_EQ(a->size(), 1u);                                   // the parent's is not changed
+    EXPECT_EQ(ExtendLineage(ab, {L"a.exe", L""}), ab);
+    EXPECT_NE(ExtendLineage(ab, {L"a.exe", L"c:\\a.exe"}), ab);   // the same name, another path
+}
+
+TEST(LineageTest, MergeKeepsASupersetAndJoinsTheRest) {
+    const Lineage a = ExtendLineage({}, {L"a.exe", L""});
+    const Lineage b = ExtendLineage({}, {L"b.exe", L""});
+    const Lineage ab = ExtendLineage(a, {L"b.exe", L""});
+    EXPECT_EQ(MergeLineage(a, {}), a);
+    EXPECT_EQ(MergeLineage({}, b), b);
+    EXPECT_EQ(MergeLineage(ab, a), ab);
+    EXPECT_EQ(MergeLineage(a, ab), ab);
+    EXPECT_EQ(*MergeLineage(a, b), *ab);
+    EXPECT_FALSE(MergeLineage({}, {}));
+}
+
+TEST(LineageTest, MatchesByNamePathOrPathTargetFileName) {
+    const TargetMatchSets t{{L"n.exe"}, {L"c:\\x\\p.exe", L"d:\\real\\r.exe"}, {L"p.exe"}, {L"r.exe"}};
+    using engine_logic::ImageMatchesTargets;
+    EXPECT_TRUE(ImageMatchesTargets({L"n.exe", L""}, t));
+    EXPECT_TRUE(ImageMatchesTargets({L"other.exe", L"c:\\x\\p.exe"}, t));
+    EXPECT_TRUE(ImageMatchesTargets({L"r.exe", L"d:\\real\\r.exe"}, t));
+    EXPECT_TRUE(ImageMatchesTargets({L"p.exe", L"e:\\copy\\p.exe"}, t));   // file name fallback
+    EXPECT_TRUE(ImageMatchesTargets({L"p.exe", L""}, t));                 // the 30 s backup scan
+    EXPECT_FALSE(ImageMatchesTargets({L"r.exe", L"e:\\r.exe"}, t));        // a real name: by path only
+    EXPECT_FALSE(ImageMatchesTargets({L"x.exe", L""}, t));
+    EXPECT_FALSE(engine_logic::LineageMatchesTargets({}, t));
+    const Lineage chain = ExtendLineage(ExtendLineage({}, {L"x.exe", L""}), {L"n.exe", L""});
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(chain, t));
+}
+
+// A (a name target) -> B (a path target) -> C: B and C stay when A is removed. The file name fallback
+// root stays too, and a name root with path targets configured.
+TEST(LineageTest, KeptByAnyOfTheLineage) {
+    const Lineage a = ExtendLineage({}, {L"a.exe", L"c:\\a.exe"});
+    const Lineage ab = ExtendLineage(a, {L"b.exe", L"c:\\b.exe"});
+    const Lineage abc = ExtendLineage(ab, {L"c.exe", L""});
+    const TargetMatchSets bOnly{{}, {L"c:\\b.exe"}, {L"b.exe"}, {}};
+    EXPECT_FALSE(engine_logic::LineageMatchesTargets(a, bOnly));
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(ab, bOnly));
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(abc, bOnly));
+    const Lineage fallback = ExtendLineage({}, {L"b.exe", L"d:\\copy\\b.exe"});
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(fallback, bOnly));
+    const TargetMatchSets both{{L"a.exe"}, {L"c:\\b.exe"}, {L"b.exe"}, {}};
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(a, both));
+}
+
+// Gate2 R1-1 / R1-2: a parent's real path known later (its registration in the scan, or Safety Net)
+// reaches the children tracked after it: taking the name target off and keeping only a link to the same
+// real file with another name (matched by the real path only) keeps them
+TEST(LineageTest, AParentsPathResolvedLaterReachesTheChildrenTrackedAfter) {
+    const TargetMatchSets linkOnly{{}, {L"c:\\link\\alias.exe", L"d:\\real\\real.exe"}, {L"alias.exe"}, {L"real.exe"}};
+    const Lineage beforeResolve = ExtendLineage({}, {L"real.exe", L""});
+    const Lineage childBefore = ExtendLineage(beforeResolve, {L"c.exe", L""});
+    EXPECT_FALSE(engine_logic::LineageMatchesTargets(childBefore, linkOnly));   // the remaining limit
+    const Lineage resolved = ExtendLineage(beforeResolve, {L"real.exe", L"d:\\real\\real.exe"});
+    const Lineage childAfter = ExtendLineage(resolved, {L"c.exe", L""});
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(childAfter, linkOnly));
+    // the scan: the walk's set of an untracked name root, joined with the root as tracked now
+    const Lineage scanChild = ExtendLineage(MergeLineage(beforeResolve, resolved), {L"c.exe", L""});
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(scanChild, linkOnly));
+}
+
+// Gate2 R1-3: a target the backup scan finds under a tracked parent keeps the parent's lineage, so
+// taking its own target off keeps it while the parent's is configured
+TEST(LineageTest, TargetFoundByTheBackupScanKeepsItsTrackedParent) {
+    const Lineage parent = ExtendLineage({}, {L"a.exe", L""});
+    const Lineage found = ExtendLineage(parent, {L"b.exe", L""});
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(found, TargetMatchSets{{L"a.exe"}, {}, {}, {}}));
+    EXPECT_FALSE(engine_logic::LineageMatchesTargets(found, TargetMatchSets{{L"x.exe"}, {}, {}, {}}));
+}
+
+TEST(ChildAncestorLineageTest, FollowsTheGroundsThatMakeAChild) {
+    using engine_logic::ChildAncestorLineage;
+    const Lineage seen = ExtendLineage({}, {L"seen.exe", L""});
+    const Lineage gone = ExtendLineage({}, {L"gone.exe", L""});
+    const Lineage now = ExtendLineage({}, {L"now.exe", L""});
+    EXPECT_EQ(ChildAncestorLineage(seen, true, gone, false, now), seen);
+    EXPECT_EQ(ChildAncestorLineage(seen, false, gone, true, now), gone);   // another generation
+    EXPECT_EQ(ChildAncestorLineage(seen, false, gone, false, now), now);   // not covered either
+    EXPECT_EQ(ChildAncestorLineage({}, true, {}, false, now), now);
+    EXPECT_EQ(ChildAncestorLineage(seen, true, gone, true, now)->size(), 2u);
+    EXPECT_FALSE(ChildAncestorLineage(seen, false, gone, false, {}));
+}
+
+// The full scan: every process on the way from a root hands on its set, whether the root could be
+// tracked or not and whatever the order of the roots
+TEST(ScanAncestorLineagesTest, HandsOnThroughEveryProcessOfTheWalk) {
+    using engine_logic::BuildChildIndex;
+    using engine_logic::ScanAncestorLineages;
+    // 10 (a) -> 20 (b) -> 30 (c) -> 40 (d)
+    const auto index = BuildChildIndex({{10, 1}, {20, 10}, {30, 20}, {40, 30}});
+    const std::map<uint32_t, std::wstring> names{{10, L"a.exe"}, {20, L"b.exe"}, {30, L"c.exe"}, {40, L"d.exe"}};
+    const auto own = [&](uint32_t pid) { return ExtendLineage({}, {names.at(pid), L""}); };
+    const auto namesOf = [](const Lineage& l) {
+        std::set<std::wstring> out;
+        if (l) for (const auto& image : *l) out.insert(image.name);
+        return out;
+    };
+    for (const std::vector<uint32_t>& roots : {std::vector<uint32_t>{10, 20}, std::vector<uint32_t>{20, 10}}) {
+        const auto got = ScanAncestorLineages(index, roots, own);
+        EXPECT_EQ(got.count(10), 0u);                                          // a root has none
+        EXPECT_EQ(namesOf(got.at(20)), (std::set<std::wstring>{L"a.exe"}));
+        EXPECT_EQ(namesOf(got.at(30)), (std::set<std::wstring>{L"a.exe", L"b.exe"}));
+        EXPECT_EQ(namesOf(got.at(40)), (std::set<std::wstring>{L"a.exe", L"b.exe", L"c.exe"}));
+    }
+    // only the top root: the processes in between (no roots themselves) are handed on too
+    const auto top = ScanAncestorLineages(index, {10}, own);
+    EXPECT_EQ(namesOf(top.at(40)), (std::set<std::wstring>{L"a.exe", L"b.exe", L"c.exe"}));
+}
+
+// A tracked process hands on its lineage (its exited ancestors included), which stays as it was
+TEST(ScanAncestorLineagesTest, TrackedProcessesHandOnTheirLineage) {
+    using engine_logic::BuildChildIndex;
+    using engine_logic::ScanAncestorLineages;
+    const Lineage tracked = ExtendLineage(ExtendLineage({}, {L"gone.exe", L""}), {L"c.exe", L""});
+    const auto copy = *tracked;
+    const auto index = BuildChildIndex({{30, 10}, {40, 30}});
+    const auto got = ScanAncestorLineages(index, {10}, [&](uint32_t pid) {
+        return pid == 30 ? tracked : ExtendLineage({}, {L"b.exe", L""});
+    });
+    EXPECT_EQ(got.at(30)->size(), 1u);          // from the process that looks like its parent now
+    EXPECT_EQ(got.at(40)->size(), 3u);          // b, gone, c
+    EXPECT_EQ(*tracked, copy);
+}
+
+// Gate2 R1-1 (r2): nested name roots A -> B -> C, B also kept by a link to its real file only. The
+// scan resolves B's path before the walk, so C gets it whichever root comes first
+TEST(ScanAncestorLineagesTest, NestedRootsHandOnTheInnerRootsPathInAnyOrder) {
+    using engine_logic::BuildChildIndex;
+    using engine_logic::ScanAncestorLineages;
+    const auto index = BuildChildIndex({{10, 1}, {20, 10}, {30, 20}});
+    const std::map<uint32_t, ImageIdentity> images{
+        {10, {L"a.exe", L""}}, {20, {L"real.exe", L"d:\\real\\real.exe"}}, {30, {L"c.exe", L""}}};
+    const auto own = [&](uint32_t pid) { return ExtendLineage({}, images.at(pid)); };
+    const TargetMatchSets linkOnly{{}, {L"c:\\link\\alias.exe", L"d:\\real\\real.exe"}, {L"alias.exe"}, {L"real.exe"}};
+    for (const std::vector<uint32_t>& roots : {std::vector<uint32_t>{10, 20}, std::vector<uint32_t>{20, 10}}) {
+        const auto got = ScanAncestorLineages(index, roots, own);
+        EXPECT_TRUE(engine_logic::LineageMatchesTargets(ExtendLineage(got.at(30), images.at(30)), linkOnly));
+    }
+}
+
+TEST(ScanAncestorLineagesTest, CyclesEnd) {
+    using engine_logic::BuildChildIndex;
+    using engine_logic::ScanAncestorLineages;
+    const auto index = BuildChildIndex({{10, 30}, {20, 10}, {30, 20}});
+    const auto got = ScanAncestorLineages(index, {10}, [](uint32_t pid) {
+        return ExtendLineage({}, {std::to_wstring(pid), L""});
+    });
+    EXPECT_EQ(got.count(10), 0u);
+    EXPECT_EQ(got.at(20)->size(), 1u);
+    EXPECT_EQ(got.at(30)->size(), 2u);
 }
 
 // All 16 inputs

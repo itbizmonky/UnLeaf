@@ -645,10 +645,11 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     // The tracked parent and the target generation are read together (under trackedCs_): a config
     // reload that changes the targets untracks first, then moves the generation on under trackedCs_,
     // so a parent seen as tracked here comes with the generation it was tracked in.
+    engine_logic::Lineage parentLineage;   // read with the tracked parent (for a child of an exiting one)
     const auto reads = engine_logic::ReadProcessStart(
         [&] { return IsTargetName(imageName); },
         [&] { return IsPendingStart(parentPid); },
-        [&](uint32_t& generation) { return IsTrackedParent(parentPid, &generation); });
+        [&](uint32_t& generation) { return IsTrackedParent(parentPid, &generation, &parentLineage); });
     const auto decision = engine_logic::DecideProcessStart(reads.targetName, reads.parentPending,
                                                            reads.parentTracked, HasPathTargets());
     if (decision.enqueue) {
@@ -656,6 +657,7 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
         req.earlyParent = decision.earlyParent;
         req.parentTracked = reads.parentTracked;
         req.targetGeneration = reads.targetGeneration;
+        req.parentLineage = std::move(parentLineage);
         EnqueueRequest(req);
     }
 }
@@ -998,11 +1000,16 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             [&] {
                 // A child of a tracked parent: tracked now, or at the callback, or removed after this
                 // request was queued (the result it would have had if dispatched before the removal)
-                if (engine_logic::IsChildOfTrackedParent(IsTrackedParent(req.parentPid), req.parentTracked,
-                                                         req.targetGeneration == targetGeneration_.load(),
-                                                         removedParents_.Covers(req.parentPid, req.queueSeq))) {
+                engine_logic::Lineage trackedNow;
+                const bool parentNow = IsTrackedParent(req.parentPid, nullptr, &trackedNow);
+                const bool sameGeneration = req.targetGeneration == targetGeneration_.load();
+                const bool covered = removedParents_.Covers(req.parentPid, req.queueSeq);
+                if (engine_logic::IsChildOfTrackedParent(parentNow, req.parentTracked, sameGeneration, covered)) {
                     const bool wasTracked = IsTracked(req.pid);
-                    ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath);
+                    ApplyOptimization(req.pid, req.imageName, true, req.parentPid, req.imagePath,
+                                      engine_logic::ChildAncestorLineage(req.parentLineage, sameGeneration,
+                                                                         removedParents_.LineageOf(req.parentPid),
+                                                                         covered, trackedNow));
                     // A child the callback queued only because its parent was still pending (before the
                     // pending parents were checked it was missed until a scan), now newly tracked.
                     // ApplyOptimization's result is the first enforcement's, not the tracking.
@@ -1412,6 +1419,10 @@ void EngineCore::HandleSafetyNetCheck() {
             if (it != trackedProcesses_.end()) {
                 it->second->fullPath = resolved;
                 it->second->needsPolicyRetry = false;
+                // Its own image with the path now known, for the children it starts from now on (the
+                // only change a lineage gets after the registration: no other process is added)
+                it->second->lineage = engine_logic::ExtendLineage(it->second->lineage,
+                                                                  {FoldCase(info.name), resolved});
             }
         }
     }
@@ -1523,7 +1534,7 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
         lastScannedPid_ = std::max(lastScannedPid_, pid);
         bool alreadyTracked;
         { CSLockGuard lk(trackedCs_); alreadyTracked = trackedProcesses_.count(pid) > 0; }
-        if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str()))
+        if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str(), pe.parentPid))
             safetyRecoveredCount_.fetch_add(1, std::memory_order_relaxed);
         scanned++;  // budget はスキャン数で消費（追跡済みを含む全エントリ）
     } while (scanned < maxScan && ++idx < processes.size());
@@ -1538,7 +1549,7 @@ void EngineCore::ScanRunningProcessesForMissedTargets(int maxScan) {
             lastScannedPid_ = pid;
             bool alreadyTracked;
             { CSLockGuard lk(trackedCs_); alreadyTracked = trackedProcesses_.count(pid) > 0; }
-            if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str()))
+            if (!alreadyTracked && TryApplyIfMissedTarget(pid, pe.name.c_str(), pe.parentPid))
                 safetyRecoveredCount_.fetch_add(1, std::memory_order_relaxed);
             scanned++;
         } while (scanned < maxScan && ++idx < processes.size());
@@ -1592,7 +1603,7 @@ bool EngineCore::HasAnyTargetRunning() const {
 }
 
 // §9.14-E: Check if a process is a missed target; apply optimization if so.
-bool EngineCore::TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName) {
+bool EngineCore::TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName, DWORD parentPid) {
     if (!exeName || !*exeName) return false;
     if (IsCriticalProcess(exeName)) return false;
 
@@ -1608,8 +1619,13 @@ bool EngineCore::TryApplyIfMissedTarget(DWORD pid, const wchar_t* exeName) {
 
     if (!isNameTarget && !maybePathTarget) return false;
 
+    // A target whose parent (in the list) is tracked keeps the parent's lineage too, as it would have
+    // as its child: taking its own target off later keeps it while the parent's is configured
+    engine_logic::Lineage parentLineage;
+    if (parentPid != 0) IsTrackedParent(parentPid, nullptr, &parentLineage);
+
     // Delegate to existing ApplyOptimization — handles IsTracked check + path resolution
-    return ApplyOptimizationFromScan(pid, exeName, false, 0);
+    return ApplyOptimizationFromScan(pid, exeName, false, 0, parentLineage);
 }
 
 // Drain pending process removal queue (called from EngineControlLoop thread only)
@@ -1674,9 +1690,10 @@ void EngineCore::ProcessPendingRemovals() {
 
     for (size_t i = 0; i < pending.size(); ++i) {
         // Only a process tracked until now (the control thread is the only one that removes)
-        const bool wasTracked = childQueued[i] && IsTracked(pending[i]);
+        engine_logic::Lineage lineage;
+        const bool wasTracked = childQueued[i] && IsTrackedParent(pending[i], nullptr, &lineage);
         RemoveTrackedProcess(pending[i]);
-        if (wasTracked) removedParents_.OnRemoved(pending[i], true, lastSeq);
+        if (wasTracked) removedParents_.OnRemoved(pending[i], true, lastSeq, lineage);
     }
 }
 
@@ -3170,10 +3187,11 @@ void EngineCore::InitialScanForDegradedMode() {
 
         std::wstring lowerName = FoldCase(name);
         bool isNameTarget = (localNameTargets.count(lowerName) > 0);
-        bool isChild = IsTrackedParent(parentPid);
+        engine_logic::Lineage parentLineage;
+        bool isChild = IsTrackedParent(parentPid, nullptr, &parentLineage);
 
         if (isNameTarget || isChild) {
-            ApplyOptimizationFromScan(pid, name, isChild, parentPid);
+            ApplyOptimizationFromScan(pid, name, isChild, parentPid, parentLineage);
             continue;
         }
 
@@ -3265,39 +3283,54 @@ void EngineCore::InitialScan() {
     };
     PERF_ONLY(perf::ScanMark(perf::kScanPrep);)
 
-    // Phase A: name-based scan (unchanged behavior)
+    // The roots first, then their descendants, then the registrations: the lineage each process is
+    // tracked with comes from the whole walk, whatever the order (engine_logic::ScanAncestorLineages).
+    struct ScanRoot {
+        DWORD pid = 0;
+        ScopedHandle handle;     // an untracked path root: opened to resolve, handed to its registration
+        std::wstring path;       // an untracked root's resolved path (a name root's only when it may
+                                 // also be a path target)
+        std::vector<std::pair<DWORD, std::wstring>> descendants;
+    };
+    std::vector<ScanRoot> nameRoots;
+    std::vector<ScanRoot> pathRoots;   // only when path targets configured
+    // Whether anything below is left to track (in a steady state nothing is)
+    bool anyUntracked = false;
+
     for (const auto& [pid, info] : processMap) {
-        std::wstring lowerName = FoldCase(info.name);
+        const std::wstring lowerName = FoldCase(info.name);
 
-        if (localNameTargets.find(lowerName) != localNameTargets.end()) {
+        if (localNameTargets.count(lowerName) > 0) {
+            ScanRoot root;
+            root.pid = pid;
             if (!IsCriticalProcess(info.name) && !IsTracked(pid)) {
-                ApplyOptimizationFromScan(pid, info.name, false, 0);
-            }
-
-            // Collect and optimize descendants
-            std::vector<std::pair<DWORD, std::wstring>> descendants;
-            PERF_ONLY(perf::DescBegin();)
-            collectDescendants(pid, descendants);
-            PERF_ONLY(perf::DescEnd();)
-
-            for (const auto& [childPid, childName] : descendants) {
-                if (!IsTracked(childPid)) {
-                    ApplyOptimizationFromScan(childPid, childName, true, pid);
+                anyUntracked = true;
+                // A name that is also a path target's file name or real file name: the path goes into
+                // the lineage of the descendants, whichever root reaches them first (it matters when
+                // only the path target is kept). Its own registration resolves it again, as before.
+                if (pathTargetsActive && maybePathTarget(lowerName)) {
+                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                    if (hProc) {
+                        ScopedHandle scoped = MakeScopedHandle(hProc);
+                        root.path = ResolveProcessPath(scoped.get());
+                        if (!root.path.empty()) root.path = CanonicalizePath(root.path);
+                    }
                 }
             }
+            nameRoots.push_back(std::move(root));
+            continue;
         }
-    }
 
-    // Phase B: path-based scan (only when path targets configured)
-    if (pathTargetsActive) {
-        for (const auto& [pid, info] : processMap) {
-            if (IsTracked(pid)) continue;
-            if (IsCriticalProcess(info.name)) continue;
-            // Skip processes already matched by name
-            if (localNameTargets.count(FoldCase(info.name))) continue;
-            // Pre-filter: skip if exe name not in any path target
-            if (!maybePathTarget(FoldCase(info.name))) continue;
+        // Pre-filter: skip if exe name not in any path target
+        if (!pathTargetsActive || !maybePathTarget(lowerName) || IsCriticalProcess(info.name)) continue;
 
+        ScanRoot root;
+        root.pid = pid;
+        std::wstring trackedPath;
+        if (GetTrackedPath(pid, trackedPath)) {
+            // Tracked: a root by its stored path (its descendants are walked, as a name root's)
+            if (localPathTargets.count(trackedPath) == 0) continue;
+        } else {
             // Open with full permissions needed for optimization
             DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
             HANDLE hProc = OpenProcess(access, FALSE, pid);
@@ -3305,31 +3338,96 @@ void EngineCore::InitialScan() {
             ScopedHandle scoped = MakeScopedHandle(hProc);
 
             std::wstring fullPath = ResolveProcessPath(scoped.get());
-            if (fullPath.empty()) continue;
+            if (fullPath.empty() || localPathTargets.count(fullPath) == 0) continue;
+            root.handle = std::move(scoped);
+            root.path = std::move(fullPath);
+            anyUntracked = true;
+        }
+        pathRoots.push_back(std::move(root));
+    }
 
-            if (localPathTargets.count(fullPath) > 0) {
-                // Hand off handle — no second OpenProcess
-                ApplyOptimizationWithHandle(pid, info.name, false, 0,
-                                             std::move(scoped), fullPath);
-
-                // Collect and optimize descendants
-                std::vector<std::pair<DWORD, std::wstring>> descendants;
-                PERF_ONLY(perf::DescBegin();)
-                collectDescendants(pid, descendants);
-                PERF_ONLY(perf::DescEnd();)
-                for (const auto& [childPid, childName] : descendants) {
-                    if (!IsTracked(childPid)) {
-                        ApplyOptimizationFromScan(childPid, childName, true, pid);
-                    }
-                }
+    std::vector<uint32_t> rootPids;
+    for (std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
+        for (ScanRoot& root : *roots) {
+            PERF_ONLY(perf::DescBegin();)
+            collectDescendants(root.pid, root.descendants);
+            PERF_ONLY(perf::DescEnd();)
+            rootPids.push_back(root.pid);
+            for (const auto& descendant : root.descendants) {
+                if (!anyUntracked && !IsTracked(descendant.first)) anyUntracked = true;
             }
         }
+    }
+
+    std::unordered_map<uint32_t, engine_logic::Lineage> ancestors;
+    if (anyUntracked) {
+        std::unordered_map<uint32_t, const std::wstring*> rootPaths;
+        for (const std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
+            for (const ScanRoot& root : *roots) {
+                if (!root.path.empty()) rootPaths.emplace(root.pid, &root.path);
+            }
+        }
+        ancestors = engine_logic::ScanAncestorLineages(childIndex, rootPids, [&](uint32_t pid) {
+            engine_logic::Lineage tracked;
+            std::wstring path;
+            if (!GetTrackedPath(pid, path, &tracked)) {
+                const auto resolved = rootPaths.find(pid);
+                if (resolved != rootPaths.end()) path = *resolved->second;
+            }
+            const auto it = processMap.find(pid);
+            if (it == processMap.end()) return tracked;
+            return engine_logic::ExtendLineage(tracked, {FoldCase(it->second.name), path});
+        });
+    }
+    auto ancestorsOf = [&](DWORD pid) {
+        const auto it = ancestors.find(pid);
+        return it != ancestors.end() ? it->second : engine_logic::Lineage{};
+    };
+
+    // Optimize the descendants of a root (the parent pid handed on is the root's, as before). Their
+    // ancestors also get the root as it is tracked now: its path, resolved by its registration just
+    // before, is not in the walk's set when it was not tracked before this scan (a name root)
+    auto applyDescendants = [&](const ScanRoot& root) {
+        engine_logic::Lineage rootNow;
+        std::wstring rootPath;
+        if (GetTrackedPath(root.pid, rootPath, &rootNow)) {
+            rootNow = engine_logic::ExtendLineage(rootNow, {FoldCase(processMap.at(root.pid).name), rootPath});
+        }
+        for (const auto& [childPid, childName] : root.descendants) {
+            if (!IsTracked(childPid)) {
+                ApplyOptimizationFromScan(childPid, childName, true, root.pid,
+                                          engine_logic::MergeLineage(ancestorsOf(childPid), rootNow));
+            }
+        }
+    };
+
+    // Name targets and their descendants, then path targets and theirs (nothing to do when all of them
+    // are tracked: the usual periodic scan)
+    if (!anyUntracked) {
+        PERF_ONLY(perf::ScanEnd(processMap.size());)
+        return;
+    }
+    for (const ScanRoot& root : nameRoots) {
+        const std::wstring& name = processMap.at(root.pid).name;
+        if (!IsCriticalProcess(name) && !IsTracked(root.pid)) {
+            ApplyOptimizationFromScan(root.pid, name, false, 0, ancestorsOf(root.pid));
+        }
+        applyDescendants(root);
+    }
+    for (ScanRoot& root : pathRoots) {
+        // Hand off handle — no second OpenProcess (a no-op when tracked meanwhile)
+        if (root.handle) {
+            ApplyOptimizationWithHandle(root.pid, processMap.at(root.pid).name, false, 0,
+                                        std::move(root.handle), root.path, ancestorsOf(root.pid));
+        }
+        applyDescendants(root);
     }
     PERF_ONLY(perf::ScanEnd(processMap.size());)
 }
 
 bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isChild,
-                                    DWORD parentPid, const std::wstring& preResolvedPath) {
+                                    DWORD parentPid, const std::wstring& preResolvedPath,
+                                    const engine_logic::Lineage& ancestors) {
     // Skip if already tracked
     if (IsTracked(pid)) {
         return false;
@@ -3385,13 +3483,14 @@ bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isC
     PERF_ONLY(perf::Mark(perf::kPath);)
 
     return ApplyOptimizationWithHandle(pid, name, isChild, parentPid,
-                                        std::move(scopedHandle), resolvedPath);
+                                        std::move(scopedHandle), resolvedPath, ancestors);
 }
 
 bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name,
                                               bool isChild, DWORD parentPid,
                                               ScopedHandle&& scopedHandle,
-                                              const std::wstring& resolvedPath) {
+                                              const std::wstring& resolvedPath,
+                                              const engine_logic::Lineage& ancestors) {
     // Guard: skip if already tracked or critical (may be called directly from TryApplyByPath)
     if (IsTracked(pid)) return false;
     if (IsCriticalProcess(name)) return false;
@@ -3442,6 +3541,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
     tracked->needsPolicyRetry = resolvedPath.empty();
     tracked->processHandle = std::move(scopedHandle);
     tracked->isChild = isChild;
+    tracked->lineage = engine_logic::ExtendLineage(ancestors, {FoldCase(name), resolvedPath});
     tracked->phase = ProcessPhase::AGGRESSIVE;
     tracked->phaseStartTime = now;
     tracked->lastCheckTime = now;
@@ -3828,11 +3928,23 @@ void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {
                                  std::move(scoped), resolvedPath);
 }
 
-bool EngineCore::IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration) const {
+bool EngineCore::IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration,
+                                 engine_logic::Lineage* lineage) const {
     CSLockGuard lock(trackedCs_);
     if (targetGeneration) *targetGeneration = targetGeneration_.load();
     auto it = trackedProcesses_.find(parentPid);
-    return it != trackedProcesses_.end();
+    if (it == trackedProcesses_.end()) return false;
+    if (lineage) *lineage = it->second->lineage;
+    return true;
+}
+
+bool EngineCore::GetTrackedPath(DWORD pid, std::wstring& fullPath, engine_logic::Lineage* lineage) const {
+    CSLockGuard lock(trackedCs_);
+    auto it = trackedProcesses_.find(pid);
+    if (it == trackedProcesses_.end()) return false;
+    fullPath = it->second->fullPath;
+    if (lineage) *lineage = it->second->lineage;
+    return true;
 }
 
 engine_logic::TargetMatchSets EngineCore::CopyTargetMatchSets() const {
@@ -3846,9 +3958,9 @@ bool EngineCore::IsPendingStart(DWORD parentPid) const {
 }
 
 bool EngineCore::ApplyOptimizationFromScan(DWORD pid, const std::wstring& name, bool isChild,
-                                           DWORD parentPid) {
+                                           DWORD parentPid, const engine_logic::Lineage& ancestors) {
     const bool wasTracked = IsTracked(pid);
-    const bool result = ApplyOptimization(pid, name, isChild, parentPid);
+    const bool result = ApplyOptimization(pid, name, isChild, parentPid, L"", ancestors);
     if (!wasTracked && IsTracked(pid)) {
         wchar_t logBuf[256];
         _snwprintf_s(logBuf, _TRUNCATE, L"[SCAN] Picked up: %s (PID: %lu) Child=%d",
@@ -4067,52 +4179,19 @@ void EngineCore::ApplyPoliciesToTrackedTargets() {
 }
 
 void EngineCore::CleanupRemovedTargets() {
-    // Get current valid targets
-    std::set<std::wstring> localNameTargets;
-    std::set<std::wstring> localPathTargets;
-    bool pathTargetsActive = false;
-    {
-        CSLockGuard lock(targetCs_);
-        localNameTargets  = targetNameSet_;
-        localPathTargets  = targetPathSet_;
-        pathTargetsActive = !localPathTargets.empty();
-    }
+    const engine_logic::TargetMatchSets targets = CopyTargetMatchSets();
 
-    // Collect PIDs of root targets that are no longer in the target list
+    // Processes nothing they are tracked for matches any more: neither the lineage (its own image and
+    // the ancestors' when it was tracked, whether they are still there or not) nor its image as it is
+    // now (the path may have been resolved since). Roots and children alike. Every process was tracked
+    // for one of these, so a reload that leaves the sets equal removes nothing.
     std::vector<DWORD> toRemove;
 
     {
         CSLockGuard lock(trackedCs_);
-
-        // Collect processes to remove
         for (const auto& [pid, tp] : trackedProcesses_) {
-            bool shouldRemove = false;
-
-            if (tp->isChild) {
-                // Parent still alive -> do not remove
-                bool parentAlive = trackedProcesses_.find(tp->parentPid) != trackedProcesses_.end();
-                // Process itself is a target name -> never remove
-                bool selfIsTarget = IsTargetName(tp->name);
-
-                if (!parentAlive && !selfIsTarget) {
-                    shouldRemove = true;
-                }
-            } else {
-                // Root process validity check
-                if (!tp->fullPath.empty() && pathTargetsActive) {
-                    // Path-resolved process: path match is the sole criterion (path-absolute priority)
-                    bool pathMatch = (localPathTargets.count(tp->fullPath) > 0);
-                    if (!pathMatch) shouldRemove = true;
-                } else {
-                    // No resolved path or no path targets: fall back to name match
-                    std::wstring lowerName = FoldCase(tp->name);
-                    if (localNameTargets.find(lowerName) == localNameTargets.end()) {
-                        shouldRemove = true;
-                    }
-                }
-            }
-
-            if (shouldRemove) {
+            if (!engine_logic::LineageMatchesTargets(tp->lineage, targets) &&
+                !engine_logic::ImageMatchesTargets({FoldCase(tp->name), tp->fullPath}, targets)) {
                 toRemove.push_back(pid);
             }
         }

@@ -5,10 +5,13 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <memory_resource>
 #include <string>
 #include <set>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -431,6 +434,70 @@ void DedupNonCritical(const NonCriticalItem* items, size_t count,
                       std::pmr::vector<KeptRequest>& out, DedupCounts& counts,
                       std::pmr::memory_resource* scratch = std::pmr::get_default_resource());
 
+// --- The lineage of a tracked process (why it is tracked) ---
+
+// The image of a process as it is matched against the targets.
+struct ImageIdentity {
+    std::wstring name;   // folded
+    std::wstring path;   // canonical; empty when not resolved
+    bool operator<(const ImageIdentity& o) const { return std::tie(name, path) < std::tie(o.name, o.path); }
+    bool operator==(const ImageIdentity& o) const { return name == o.name && path == o.path; }
+};
+
+// The image of a tracked process and those of the ancestors it was tracked under: set once when it is
+// tracked, never changed, shared by a parent and its children. A config reload keeps a tracked process
+// while one of them (or its own image as it is now) matches a target (LineageMatchesTargets), whether
+// its parent is still there or not. Null = none.
+using Lineage = std::shared_ptr<const std::set<ImageIdentity>>;
+
+// `base` with `self` added. `base` itself when it has it (the same executable started over and over
+// does not grow it).
+Lineage ExtendLineage(const Lineage& base, const ImageIdentity& self);
+
+// The union of the two. `a` or `b` itself when it already has all of the other.
+Lineage MergeLineage(const Lineage& a, const Lineage& b);
+
+// The ancestors of a child's start request, from the grounds that make it a child
+// (IsChildOfTrackedParent): the parent's lineage copied at the callback only within the same target
+// generation, a removed parent's only when its record covers the request. With neither, the parent
+// tracked now.
+inline Lineage ChildAncestorLineage(const Lineage& atCallback, bool sameTargetGeneration,
+                                    const Lineage& removedParent, bool coveredByRemovedParent,
+                                    const Lineage& trackedNow) {
+    const Lineage seen = MergeLineage(sameTargetGeneration ? atCallback : Lineage{},
+                                      coveredByRemovedParent ? removedParent : Lineage{});
+    return seen ? seen : trackedNow;
+}
+
+// The ancestors each descendant of the full scan's roots is tracked with (InitialScan). Along the walk
+// from a root, every process on the way from the root to a descendant's direct parent, a root or not,
+// hands on its own set (`own(pid)`: of a tracked process its lineage and image, of another its image).
+// Joined over the roots that reach it, so neither the order of the roots nor which of them could be
+// tracked matters. A visited set per root (the root included) stops at cycles.
+template <class Own>
+std::unordered_map<uint32_t, Lineage> ScanAncestorLineages(const ChildIndex& index,
+                                                           const std::vector<uint32_t>& roots, Own&& own) {
+    std::unordered_map<uint32_t, Lineage> out;
+    for (const uint32_t root : roots) {
+        std::unordered_set<uint32_t> visited{ root };
+        std::vector<std::pair<uint32_t, Lineage>> stack{ { root, Lineage{} } };
+        while (!stack.empty()) {
+            const auto [pid, ancestors] = std::move(stack.back());
+            stack.pop_back();
+            const auto it = index.find(pid);
+            if (it == index.end()) continue;
+            const Lineage handedOn = MergeLineage(ancestors, own(pid));
+            for (const uint32_t child : it->second) {
+                if (!visited.insert(child).second) continue;
+                Lineage& joined = out[child];
+                joined = MergeLineage(joined, handedOn);
+                stack.emplace_back(child, handedOn);
+            }
+        }
+    }
+    return out;
+}
+
 // The process start requests queued and not yet dispatched, counted per pid (two requests of one pid,
 // such as a reused pid, keep it until both are done), and per parent pid (0 = none, not counted).
 // Not thread-safe: the caller holds its lock.
@@ -467,30 +534,41 @@ private:
 // with the last queue number given out at the removal. A start request queued up to that number is
 // dispatched as if the parent were still tracked: the same result as when it was dispatched before the
 // removal. One queued later is not (a new child of a reused pid, or of an evicted process). The entry
-// goes when no request naming that parent is queued. Not thread-safe: the control thread only.
+// keeps the removed parent's lineage for those children. It goes when no request naming that parent is
+// queued. Not thread-safe: the control thread only.
 class RemovedParents {
 public:
     // A tracked process removed. `childQueued` (PendingStarts::ContainsChildOf) and `lastSeq` (the last
     // queue number given out) are read together under the queue lock before the removal. Without a
     // queued child nothing changes (an entry of an earlier process with this pid stays for its children).
-    void OnRemoved(uint32_t pid, bool childQueued, uint64_t lastSeq) {
+    void OnRemoved(uint32_t pid, bool childQueued, uint64_t lastSeq, const Lineage& lineage = {}) {
         if (!childQueued) return;
-        auto& seq = seqs_[pid];
-        if (lastSeq > seq) seq = lastSeq;
+        auto& entry = entries_[pid];
+        if (lastSeq > entry.seq) entry.seq = lastSeq;
+        entry.lineage = lineage;
     }
     // A request with queue number `queueSeq` naming `parentPid` was queued while it was tracked
     bool Covers(uint32_t parentPid, uint64_t queueSeq) const {
-        auto it = seqs_.find(parentPid);
-        return it != seqs_.end() && queueSeq != 0 && queueSeq <= it->second;
+        auto it = entries_.find(parentPid);
+        return it != entries_.end() && queueSeq != 0 && queueSeq <= it->second.seq;
+    }
+    // The lineage of the removed parent (null without a record)
+    Lineage LineageOf(uint32_t parentPid) const {
+        auto it = entries_.find(parentPid);
+        return it != entries_.end() ? it->second.lineage : Lineage{};
     }
     // A start request naming `parentPid` done; `childQueued`: ContainsChildOf after it
     void OnChildDone(uint32_t parentPid, bool childQueued) {
-        if (!childQueued) seqs_.erase(parentPid);
+        if (!childQueued) entries_.erase(parentPid);
     }
-    void Clear() { seqs_.clear(); }
-    size_t Size() const { return seqs_.size(); }
+    void Clear() { entries_.clear(); }
+    size_t Size() const { return entries_.size(); }
 private:
-    std::unordered_map<uint32_t, uint64_t> seqs_;
+    struct Entry {
+        uint64_t seq = 0;
+        Lineage lineage;
+    };
+    std::unordered_map<uint32_t, Entry> entries_;
 };
 
 // The sets a process is matched against as a target (EngineCore's, copied under targetCs_): name
@@ -508,6 +586,14 @@ struct TargetMatchSets {
     }
     bool operator!=(const TargetMatchSets& o) const { return !(*this == o); }
 };
+
+// Whether an image is one a detection tracks as a target: its name is a name target, its path is a
+// registered path (or its real path), or its name is a registered path's file name (the file name
+// fallback of the ETW path, once the path is resolved, and the 30 s backup scan, whatever the path).
+// A real file name that differs from the registered one (pathAliasNames) is matched by its path only.
+bool ImageMatchesTargets(const ImageIdentity& image, const TargetMatchSets& targets);
+// Any image of the lineage. False for a null one.
+bool LineageMatchesTargets(const Lineage& lineage, const TargetMatchSets& targets);
 
 // Whether a process start request is dispatched as a child of a tracked parent: the parent is tracked
 // now, or was at the callback (`parentTrackedAtCallback`: the parent may exit between the callback's
