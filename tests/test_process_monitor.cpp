@@ -443,8 +443,11 @@ TEST_F(ProcessMonitorTest, LegacySessionAfterTheSwitchStillDelivers) {
     EXPECT_GT(monitor.GetThreadStartCount(), 0u);
 }
 
-// A thread that lowers its own priority is reported with this process and that thread; raising it
-// back is not reported.
+// A thread whose priority is lowered is reported with this process and that thread; a raised one is
+// not reported. While waiting (up to 10 s) the priority is put back and lowered again every second,
+// so one change whose event does not arrive does not fail the test (on CI, three runs once received
+// no priority event at all in 5 s after a single change; not reproduced since). The raise is checked
+// on another thread that was never lowered, so a late event of a repeated lowering cannot mix in.
 TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
     SeenPids seen;
     OwnThreadStarts threads;
@@ -461,14 +464,31 @@ TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
     ASSERT_TRUE(WaitUntil([&] { return threads.Count() > 0; }, 10000, [] { RunShortThread(); }))
         << "the session delivered no ThreadStart";
 
-    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    ASSERT_NE(stop, nullptr);
-    DWORD tid = 0;
-    HANDLE worker = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+    // The waiting threads end, and every handle is closed, however the test ends (also on an ASSERT)
+    struct WaitingThreads {
+        HANDLE stop = nullptr;
+        HANDLE threads[2] = { nullptr, nullptr };   // fixed slots: storing a handle cannot fail
+        ~WaitingThreads() {
+            if (stop) SetEvent(stop);
+            for (HANDLE h : threads) {
+                if (!h) continue;
+                WaitForSingleObject(h, 5000);
+                CloseHandle(h);
+            }
+            if (stop) CloseHandle(stop);
+        }
+    } waiting;
+    waiting.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ASSERT_NE(waiting.stop, nullptr);
+    auto waitForStop = [](LPVOID p) -> DWORD {
         WaitForSingleObject(static_cast<HANDLE>(p), INFINITE);
         return 0;
-    }, stop, 0, &tid);
+    };
+    DWORD tid = 0, raisedTid = 0;   // both threads live until the end (no reuse of their ids)
+    HANDLE worker = waiting.threads[0] = CreateThread(nullptr, 0, waitForStop, waiting.stop, 0, &tid);
     ASSERT_NE(worker, nullptr);
+    HANDLE raised = waiting.threads[1] = CreateThread(nullptr, 0, waitForStop, waiting.stop, 0, &raisedTid);
+    ASSERT_NE(raised, nullptr);
 
     auto has = [&](DWORD t) {
         std::lock_guard<std::mutex> lk(m);
@@ -476,21 +496,37 @@ TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
         return false;
     };
     ASSERT_TRUE(SetThreadPriority(worker, THREAD_PRIORITY_LOWEST));
-    EXPECT_TRUE(WaitUntil([&] { return has(tid); }, 5000)) << "no lowered priority of the thread";
+    int lowerings = 1;            // the ones that succeeded (back to NORMAL, then LOWEST)
+    DWORD lastSetError = 0;       // GetLastError of the last failed SetThreadPriority (0: none failed)
+    auto lastLowered = std::chrono::steady_clock::now();
+    const bool gotLowered = WaitUntil([&] { return has(tid); }, 10000, [&] {
+        if (std::chrono::steady_clock::now() - lastLowered < std::chrono::seconds(1)) return;
+        lastLowered = std::chrono::steady_clock::now();
+        if (!SetThreadPriority(worker, THREAD_PRIORITY_NORMAL) ||
+            !SetThreadPriority(worker, THREAD_PRIORITY_LOWEST)) {
+            lastSetError = GetLastError();
+            return;
+        }
+        ++lowerings;
+    });
+    uint32_t eventsLost = 0, buffersLost = 0;
+    const bool queried = monitor.QuerySessionLoss(eventsLost, buffersLost);
+    EXPECT_TRUE(gotLowered)
+        << "no lowered priority of the thread after " << lowerings << " lowerings in 10 s"
+        << " (last failed SetThreadPriority error " << lastSetError << ")"
+        << " (Kernel-Process events " << monitor.GetProviderEventCount()
+        << ", ProcessStart " << monitor.GetProcessStartCount()
+        << ", ThreadStart " << monitor.GetThreadStartCount()
+        << ", priority events " << monitor.GetPriorityEventCount()
+        << ", lowered " << monitor.GetPriorityLoweredCount()
+        << ", session statistics " << (queried ? "read" : "not read")
+        << ": EventsLost " << eventsLost << ", RealTimeBuffersLost " << buffersLost << ")";
     EXPECT_GT(monitor.GetPriorityEventCount(), 0u);
     EXPECT_GT(monitor.GetPriorityLoweredCount(), 0u);
 
-    {
-        std::lock_guard<std::mutex> lk(m);
-        lowered.clear();
-    }
-    ASSERT_TRUE(SetThreadPriority(worker, THREAD_PRIORITY_HIGHEST));
+    ASSERT_TRUE(SetThreadPriority(raised, THREAD_PRIORITY_HIGHEST));
     Sleep(500);
-    EXPECT_FALSE(has(tid)) << "a raised priority was reported";
+    EXPECT_FALSE(has(raisedTid)) << "a raised priority was reported";
 
     monitor.Stop();
-    SetEvent(stop);
-    WaitForSingleObject(worker, 5000);
-    CloseHandle(worker);
-    CloseHandle(stop);
 }
