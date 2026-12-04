@@ -595,6 +595,93 @@ bool ImageMatchesTargets(const ImageIdentity& image, const TargetMatchSets& targ
 // Any image of the lineage. False for a null one.
 bool LineageMatchesTargets(const Lineage& lineage, const TargetMatchSets& targets);
 
+// Tracked processes removed because they exited, kept for a short grace with their lineage: a child's
+// start event that comes after its parent's exit was handled (ETW delivers it tens of ms late) still
+// finds the parent (EngineCore::IsTrackedParent). `Holder` keeps a handle to the exited process open,
+// so its pid is not given to another process while the record is there. A record is found until its
+// expiry (the time it was added + the grace); the expired ones and those over the count limit (oldest
+// first) are taken out by Add and Prune. Taken out holders go to `released`, to be closed by the caller
+// outside its lock. `nowMs` is a monotonic clock (GetTickCount64). Not thread-safe: the caller holds its
+// lock (EngineCore: trackedCs_).
+template <class Holder>
+class ExitedParents {
+public:
+    ExitedParents(uint64_t graceMs, size_t maxCount) : graceMs_(graceMs), maxCount_(maxCount) {}
+
+    void Add(uint32_t pid, Holder holder, Lineage lineage, uint64_t nowMs, std::vector<Holder>& released) {
+        Prune(nowMs, released);
+        auto it = entries_.find(pid);
+        if (it != entries_.end()) {
+            released.push_back(std::move(it->second.holder));
+            entries_.erase(it);
+        }
+        const uint64_t id = ++nextId_;
+        entries_.emplace(pid, Entry{std::move(holder), std::move(lineage), nowMs + graceMs_, id});
+        order_.emplace_back(pid, id);
+        while (entries_.size() > maxCount_ && !order_.empty()) {
+            TakeFront(released);
+        }
+    }
+    // A record of `pid` not yet expired (its lineage to `lineage`, if given)
+    bool Find(uint32_t pid, uint64_t nowMs, Lineage* lineage = nullptr) const {
+        auto it = entries_.find(pid);
+        if (it == entries_.end() || nowMs >= it->second.expiry) return false;
+        if (lineage) *lineage = it->second.lineage;
+        return true;
+    }
+    // A record of `pid`, expired or not: its handle is still held, so `pid` is still that exited process
+    bool Holds(uint32_t pid) const { return entries_.find(pid) != entries_.end(); }
+    // Takes out the expired records (the order of addition is the order of expiry)
+    void Prune(uint64_t nowMs, std::vector<Holder>& released) {
+        while (!order_.empty()) {
+            auto it = entries_.find(order_.front().first);
+            if (it == entries_.end() || it->second.id != order_.front().second) {
+                order_.pop_front();              // replaced or taken out earlier
+                continue;
+            }
+            if (nowMs < it->second.expiry) break;
+            TakeFront(released);
+        }
+    }
+    // Keeps only the records whose lineage matches the targets (a config reload that changed them)
+    void RetainMatching(const TargetMatchSets& targets, std::vector<Holder>& released) {
+        for (auto it = entries_.begin(); it != entries_.end(); ) {
+            if (LineageMatchesTargets(it->second.lineage, targets)) { ++it; continue; }
+            released.push_back(std::move(it->second.holder));
+            it = entries_.erase(it);
+        }
+        if (entries_.empty()) order_.clear();
+    }
+    void Clear(std::vector<Holder>& released) {
+        for (auto& [pid, e] : entries_) released.push_back(std::move(e.holder));
+        entries_.clear();
+        order_.clear();
+    }
+    size_t Size() const { return entries_.size(); }
+
+private:
+    struct Entry {
+        Holder holder;
+        Lineage lineage;
+        uint64_t expiry;
+        uint64_t id;
+    };
+    // The front of the order out, with its record if it is still that one
+    void TakeFront(std::vector<Holder>& released) {
+        const auto [pid, id] = order_.front();
+        order_.pop_front();
+        auto it = entries_.find(pid);
+        if (it == entries_.end() || it->second.id != id) return;
+        released.push_back(std::move(it->second.holder));
+        entries_.erase(it);
+    }
+    uint64_t graceMs_;
+    size_t maxCount_;
+    uint64_t nextId_ = 0;
+    std::unordered_map<uint32_t, Entry> entries_;
+    std::deque<std::pair<uint32_t, uint64_t>> order_;   // (pid, id) in the order added
+};
+
 // Whether a process start request is dispatched as a child of a tracked parent: the parent is tracked
 // now, or was at the callback (`parentTrackedAtCallback`: the parent may exit between the callback's
 // check and the dispatch) and no config reload has changed the target sets since

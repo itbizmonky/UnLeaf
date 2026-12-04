@@ -525,9 +525,11 @@ void EngineCore::Stop() {
     {
         std::vector<HANDLE> waitHandles;
         std::vector<WaitCallbackContext*> contextsToDelete;
+        std::vector<ScopedHandle> releasedExited;   // the exited parents' handles, closed outside the lock
 
         {
             CSLockGuard lock(trackedCs_);
+            exitedParents_.Clear(releasedExited);
             for (auto& pair : trackedProcesses_) {
                 if (pair.second->waitHandle) {
                     waitHandles.push_back(pair.second->waitHandle);
@@ -645,11 +647,16 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
     // The tracked parent and the target generation are read together (under trackedCs_): a config
     // reload that changes the targets untracks first, then moves the generation on under trackedCs_,
     // so a parent seen as tracked here comes with the generation it was tracked in.
+    // A parent removed on its exit a moment ago counts as tracked (exitedParents_): a child's start event
+    // comes tens of ms late, after the exit of a parent that starts it and exits at once was handled.
     engine_logic::Lineage parentLineage;   // read with the tracked parent (for a child of an exiting one)
+    bool parentExited = false;
     const auto reads = engine_logic::ReadProcessStart(
         [&] { return IsTargetName(imageName); },
         [&] { return IsPendingStart(parentPid); },
-        [&](uint32_t& generation) { return IsTrackedParent(parentPid, &generation, &parentLineage); });
+        [&](uint32_t& generation) {
+            return IsTrackedParent(parentPid, &generation, &parentLineage, true, &parentExited);
+        });
     const auto decision = engine_logic::DecideProcessStart(reads.targetName, reads.parentPending,
                                                            reads.parentTracked, HasPathTargets());
     if (decision.enqueue) {
@@ -658,6 +665,7 @@ void EngineCore::OnProcessStart(DWORD pid, DWORD parentPid,
         req.parentTracked = reads.parentTracked;
         req.targetGeneration = reads.targetGeneration;
         req.parentLineage = std::move(parentLineage);
+        req.parentExited = reads.parentTracked && parentExited;
         EnqueueRequest(req);
     }
 }
@@ -1000,8 +1008,11 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
             [&] {
                 // A child of a tracked parent: tracked now, or at the callback, or removed after this
                 // request was queued (the result it would have had if dispatched before the removal)
+                // (a parent removed on its exit within the grace counts as tracked now: exitedParents_)
                 engine_logic::Lineage trackedNow;
-                const bool parentNow = IsTrackedParent(req.parentPid, nullptr, &trackedNow);
+                bool parentExitedNow = false;
+                const bool parentNow = IsTrackedParent(req.parentPid, nullptr, &trackedNow, true,
+                                                       &parentExitedNow);
                 const bool sameGeneration = req.targetGeneration == targetGeneration_.load();
                 const bool covered = removedParents_.Covers(req.parentPid, req.queueSeq);
                 if (engine_logic::IsChildOfTrackedParent(parentNow, req.parentTracked, sameGeneration, covered)) {
@@ -1016,6 +1027,17 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     if (req.earlyParent && !wasTracked && IsTracked(req.pid)) {
                         wchar_t logBuf[256];
                         _snwprintf_s(logBuf, _TRUNCATE, L"[TRACK] Early child: %s (PID: %lu) parent=%lu",
+                                     req.imageName.c_str(), req.pid, req.parentPid);
+                        LOG_DEBUG(logBuf);
+                    }
+                    // A child whose parent was seen only as an exited one (its start event came after
+                    // the parent's removal; before exitedParents_ it was missed for good), now newly tracked
+                    const bool parentLive = (parentNow && !parentExitedNow) ||
+                                            (req.parentTracked && !req.parentExited && sameGeneration);
+                    if (!parentLive && !covered && (parentExitedNow || req.parentExited) &&
+                        !wasTracked && IsTracked(req.pid)) {
+                        wchar_t logBuf[256];
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[TRACK] Child of exited parent: %s (PID: %lu) parent=%lu",
                                      req.imageName.c_str(), req.pid, req.parentPid);
                         LOG_DEBUG(logBuf);
                     }
@@ -1327,7 +1349,8 @@ bool EngineCore::HandleConfigChange() {
     // Proactive: sync registry policies with updated config
     ApplyProactivePolicies();
 
-    const bool targetsChanged = CopyTargetMatchSets() != targetsBefore;
+    const engine_logic::TargetMatchSets targetsAfter = CopyTargetMatchSets();
+    const bool targetsChanged = targetsAfter != targetsBefore;
 
     wchar_t cfgBuf[128];
     swprintf_s(cfgBuf, L"[CONFIG] Reloaded: %zu name + %zu path targets%s",
@@ -1341,10 +1364,14 @@ bool EngineCore::HandleConfigChange() {
         // A child's start request queued before this point is judged by the parents tracked under the
         // new config: what the callback saw tracked and the removed parents recorded no longer count.
         // Moved on under trackedCs_, after the removals (done outside it): the callback reads the
-        // tracked parent and the generation together (IsTrackedParent).
+        // tracked parent and the generation together (IsTrackedParent). The exited parents are judged
+        // by their lineage in the same hold, as the tracked ones are (CleanupRemovedTargets): a child of
+        // one taken off the targets is not picked up; one still a target keeps counting.
+        std::vector<ScopedHandle> releasedExited;   // closed outside the lock (declared before it)
         {
             CSLockGuard lock(trackedCs_);
             targetGeneration_.fetch_add(1);
+            exitedParents_.RetainMatching(targetsAfter, releasedExited);
         }
         removedParents_.Clear();
     }
@@ -1692,7 +1719,7 @@ void EngineCore::ProcessPendingRemovals() {
         // Only a process tracked until now (the control thread is the only one that removes)
         engine_logic::Lineage lineage;
         const bool wasTracked = childQueued[i] && IsTrackedParent(pending[i], nullptr, &lineage);
-        RemoveTrackedProcess(pending[i]);
+        RemoveTrackedProcess(pending[i], /*keepIfExited=*/true);
         if (wasTracked) removedParents_.OnRemoved(pending[i], true, lastSeq, lineage);
     }
 }
@@ -2244,6 +2271,14 @@ bool EngineCore::CheckLowLatencyEtwSession(ULONGLONG now) {
 
 // Periodic maintenance (piggybacks on wakeups)
 void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
+    // Exited parents past the grace: their handles closed (outside the lock). Found only within the
+    // grace in any case (IsTrackedParent), so a late pass does not lengthen it. No wakeup of its own.
+    {
+        std::vector<ScopedHandle> releasedExited;   // closed outside the lock (declared before it)
+        CSLockGuard lock(trackedCs_);
+        exitedParents_.Prune(now, releasedExited);
+    }
+
     // ETW health check (every 30s). The restart goes through RestartETW(), so etwState_ and
     // operationMode_ change together and the recovery check (Phase A) follows; no restart
     // while a recovery check is running.
@@ -3428,8 +3463,9 @@ void EngineCore::InitialScan() {
 bool EngineCore::ApplyOptimization(DWORD pid, const std::wstring& name, bool isChild,
                                     DWORD parentPid, const std::wstring& preResolvedPath,
                                     const engine_logic::Lineage& ancestors) {
-    // Skip if already tracked
-    if (IsTracked(pid)) {
+    // Skip if already tracked, or exited and still held as an exited parent (its own start event that
+    // comes after its exit was handled must not track it again: the held handle lets OpenProcess succeed)
+    if (IsTrackedOrExited(pid)) {
         return false;
     }
 
@@ -3491,8 +3527,9 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
                                               ScopedHandle&& scopedHandle,
                                               const std::wstring& resolvedPath,
                                               const engine_logic::Lineage& ancestors) {
-    // Guard: skip if already tracked or critical (may be called directly from TryApplyByPath)
-    if (IsTracked(pid)) return false;
+    // Guard: skip if already tracked (or exited and held: IsTrackedOrExited) or critical (may be called
+    // directly from TryApplyByPath)
+    if (IsTrackedOrExited(pid)) return false;
     if (IsCriticalProcess(name)) return false;
 
     ULONGLONG now = GetTickCount64();
@@ -3742,7 +3779,7 @@ void CALLBACK EngineCore::OnProcessExit(PVOID lpParameter, BOOLEAN timerOrWaitFi
 }
 
 // Safely remove tracked process with proper wait handle cleanup
-void EngineCore::RemoveTrackedProcess(DWORD pid) {
+void EngineCore::RemoveTrackedProcess(DWORD pid, bool keepIfExited) {
 #ifdef _DEBUG
     {
         DWORD tid = engineControlThreadId_.load(std::memory_order_relaxed);
@@ -3757,12 +3794,34 @@ void EngineCore::RemoveTrackedProcess(DWORD pid) {
     DeferredVerifyContext* deferredCtxToDelete = nullptr;
     HANDLE deferredTimerToDelete   = nullptr;
     HANDLE persistentTimerToDelete = nullptr;
+    std::vector<ScopedHandle> releasedExited;   // closed outside the lock (declared before it)
 
     {
         CSLockGuard lock(trackedCs_);
 
         auto it = trackedProcesses_.find(pid);
         if (it != trackedProcesses_.end()) {
+            // Exited (not one evicted while running): kept as an exited parent in the same hold that
+            // takes it out of the table, so a child's start callback sees it as one or the other. It
+            // takes over a handle to the process (its pid is not reused while held). Both checks are
+            // zero-wait calls. Without a handle it is not kept (its pid could be reused).
+            if (keepIfExited) {
+                TrackedProcess& tp = *it->second;
+                bool hasExited = false;
+                if (tp.waitProcessHandle.get()) {
+                    hasExited = WaitForSingleObject(tp.waitProcessHandle.get(), 0) == WAIT_OBJECT_0;
+                } else if (tp.processHandle.get()) {
+                    DWORD code = 0;
+                    hasExited = GetExitCodeProcess(tp.processHandle.get(), &code) && code != STILL_ACTIVE;
+                }
+                if (hasExited) {
+                    ScopedHandle held = tp.processHandle.get() ? std::move(tp.processHandle)
+                                                               : std::move(tp.waitProcessHandle);
+                    exitedParents_.Add(pid, std::move(held),
+                                       engine_logic::ExtendLineage(tp.lineage, {FoldCase(tp.name), tp.fullPath}),
+                                       GetTickCount64(), releasedExited);
+                }
+            }
             // Extract timer handles for deletion outside lock
             if (it->second->deferredTimer && timerQueue_) {
                 deferredTimerToDelete            = it->second->deferredTimer;
@@ -3838,6 +3897,11 @@ void EngineCore::RemoveTrackedProcess(DWORD pid) {
 bool EngineCore::IsTracked(DWORD pid) const {
     CSLockGuard lock(trackedCs_);
     return trackedProcesses_.find(pid) != trackedProcesses_.end();
+}
+
+bool EngineCore::IsTrackedOrExited(DWORD pid) const {
+    CSLockGuard lock(trackedCs_);
+    return trackedProcesses_.find(pid) != trackedProcesses_.end() || exitedParents_.Holds(pid);
 }
 
 bool EngineCore::IsTargetName(const std::wstring& name) const {
@@ -3929,13 +3993,20 @@ void EngineCore::TryApplyByPath(DWORD pid, const std::wstring& name) {
 }
 
 bool EngineCore::IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration,
-                                 engine_logic::Lineage* lineage) const {
+                                 engine_logic::Lineage* lineage, bool includeExited, bool* exited) const {
+    if (exited) *exited = false;
     CSLockGuard lock(trackedCs_);
     if (targetGeneration) *targetGeneration = targetGeneration_.load();
     auto it = trackedProcesses_.find(parentPid);
-    if (it == trackedProcesses_.end()) return false;
-    if (lineage) *lineage = it->second->lineage;
-    return true;
+    if (it != trackedProcesses_.end()) {
+        if (lineage) *lineage = it->second->lineage;
+        return true;
+    }
+    if (includeExited && exitedParents_.Find(parentPid, GetTickCount64(), lineage)) {
+        if (exited) *exited = true;
+        return true;
+    }
+    return false;
 }
 
 bool EngineCore::GetTrackedPath(DWORD pid, std::wstring& fullPath, engine_logic::Lineage* lineage) const {

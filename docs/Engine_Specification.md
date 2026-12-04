@@ -483,6 +483,12 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
     - 集合が変わらない読み込みでも `CleanupRemovedTargets()` は今までどおり行うが、系譜で判定する (§9.4) ので、何も外さない。
     - 子として追跡するプロセスの系譜の元 (§9.4) も、子とした根拠と同じ条件で選ぶ (`engine_logic::ChildAncestorLineage`): コールバックで写した親の系譜 (`req.parentLineage`) は同じ世代のときだけ、削除した親の記録の系譜は記録が要求を含む (`Covers`) ときだけ使い、両方なら合わせる。どちらもなければ、今追跡中の親の系譜。
     - **残る制限**: 照合の集合が変わった読み込みの後は、その前に読んだ「親は追跡中」(古い世代) と、その前の削除の記録は、要求の処理の時点で数えない。子の要求は、処理の時点で親が追跡されておらず、コールバックでの観測も今の世代のものでなく、その要求の番号を含む削除の記録も残っていなければ、子にしない (取りこぼす側。誤って子にはしない)。親の観測から子の要求の処理までの間 (キューに入れる前でも、キューで待つ間でも) に照合の集合が変わる読み込みがあり、処理の前に親が削除されると、こうなりうる。親の削除が読み込みより前なら、記録は読み込みで消える。読み込みより後でも、親の削除がその要求の受け付けより前なら、記録はその要求を含まない。
+  - **削除の後に届く子 (終了した親の猶予、未リリース)**: 上の 2 つは、親の削除の時点でコールバックが済んでいる子だけを救う。子の ETW の起動のイベントは、低遅延のセッションでも p50 で 18〜28 ms 遅れて届く。そのため、子を起動して数 ms で終了する親 (ランチャー型の対象) は、子のコールバックより先に終了の処理で削除される。すると子は、コールバックの時点で親が追跡中でも処理待ちでもないので、要求がキューに入らなかった (パスの対象があれば入るが、処理の時点で親がいないので子にならない)。対象でない子はどの走査も拾わないので、以後 EcoQoS が外れなかった (実機で、何も続けずに終了するルートの子 20 個中 12〜15 個)。
+    - `ProcessPendingRemovals()` は `RemoveTrackedProcess(pid, keepIfExited = true)` で削除する。終了したプロセス (`waitProcessHandle` の 0 待ち。なければ `processHandle` の `GetExitCodeProcess` が `STILL_ACTIVE` 以外) は、表から消すのと同じ `trackedCs_` の保持の中で `exitedParents_` (`engine_logic::ExitedParents`) に残す。記録はそのプロセスのハンドル (`processHandle`、なければ `waitProcessHandle`) と、系譜に本人の (名前, パス) を足したものを持つ。ハンドルが開いている間、Windows はその PID を別のプロセスに使わないので、猶予の間に同じ PID の別のプロセスの子を誤って拾うことはない。ハンドルがなければ残さない。動いたまま上限で追い出したプロセスは残さない (今までどおり、その後の子は拾わない)。設定の読み込みでの解除 (`CleanupRemovedTargets()`) と停止の最後の処理も残さない。
+    - 記録は `EXITED_PARENT_GRACE_MS` (3 秒) の間、子の親として数える。数えるのは、コールバックの親の読み取りと、要求の処理の時点の親 (`IsTrackedParent(..., includeExited = true)`) の 2 か所だけ。追跡の表と同じ `trackedCs_` の保持の中で、表になければ記録を見るので、子のコールバックが「どちらにもない」親を読むことはない。子は追跡中の親の子と同じに扱い、記録の系譜を引き継ぐ (`req.parentLineage`、処理の時点なら `trackedNow`)。処理の時点で子とする有効な根拠が記録だけのとき (今の表に親がなく、コールバックで見た表の親は世代が変わって数えず、削除した親の記録も要求を含まない) に新しく追跡したら、DEBUG の `[TRACK] Child of exited parent:` を出す。ほかの読み取り (`IsTracked`、スレッドの開始・優先度の低下のイベント、走査の親子の判定、控えの走査、追跡数) は記録を見ない。
+    - 記録は最大 `MAX_EXITED_PARENTS` (256) 件で、超えたら古い順に外す (その親の遅れた子は、以前と同じく取りこぼしうる)。期限切れは `PerformPeriodicMaintenance()` (ループが起きるたび。待機中は Safety Net の 10 秒ごと) と追加のときに外す。読み取りは期限で判定するので、片付けが遅れても猶予は延びない。待機中の起床は増やさない。外したハンドルは `trackedCs_` の外で閉じる。
+    - 照合の集合が変わる設定の読み込みでは、世代を進めるのと同じ `trackedCs_` の保持の中で、系譜が今の対象に当たらない記録を消す (§9.4)。停止のときはすべて消す。残った記録は読み込みの後も親として数えるので、上の「残る制限」のうち、親を終了で削除した場合は、記録が期限内で新しい対象に当たる間は子にする (コールバックで見た古い世代の観測と、消えた削除の記録の代わりに、処理の時点で記録を見つける)。上限による追い出しの場合は、今までどおり子にしない。
+    - 終了したプロセス本人の起動のイベント (走査が先に追跡し、終了の処理の後に届いたもの) や走査で、記録のあるプロセスを追跡し直さない (`IsTrackedOrExited`。`ApplyOptimization`・`ApplyOptimizationWithHandle` の最初の確認)。記録はハンドルを持つので `OpenProcess` が成功し、終了したプロセスを登録してしまうため。期限が過ぎて片付け前の記録も同じ (ハンドルを持つ間、その PID はそのプロセスのもの)。
 - `ProcessEnforcementQueue()` は CRITICAL をバースト制限付きで優先処理し、NON-CRITICAL は PMR arena デデュプ後に処理する。重複の除去は `engine_logic::DedupNonCritical` (純粋関数。PMR arena の順序付きの map) で行い、ETW_THREAD_START は PID ごと、ETW_PRIORITY_CHANGE は (PID, スレッド ID) ごとに 1 件を残す。残す要求の順は最初の出現の順で、番号 (`queueSeq`) はまとめた中で最も新しいものにする (§5.2)。まとめた数は `etwThreadDeduped_`・`prioDeduped_` で数える。
 
 #### 4.3.2 pendingRemovalPids_ (プロセス終了通知キュー)
@@ -501,6 +507,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 `OnProcessExit` は `RegisterWaitForSingleObject` のコールバックとして OS スレッドプール上で呼ばれる。直接 `RemoveTrackedProcess()` を呼ぶとロック競合が発生するため、PID をキューに入れて EngineControlThread に処理を委譲する。
 `ProcessPendingRemovals()` は最大 `MAX_DRAIN_PER_TICK` (256) 件/tick でドレインし、残留時は `hWakeupEvent_` を再シグナルして次 tick に継続する。backlog > 8,192 で `LOG_ALERT` を出力する。
+終了と追い出しは同じキューを通る。終了したプロセスだけを、削除と同じ `trackedCs_` の保持の中で終了した親の記録 (`exitedParents_`) に残す (§4.3.1。未リリース)。
 
 ### 4.4 タイミング定数
 
@@ -1241,6 +1248,7 @@ configChangePending_ = HandleConfigChange()
 - 登録の後に変わるのは、Safety Net が未解決だったパスを解決したときだけ: 本人の (名前, 解決したパス) を足す (`trackedCs_` の下で差し替える)。以後に起動した子は、それを継ぐ。ほかのプロセスは足さない (走査で PID を再利用した別の対象が親に見えても、入らない)。
 - 祖先の集合: ETW の子は §4.3.1 (`ChildAncestorLineage`)。縮退モードの走査の子は、今追跡中の親の系譜。全スキャンの子孫とルートは §12.10 (`ScanAncestorLineages`。子孫には、そのスキャンで登録したルートの今の系譜と (名前, パス) も足す)。30 秒の控えの走査 (`TryApplyIfMissedTarget`) は、一覧の親が追跡中ならその系譜。ETW のルート (名前・パス・ファイル名の救済) は空。
 - 削除した親の記録 (`removedParents_`) は、その親の系譜も持ち、記録と一緒に消える。
+- 終了した親の記録 (`exitedParents_`。§4.3.1) は、系譜に本人の (名前, パス) を足したものを持つ。照合の集合が変わる読み込みでは、世代を進めるのと同じ `trackedCs_` の保持の中で、それが今の対象に当たらない記録を消す (`ExitedParents::RetainMatching`)。外した対象の、終了した親の遅れた子は拾わない。当たる記録は残り、以後に届いた子は今の世代で入る。集合が変わらない読み込みでは何もしない (未リリース)。
 
 ```
 CleanupRemovedTargets()
@@ -1851,7 +1859,10 @@ EngineControlLoop()
 ApplyOptimization(pid, name, isChild, parentPid)
   │
   ├── Guard checks
-  │   ├── IsTracked(pid) → true → return false (二重登録防止)
+  │   ├── IsTrackedOrExited(pid) → true → return false (二重登録防止)
+  │   │     追跡中の PID と、終了した親の記録 (exitedParents_) がハンドルを持つ終了済みの PID
+  │   │     (期限が過ぎて片付け前のものも。Holds)。ハンドルを持つので OpenProcess が成功し、
+  │   │     終了したプロセスを登録してしまうため (§4.3.1)。ApplyOptimizationWithHandle の入口も同じ
   │   └── IsCriticalProcess(name) → true → return false (保護プロセス)
   │
   ├── OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION)
@@ -1911,22 +1922,26 @@ ApplyOptimization(pid, name, isChild, parentPid)
 プロセス終了時のクリーンアップは、ロック競合を回避するため「収集→ロック外処理」パターンで実装される。
 
 ```
-RemoveTrackedProcess(pid)
+RemoveTrackedProcess(pid, keepIfExited = false)
   │
-  │  ──── Phase 1: ロック内でポインタ収集 ────
+  │  ──── Phase 1: ロック内で取り出す ────
   │
   ├── CSLockGuard(trackedCs_)
-  │   ├── deferredTimer → DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)
-  │   │   → deferredCtxToDelete = deferredTimerContext
-  │   ├── persistentTimer → DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)
-  │   │   → timerCtxToDelete = persistentTimerContext
+  │   ├── deferredTimer / deferredTimerContext を取り出す (削除はしない)
+  │   ├── persistentTimer / persistentTimerContext を取り出す (削除はしない)
   │   ├── waitHandleToUnregister = tp->waitHandle
-  │   ├── trackedProcesses_.erase(pid)
+  │   ├── keepIfExited (ProcessPendingRemovals だけ) で、プロセスが終了していれば
+  │   │   (waitProcessHandle の 0 待ち。なければ processHandle の GetExitCodeProcess)
+  │   │   → ハンドル (processHandle、なければ waitProcessHandle) を移して
+  │   │     exitedParents_.Add(pid, ハンドル, 系譜 + 本人) (外した古い記録のハンドルは releasedExited へ)
+  │   ├── trackedProcesses_.erase(pid)   (記録の追加と同じ保持の中。§4.3.1)
   │   └── contextToDelete = waitContexts_[pid], erase
   │
   │  ──── Phase 2: ロック外でカーネル操作 ────
   │
-  ├── UnregisterWaitEx(waitHandle, INVALID_HANDLE_VALUE) ← blocking
+  ├── DeleteTimerQueueTimer(deferredTimer, INVALID_HANDLE_VALUE)   ← blocking
+  ├── DeleteTimerQueueTimer(persistentTimer, INVALID_HANDLE_VALUE) ← blocking
+  ├── UnregisterWaitEx(waitHandle, INVALID_HANDLE_VALUE)           ← blocking
   │
   │  ──── Phase 3: エラー抑制エントリのクリーンアップ ────
   │
@@ -1936,11 +1951,12 @@ RemoveTrackedProcess(pid)
   │  ──── Phase 4: メモリ解放 ────
   │
   └── delete contextToDelete, timerCtxToDelete, deferredCtxToDelete
+      releasedExited のハンドルを閉じる (関数の終わり。ロックの外)
 ```
 
 `INVALID_HANDLE_VALUE` を `UnregisterWaitEx` と `DeleteTimerQueueTimer` に渡すことで、実行中のコールバックが完了するまで blocking する。これにより use-after-free を防止する。
 
-> **設計制約**: `DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)` は `trackedCs_` を保持したまま呼び出される (§12.5 の収集フロー参照)。コールバック (`DeferredVerifyTimerCallback` / `PersistentEnforceTimerCallback`) がコールバック内で `trackedCs_` を取得しないことが、デッドロック回避の必須前提である。将来これらのコールバックを拡張する場合は、この前提が維持されているかを検証し、デッドロックリスクを評価すること。
+> **設計制約**: `DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)` と `UnregisterWaitEx(INVALID_HANDLE_VALUE)` は、`trackedCs_` を保持せずに呼ぶ (上の Phase 2)。今のコールバック (`DeferredVerifyTimerCallback` / `PersistentEnforceTimerCallback` は要求をキューに入れるだけ、`OnProcessExit` は `pendingRemovalCs_` だけ) は `trackedCs_` を取らないが、保持したまま完了を待つと、将来 `trackedCs_` を取るようになったときにデッドロックする。これらの呼び出しをロックの中に移さないこと。ロックの中で行うのは、ハンドルとコンテキストの取り出し、終了した親の記録の追加 (待ち時間 0 の呼び出しだけ)、表からの削除。
 
 ### 12.6 HandleSafetyNetCheck() の詳細
 
@@ -2004,9 +2020,11 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   ├── この順に読む (engine_logic::ReadProcessStart。テストと共有):
   │                 targetName = IsTargetName(imageName)
   │                 parentPending = IsPendingStart(parentPid)   (queueCs_)
-  │                 parentTracked = IsTrackedParent(parentPid, &targetGeneration)
+  │                 parentTracked = IsTrackedParent(parentPid, &targetGeneration, &parentLineage,
+  │                                                 includeExited = true, &parentExited)
   │                   (trackedCs_ の下で、追跡中の親と targetGeneration_ を組で読む。
-  │                    世代は照合の集合が変わる設定の読み込みで、trackedCs_ の下で進む)
+  │                    世代は照合の集合が変わる設定の読み込みで、trackedCs_ の下で進む。
+  │                    表になければ、同じ保持の中で終了した親の記録 exitedParents_ を見る。§4.3.1)
   ├── decision = engine_logic::DecideProcessStart(targetName, parentPending, parentTracked,
   │                                               HasPathTargets())
   │     enqueue     = targetName || parentPending || parentTracked || pathTargets
@@ -2014,7 +2032,7 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
   │
   └── decision.enqueue → EnqueueRequest(ETW_PROCESS_START, pid, parentPid, imageName, imagePath,
                                         earlyParent, parentTracked, targetGeneration,
-                                        parentLineage)
+                                        parentLineage, parentExited)
                   ※ parentLineage: 追跡中の親の系譜 (世代と同じ trackedCs_ の保持で写す。§9.4)
                   ※ ApplyOptimization は呼ばない
                   ※ ETW コールバックスレッドでブロッキング OS 呼び出しを行わない設計
@@ -2025,13 +2043,16 @@ OnProcessStart(pid, parentPid, imageName, imagePath)
 ```
 DispatchEnforcementRequest(ETW_PROCESS_START) [EngineControlLoop 上で実行]
   │
-  ├── IsChildOfTrackedParent(IsTrackedParent(req.parentPid), req.parentTracked,
+  ├── IsChildOfTrackedParent(IsTrackedParent(req.parentPid, includeExited = true), req.parentTracked,
   │                          req.targetGeneration == targetGeneration_,
   │                          removedParents_.Covers(req.parentPid, req.queueSeq))
   │     → ApplyOptimization(isChild=true, parentPid, 祖先 = ChildAncestorLineage(...))
   │       (親の削除の後でも、削除の前に受け付けた子。祖先の系譜は子とした根拠から選ぶ。§4.3.1)
   │     req.earlyParent で、この処理で新しく追跡に加えたら (前後の IsTracked)
   │       → LOG_DEBUG "[TRACK] Early child: <name> (PID: <pid>) parent=<ppid>"
+  │     処理の時点で子とする有効な根拠が終了した親の記録だけ (今の表に親がなく、コールバックで見た
+  │     表の親は数えず〔世代が違う〕、削除した親の記録も要求を含まない) の子を、新しく追跡に加えたら
+  │       → LOG_DEBUG "[TRACK] Child of exited parent: <name> (PID: <pid>) parent=<ppid>"
   ├── IsTargetName(req.imageName)   → ApplyOptimization(isChild=false, parentPid=0)
   ├── HasPathTargets()              → TryApplyByPath(pid, imageName)
   └── 最後に pendingStarts_ から req.pid を減らす (queueCs_。trackedCs_ は持たない)
@@ -2454,6 +2475,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `ImageIdentity`・`Lineage` | 構造体 (名前, パス) と `shared_ptr<const set<ImageIdentity>>` | 追跡中のプロセスの系譜 (自身と追跡の時点の祖先)。登録のときに作り、集合そのものは変えない。Safety Net がパスを解決したときは、本人を足した新しい集合へ差し替える (§9.4) |
 | `ExtendLineage`・`MergeLineage` | `Lineage(const Lineage&, const ImageIdentity&)`・`Lineage(const Lineage&, const Lineage&)` | 系譜に足す・合わせる (すでに含むなら同じ集合を返す) (§9.4) |
 | `ImageMatchesTargets`・`LineageMatchesTargets` | `bool(const ImageIdentity&, const TargetMatchSets&)`・`bool(const Lineage&, const TargetMatchSets&)` | 名前の対象・パス・登録パスのファイル名のどれかに当たるか。設定の読み込みの判定 (§9.4) |
+| `ExitedParents<Holder>` | クラステンプレート (`Add`・`Find`・`Holds`・`Prune`・`RetainMatching`・`Clear`・`Size`) | 終了で削除した追跡中の親を、ハンドル (`Holder`) と系譜とともに猶予の間残す。`Find` は期限内の記録 (子の親の判定)、`Holds` は期限に関係なく記録があるか (ハンドルを持つ終了済みの PID を追跡し直さない)。期限切れと上限を超えた古いものは外し、外したハンドルは呼び出し側がロックの外で閉じる。呼び出し側のロックの下 (`trackedCs_`。§4.3.1) |
 | `ChildAncestorLineage` | `Lineage(const Lineage&, bool, const Lineage&, bool, const Lineage&)` (inline) | ETW の子の祖先の系譜を、子とした根拠と同じ条件で選ぶ (§4.3.1) |
 | `ScanAncestorLineages` | `unordered_map<uint32_t, Lineage>(const ChildIndex&, const vector<uint32_t>&, Own&&)` (テンプレート) | 全スキャンの子孫ごとの祖先の系譜。経路の途中のプロセスすべての分を引き継ぎ、ルートについて合わせる (§12.10) |
 | `TargetMatchSets` | 構造体 (`names`・`paths`・`pathFileNames`・`pathAliasNames`、`==`・`!=`) | 照合の集合の写し。設定の読み込みの前後で比べ、変わったときだけ世代を進め、削除した親の記録を消す (§4.3.1, §9.3) |
@@ -2880,6 +2902,8 @@ IsValidTargetEntry(entry)  ← パス
 | 定数名 | 値 | 説明 |
 |--------|-----|------|
 | `MAX_TRACKED_PROCESSES` | 2,000 | 最大追跡プロセス数 (engine_core.h) |
+| `EXITED_PARENT_GRACE_MS` | 3,000 | 終了で削除した追跡中のプロセスを、子の親として数える猶予 (engine_core.h。§4.3.1) |
+| `MAX_EXITED_PARENTS` | 256 | 終了した親の記録の上限。超えたら古い順に外す (engine_core.h。§4.3.1) |
 | `MAX_PENDING_REMOVALS` | 4,096 | pendingRemoval キュー上限 (engine_core.h) |
 | `MAX_DRAIN_PER_TICK` | 256 | ProcessPendingRemovals 1tick最大ドレイン数 (engine_core.h) |
 | `MAX_RETRY_COUNT` | 5 | この回数を超えて連続で失敗したら `[GIVE_UP]` を DEBUG で出す (強制は続ける。§15.2) |
@@ -3251,6 +3275,11 @@ IsValidTargetEntry(entry)  ← パス
 **周期スキャンの子孫の探索を軽く (Engine)**
 
 - **親 → 子の索引**: 20 秒ごとの全スキャン (`InitialScan`) で、子孫を 1 段たどるたびに全プロセスを見直していた。最初のルートのときに親 → 子の索引を一度だけ作り、それをたどるようにした (`engine_logic::BuildChildIndex`・`CollectDescendantPids`)。収集する子孫と順序は変わらない。探索は再帰でなく反復にした (§12.10)
+
+**子を起動してすぐ終了する親の、子の取りこぼし (Engine)**
+
+- 対象のプロセスが子を起動して数 ms で終了すると (ランチャー型)、終了の処理で親を削除した後に子の ETW の起動のイベントが届き (p50 で 18〜28 ms 遅れる)、子を追跡しなかった。対象でない子はどの走査も拾わないので、以後 EcoQoS が外れなかった (実機で、何も続けずに終了するルートの子 20 個中 12〜15 個)。
+- 終了で削除した追跡中のプロセスを、ハンドルと系譜とともに 3 秒の間「終了した親」として残し (`engine_logic::ExitedParents`、最大 256 件)、その間に届いた子を、追跡中の親の子と同じに扱う。削除と同じ `trackedCs_` の保持の中で残すので、子のコールバックが親を見失うことはない。ハンドルを持つ間、その PID は別のプロセスに使われない。動いたまま上限で追い出したプロセスは残さない。照合の集合が変わる読み込みでは、系譜が今の対象に当たらない記録を消す。期限切れは既存の定期処理で外し、待機中の起床は増やさない。DEBUG のログ `[TRACK] Child of exited parent:` を足した (§4.3.1, §4.3.2, §9.4, §12.7)。
 
 **設定の読み込みと親の終了が重なったときの子の取りこぼし (Engine)**
 

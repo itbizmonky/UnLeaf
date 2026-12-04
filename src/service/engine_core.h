@@ -58,6 +58,8 @@ struct EnforcementRequest {
     engine_logic::Lineage parentLineage; // ETW_PROCESS_START: the parent's, if it was tracked at the callback
     bool earlyParent = false; // ETW_PROCESS_START: queued only because its parent's start request was still
                               // pending (not yet tracked) at the callback (engine_logic::DecideProcessStart)
+    bool parentExited = false; // ETW_PROCESS_START: the parent seen at the callback was an exited one
+                               // (exitedParents_), not one in the tracked table
 #ifdef UNLEAF_PERF_TRACE
     // Measurement trace only: the times of the ETW event this request was built for (0 if not in a callback)
     uint64_t perfEventFt = perf::tl_eventFt;
@@ -432,8 +434,9 @@ private:
     // Callback when a tracked process exits
     static void CALLBACK OnProcessExit(PVOID lpParameter, BOOLEAN timerOrWaitFired);
 
-    // Remove tracking for a process
-    void RemoveTrackedProcess(DWORD pid);
+    // Remove tracking for a process. `keepIfExited` (ProcessPendingRemovals only): a process that has
+    // exited is kept in exitedParents_ for its children's late start events
+    void RemoveTrackedProcess(DWORD pid, bool keepIfExited = false);
 
     // Stateless pulse enforcement (Set-only, no Get)
     bool PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive);
@@ -476,6 +479,9 @@ private:
 
     // Check if PID is being tracked
     bool IsTracked(DWORD pid) const;
+    // Tracked, or an exited process still held in exitedParents_ (its pid is still that process): not
+    // to be tracked again (a late start event or a scan of a process that has exited)
+    bool IsTrackedOrExited(DWORD pid) const;
 
     // Check if this is a target process name (name-only set)
     bool IsTargetName(const std::wstring& name) const;
@@ -528,9 +534,12 @@ private:
     bool CheckLowLatencyEtwSession(ULONGLONG now);
 
     // Check if parent is being tracked. `targetGeneration` (if given): targetGeneration_, read under the
-    // same trackedCs_ hold; `lineage` (if given): the tracked parent's (left as it is when not tracked)
+    // same trackedCs_ hold; `lineage` (if given): the tracked parent's (left as it is when not tracked).
+    // `includeExited`: a parent removed on its exit within the grace (exitedParents_) counts too, read
+    // under the same hold; `exited` (if given) tells it was one of those.
     bool IsTrackedParent(DWORD parentPid, uint32_t* targetGeneration = nullptr,
-                         engine_logic::Lineage* lineage = nullptr) const;
+                         engine_logic::Lineage* lineage = nullptr, bool includeExited = false,
+                         bool* exited = nullptr) const;
     // The stored path (and lineage, if asked) of a tracked process; false when not tracked
     bool GetTrackedPath(DWORD pid, std::wstring& fullPath, engine_logic::Lineage* lineage = nullptr) const;
     // Check if a process start request of the parent is queued and not yet dispatched (pendingStarts_)
@@ -621,6 +630,12 @@ private:
     // Tracked processes (PID -> TrackedProcess)
     std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
     mutable CriticalSection trackedCs_;
+    // Tracked processes removed on their exit (ProcessPendingRemovals), each holding a handle to the
+    // exited process (its pid is not reused while held), for EXITED_PARENT_GRACE_MS: a child whose start
+    // event comes after its parent's removal is still a child (IsTrackedParent with includeExited, by
+    // the callback and the dispatch only). Added in the same trackedCs_ hold that takes the process out
+    // of trackedProcesses_. Guarded by trackedCs_; released handles are closed outside it.
+    engine_logic::ExitedParents<ScopedHandle> exitedParents_{EXITED_PARENT_GRACE_MS, MAX_EXITED_PARENTS};
 
     // Wait callback context tracking for safe cleanup
     std::map<DWORD, WaitCallbackContext*> waitContexts_;
@@ -899,6 +914,11 @@ private:
 
     // trackedProcesses_ hard cap (§9.00 Eviction)
     static constexpr size_t MAX_TRACKED_PROCESSES = 2000;
+
+    // exitedParents_: how long a tracked process removed on its exit still counts as a child's parent
+    // (the ETW start event of a child comes 18-28 ms late at p50), and how many are kept at most
+    static constexpr ULONGLONG EXITED_PARENT_GRACE_MS = 3000;
+    static constexpr size_t    MAX_EXITED_PARENTS     = 256;
 
     // pendingRemovalPids_ saturation guard (§9.01)
     static constexpr size_t MAX_PENDING_REMOVALS = 4096;

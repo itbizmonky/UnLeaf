@@ -1596,6 +1596,12 @@ struct ChildModel {
     RemovedParents removed;
     uint64_t seq = 0;
     uint32_t generation = 0;
+    // the parents removed on their exit (EngineCore::exitedParents_), read with the tracked table by the
+    // callback and the dispatch; `now` is the clock they are read at
+    engine_logic::ExitedParents<std::unique_ptr<uint32_t>> exited{3000, 256};
+    std::vector<std::unique_ptr<uint32_t>> released;
+    uint64_t now = 1000;
+    bool TrackedOrExited(uint32_t pid) const { return tracked.count(pid) == 1 || exited.Find(pid, now); }
     struct Req { uint32_t pid, parent; bool parentTracked; uint64_t seq; uint32_t generation; Lineage parentLineage; };
     // the lineage of each pid as it was last tracked (kept after a removal, as the callback's copy is)
     std::map<uint32_t, Lineage> lineages;
@@ -1626,7 +1632,7 @@ struct ChildModel {
                 if (beforeTrackedRead) beforeTrackedRead();
                 return pending;
             },
-            [&](uint32_t& g) { g = generation; return tracked.count(parent) == 1; });
+            [&](uint32_t& g) { g = generation; return TrackedOrExited(parent); });
         return {r.parentTracked, r.targetGeneration};
     }
     // the callback queues what it read earlier (other steps may run in between)
@@ -1634,22 +1640,28 @@ struct ChildModel {
         starts.Add(pid, parent);
         return {pid, parent, seen.tracked, ++seq, seen.generation, seen.tracked ? Of(parent) : Lineage{}};
     }
-    void RemoveTracked(uint32_t pid) {
+    // ProcessPendingRemovals: `hasExited` (an exit, not an eviction of a running process) keeps it as
+    // an exited parent in the same step that untracks it
+    void RemoveTracked(uint32_t pid, bool hasExited = false) {
         const bool childQueued = starts.ContainsChildOf(pid);
         const uint64_t lastSeq = seq;
-        const bool wasTracked = childQueued && tracked.count(pid) == 1;
+        const bool isTracked = tracked.count(pid) == 1;
+        const bool wasTracked = childQueued && isTracked;
         tracked.erase(pid);
+        if (isTracked && hasExited) exited.Add(pid, std::make_unique<uint32_t>(pid), Of(pid), now, released);
         if (wasTracked) removed.OnRemoved(pid, true, lastSeq, Of(pid));
     }
     // the dispatch: true if tracked as a child
     bool Dispatch(const Req& r) {
-        const bool parentNow = tracked.count(r.parent) == 1;
+        Lineage exitedLineage;
+        const bool parentNow = tracked.count(r.parent) == 1 || exited.Find(r.parent, now, &exitedLineage);
         const bool sameGen = r.generation == generation;
         const bool covered = removed.Covers(r.parent, r.seq);
         const bool child = IsChildOfTrackedParent(parentNow, r.parentTracked, sameGen, covered);
         if (child) {
             const Lineage ancestors = engine_logic::ChildAncestorLineage(
-                r.parentLineage, sameGen, removed.LineageOf(r.parent), covered, parentNow ? Of(r.parent) : Lineage{});
+                r.parentLineage, sameGen, removed.LineageOf(r.parent), covered,
+                tracked.count(r.parent) == 1 ? Of(r.parent) : exitedLineage);
             tracked.insert(r.pid);
             lineages[r.pid] = ExtendLineage(ancestors, Image(r.pid));
         }
@@ -1672,6 +1684,7 @@ struct ChildModel {
             if (!engine_logic::LineageMatchesTargets(Of(pid), targets)) untracked.insert(pid);
         }
         ConfigReload(untracked, targetsChanged);
+        if (targetsChanged) exited.RetainMatching(targets, released);
     }
 };
 }  // namespace
@@ -1885,6 +1898,167 @@ TEST(LineageReloadTest, OrphansFollowTheirLineage) {
     EXPECT_EQ(m.tracked, (std::set<uint32_t>{300}));
     m.ReloadTargets({{L"other.exe"}, {}, {}, {}});
     EXPECT_TRUE(m.tracked.empty());
+}
+
+// [ENG-11] A parent that starts a child and exits at once: its exit is handled before the child's start
+// event comes (ETW delivers it tens of ms late). Within the grace the callback sees the exited parent
+// as tracked, and the child is tracked with the parent's lineage.
+TEST(ExitedParentsTest, ChildStartedAfterTheParentsExitIsAChildWithinTheGrace) {
+    ChildModel m;
+    m.TrackRoot(100);
+    m.RemoveTracked(100, /*hasExited=*/true);
+    EXPECT_TRUE(m.tracked.empty());
+    m.now += 30;
+    const auto seen = m.ReadParent(100);
+    EXPECT_TRUE(seen.tracked);
+    EXPECT_TRUE(m.Dispatch(m.QueueSeen(200, 100, seen)));
+    EXPECT_EQ(m.tracked, (std::set<uint32_t>{200}));
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(m.Of(200), {{L"p100.exe"}, {}, {}, {}}));
+}
+
+// With path targets every start is queued: the callback read the parent before it was tracked (not
+// seen), the parent was tracked and its exit handled before the child's dispatch. Not covered by the
+// removed parents (no child was queued at the removal): only the exited parent found by the dispatch
+// makes it a child, with the parent's lineage.
+TEST(ExitedParentsTest, DispatchFindsTheExitedParentTheCallbackDidNotSee) {
+    ChildModel m;
+    const auto seen = m.ReadParent(100);
+    EXPECT_FALSE(seen.tracked);
+    m.TrackRoot(100);
+    m.RemoveTracked(100, true);
+    const auto child = m.QueueSeen(200, 100, seen);
+    EXPECT_FALSE(m.removed.Covers(100, child.seq));
+    EXPECT_TRUE(m.Dispatch(child));
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(m.Of(200), {{L"p100.exe"}, {}, {}, {}}));
+}
+
+TEST(ExitedParentsTest, ChildAfterTheGraceIsNotAChild) {
+    ChildModel m;
+    m.TrackRoot(100);
+    m.RemoveTracked(100, true);
+    m.now += 3000;
+    const auto seen = m.ReadParent(100);
+    EXPECT_FALSE(seen.tracked);
+    EXPECT_FALSE(m.Dispatch(m.QueueSeen(200, 100, seen)));
+    EXPECT_TRUE(m.tracked.empty());
+}
+
+// A parent evicted while it runs is not kept: its later children are not picked up (as before)
+TEST(ExitedParentsTest, ParentEvictedWhileRunningIsNotKept) {
+    ChildModel m;
+    m.TrackRoot(100);
+    m.RemoveTracked(100, /*hasExited=*/false);
+    EXPECT_EQ(m.exited.Size(), 0u);
+    const auto seen = m.ReadParent(100);
+    EXPECT_FALSE(seen.tracked);
+    EXPECT_FALSE(m.Dispatch(m.QueueSeen(200, 100, seen)));
+}
+
+// A config reload that changes the targets keeps only the exited parents whose lineage is still a target
+TEST(ExitedParentsTest, ReloadThatChangesTheTargetsKeepsOnlyTheMatchingOnes) {
+    ChildModel m;
+    m.TrackRoot(100);
+    m.TrackRoot(101);
+    m.RemoveTracked(100, true);
+    m.RemoveTracked(101, true);
+    m.ReloadTargets({{L"p101.exe"}, {}, {}, {}});
+    EXPECT_FALSE(m.ReadParent(100).tracked);
+    const auto seen = m.ReadParent(101);
+    EXPECT_TRUE(seen.tracked);
+    EXPECT_FALSE(m.Dispatch(m.Queue(200, 100, false)));
+    EXPECT_TRUE(m.Dispatch(m.QueueSeen(201, 101, seen)));
+    EXPECT_EQ(m.released.size(), 1u);           // the handle of 100 is released
+}
+
+TEST(ExitedParentsTest, FoundUntilTheExpiry) {
+    engine_logic::ExitedParents<std::unique_ptr<int>> e{3000, 4};
+    std::vector<std::unique_ptr<int>> released;
+    const Lineage l = ExtendLineage({}, {L"a.exe", L""});
+    e.Add(10, std::make_unique<int>(10), l, 1000, released);
+    Lineage got;
+    EXPECT_TRUE(e.Find(10, 1000, &got));
+    EXPECT_EQ(got, l);
+    EXPECT_TRUE(e.Find(10, 3999));
+    EXPECT_FALSE(e.Find(10, 4000));
+    EXPECT_FALSE(e.Find(11, 1000));
+    e.Prune(3999, released);
+    EXPECT_EQ(e.Size(), 1u);
+    e.Prune(4000, released);
+    EXPECT_EQ(e.Size(), 0u);
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(*released[0], 10);
+}
+
+// Held until taken out, expired or not (the pid is still that exited process): not tracked again
+TEST(ExitedParentsTest, HoldsUntilTakenOutEvenAfterTheExpiry) {
+    engine_logic::ExitedParents<std::unique_ptr<int>> e{3000, 4};
+    std::vector<std::unique_ptr<int>> released;
+    e.Add(10, std::make_unique<int>(10), {}, 1000, released);
+    EXPECT_TRUE(e.Holds(10));
+    EXPECT_FALSE(e.Find(10, 4000));
+    EXPECT_TRUE(e.Holds(10));
+    EXPECT_FALSE(e.Holds(11));
+    e.Prune(4000, released);
+    EXPECT_FALSE(e.Holds(10));
+}
+
+TEST(ExitedParentsTest, SamePidReplacesAndReleasesTheOld) {
+    engine_logic::ExitedParents<std::unique_ptr<int>> e{3000, 4};
+    std::vector<std::unique_ptr<int>> released;
+    e.Add(10, std::make_unique<int>(1), {}, 1000, released);
+    e.Add(10, std::make_unique<int>(2), ExtendLineage({}, {L"b.exe", L""}), 2000, released);
+    EXPECT_EQ(e.Size(), 1u);
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(*released[0], 1);
+    EXPECT_TRUE(e.Find(10, 4500));              // the new record's expiry
+    e.Prune(4500, released);                    // the old order entry is skipped, not the new record
+    EXPECT_EQ(e.Size(), 1u);
+    e.Prune(5000, released);
+    EXPECT_EQ(e.Size(), 0u);
+    ASSERT_EQ(released.size(), 2u);
+    EXPECT_EQ(*released[1], 2);
+}
+
+TEST(ExitedParentsTest, OverTheLimitTheOldestGoFirst) {
+    engine_logic::ExitedParents<std::unique_ptr<int>> e{3000, 2};
+    std::vector<std::unique_ptr<int>> released;
+    e.Add(1, std::make_unique<int>(1), {}, 1000, released);
+    e.Add(2, std::make_unique<int>(2), {}, 1001, released);
+    e.Add(3, std::make_unique<int>(3), {}, 1002, released);
+    EXPECT_EQ(e.Size(), 2u);
+    EXPECT_FALSE(e.Find(1, 1002));
+    EXPECT_TRUE(e.Find(2, 1002));
+    EXPECT_TRUE(e.Find(3, 1002));
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(*released[0], 1);
+}
+
+// Every holder added is released once: replaced, over the limit, expired, not matching, cleared
+TEST(ExitedParentsTest, EveryHolderIsReleasedOnce) {
+    engine_logic::ExitedParents<std::unique_ptr<int>> e{3000, 3};
+    std::vector<std::unique_ptr<int>> released;
+    const TargetMatchSets t{{L"keep.exe"}, {L"c:\\p\\keep2.exe"}, {L"keep3.exe"}, {}};
+    int added = 0;
+    auto add = [&](uint32_t pid, const std::wstring& name, const std::wstring& path, uint64_t now) {
+        e.Add(pid, std::make_unique<int>(++added), ExtendLineage({}, {name, path}), now, released);
+    };
+    add(1, L"drop.exe", L"", 1000);
+    add(1, L"keep.exe", L"", 1001);             // replaces
+    add(2, L"x.exe", L"c:\\p\\keep2.exe", 1002);
+    add(3, L"keep3.exe", L"", 1003);
+    add(4, L"drop.exe", L"", 1004);             // over the limit: 1 goes
+    e.RetainMatching(t, released);              // 4 goes; 2 and 3 stay (by path, by file name)
+    EXPECT_EQ(e.Size(), 2u);
+    EXPECT_TRUE(e.Find(2, 1004));
+    EXPECT_TRUE(e.Find(3, 1004));
+    add(5, L"keep.exe", L"", 5000);             // 2 and 3 expired: taken out first
+    EXPECT_EQ(e.Size(), 1u);
+    e.Clear(released);
+    EXPECT_EQ(e.Size(), 0u);
+    ASSERT_EQ(released.size(), static_cast<size_t>(added));
+    std::set<int> ids;
+    for (const auto& h : released) { ASSERT_TRUE(h); ids.insert(*h); }
+    EXPECT_EQ(ids.size(), static_cast<size_t>(added));
 }
 
 TEST(LineageTest, ExtendKeepsTheSamePointerForAKnownImage) {
