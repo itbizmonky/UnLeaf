@@ -623,6 +623,8 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
   - 検証中に EcoQoS ON → `violationCount++`, PulseEnforceV6 再実行, 検証シーケンスリセット (step 1 から再開)
   - `violationCount >= 3` → **PERSISTENT** (全タイマーキャンセル後、persistent タイマー開始)
 - AGGRESSIVE の間も、優先度の低下では確認する (ETW Thread Start は見ない)。EcoQoS が ON なら、遅延検証での違反と同じに扱う (下の「優先度の低下での確認」)
+- 1 段の判断 (EcoQoS が外れていれば次の段か STABLE、付いていれば違反として段 1 からのやり直しか PERSISTENT) は `engine_logic::StepAggressiveVerification` が決める。要求の照合と段 0 は `EngineCore` に残る (未リリース。挙動は以前と同じ)
+- **要求が届かないとき** (未リリース): 遅延検証の要求がキューで捨てられた (CRITICAL の上限)、またはタイマーを作れなかったときは、Safety Net が同じ要求を積み直すか、段 1 から予約し直す (§12.6)。以前は、次の段に進まずに AGGRESSIVE のまま残った
 
 #### STABLE フェーズ
 
@@ -1281,8 +1283,8 @@ CleanupRemovedTargets()
 - パスの対象があるときの名前の対象のルート: 毎回外れて、直後の全スキャンで追跡し直していた (フェーズと違反の回数が消える)。
 
 **残る制限**:
-- 系譜は登録の時点の記録なので、次の場合は子孫が外れる。(a) 追跡の後に祖先を対象に加え、子孫自身の対象を外した。(b) 子孫に渡した祖先の系譜に、祖先の解決済みのパスが入っていなかった (渡した後に Safety Net が解決した。ETW の子がコールバックで写した系譜だけを使う場合、写した後の解決は入らない。削除した親の記録も使う場合は、記録の時点の系譜が入る。§4.3.1) うえで、名前の指定を外して、ファイル名の違う別名のリンクの指定だけを残した。どちらも、同じ読み込みの `InitialScan()` が対象のルートから子孫まで辿れれば、祖先の系譜つきで追跡し直す。祖先や途中の親が終了していると辿れない。
-- 走査の親子の関係は親の PID だけで判断する (以前と同じ)。終了した対象の PID を別の対象が引き継ぐと、残った子はその対象の子に見え、走査で追跡し直すことがある。追跡済みのプロセスの系譜は走査で変えないので、その対象が終了していれば、元の対象を外したときに外れる。
+- 系譜は登録の時点の記録なので、次の場合は子孫が外れる。(a) 追跡の後に祖先を対象に加え、子孫自身の対象を外した。(b) 子孫に渡した祖先の系譜に、祖先の解決済みのパスが入っていなかった (渡した後に Safety Net が解決した。ETW の子がコールバックで写した系譜だけを使う場合、写した後の解決は入らない。削除した親の記録も使う場合は、記録の時点の系譜が入る。§4.3.1) うえで、名前の指定を外して、ファイル名の違う別名のリンクの指定だけを残した。どちらも、同じ読み込みの `InitialScan()` が子孫まで辿れれば、祖先の系譜つきで追跡し直す。走査は設定のルートに加えて追跡中の起点 (§12.10) からも辿るので、対象の祖先が終了していても、途中の親が追跡中なら辿れる。途中の親も終了していると辿れない。
+- 走査の親子の関係は、親と子の生成の順で確かめる (§12.10 の `DropReusedParentLinks`。親の方が新しいリンクは落とす)。順が分からない・同じとき、親が一覧にないときは、親の PID だけで判断する。終了した対象の PID を別の対象が引き継ぎ、順で見分けられないと、残った子はその対象の子に見え、走査で追跡し直すことがある。追跡済みのプロセスの系譜は走査で変えないので、その対象が終了していれば、元の対象を外したときに外れる。
 
 ### 9.5 JSON マイグレーション
 
@@ -1988,6 +1990,26 @@ HandleSafetyNetCheck()
   │       └── 各 PID: ClearThreadThrottlingForProcessIfOn(pid)
   │           (ロックの中: 追跡中のプロセスのハンドルが、その間 PID の再利用を防ぐ)
   │
+  ├── RecoverLostDeferredRequests()  (届かなかった遅延検証の要求。未リリース)
+  │   ├── CSLockGuard(trackedCs_): ハンドルのある追跡中のプロセスごとに
+  │   │   engine_logic::DecideDeferredRecovery(pid, phase, 文脈の有無, 文脈の段, 文脈の番号,
+  │   │                                        deferredDueTime, phaseStartTime, now,
+  │   │                                        DEFERRED_VERIFY_OVERDUE_MS)
+  │   │   ├── 文脈あり、予定の時刻 (0 は不明) を猶予より過ぎた → 積み直し (同じ段・同じ番号)
+  │   │   │   フェーズは問わない (STABLE・PERSISTENT の段 0 の確かめ直しも同じ枠)
+  │   │   ├── 文脈なしで AGGRESSIVE、フェーズの開始から猶予を過ぎた → 段 1 から予約し直す
+  │   │   │   (タイマーを作れなかった)
+  │   │   └── それ以外 → 何もしない
+  │   └── ロックの外で:
+  │       ├── 積み直し → EnqueueRequest(pid, DEFERRED_VERIFICATION, 段, 番号)
+  │       │   (空のキューに積めば enforcementRequestEvent_ を SetEvent)
+  │       ├── 予約し直し → ScheduleDeferredVerification(pid, 1)
+  │       ├── 数えるのは受け付けられたものだけ (キューに入った・タイマーを作れた)。
+  │       │   0 件なら何も記録しない (次の Safety Net で再び試す)
+  │       ├── deferredRecoveredCount_ に加える ([DIAG] の deferredRequeued)
+  │       └── 1 回に 1 行: LOG_INFO "[SAFETY] Deferred verification requests that never came,
+  │                                  queued again: N of M (first found: <name> PID:<pid> step=<段>)"
+  │
   ├── pidsToCheck.empty() && policyRetries.empty() → return
   │
   ├── 各 PID について:
@@ -2005,7 +2027,9 @@ HandleSafetyNetCheck()
               └── violationCount >= 3 → PERSISTENT
 ```
 
-**重要**: Safety Net は `HandleSafetyNetCheck()` から直接 `ProcessEnforcementQueue()` を呼ぶため、キューを経由した後すぐに処理される。WFMO の次回 wakeup を待つ必要がない。
+**重要**: Safety Net は `HandleSafetyNetCheck()` から直接 `ProcessEnforcementQueue()` を呼ぶため、`pidsToCheck` か `policyRetries` があれば、キューを経由した後すぐに処理される。WFMO の次回 wakeup を待つ必要がない。どちらもなく上の `return` で終わるとき (AGGRESSIVE の対象だけが残るときなど) は、その場ではキューを処理せず、`RecoverLostDeferredRequests()` が積み直したときの `enforcementRequestEvent_` による次の起床で、制御ループがキューの処理を始める。どちらの場合も、積み直した要求は CRITICAL のキューの末尾に入るので、個々の要求がいつ処理されるかは、キューの順序と 1 回に取り出す件数の上限で決まる (§4.3)。
+
+**届かなかった遅延検証の要求** (未リリース): 遅延検証のタイマーは一度だけ動き、コールバックは要求をキューに積むだけ (§13.2)。CRITICAL のキューが満杯 (`ENFORCEMENT_QUEUE_HARD_LIMIT`) だと新しい要求は捨てられ、タイマーは二度と動かないので、以前は AGGRESSIVE のまま次の段に進まなかった (Safety Net は STABLE だけ、ThreadStart は AGGRESSIVE を除き、走査は追跡済みを登録し直さない)。今は Safety Net が同じ要求を積み直す。元の要求がまだキューにあっても、先に処理された方がタイマーを外して次の段を新しい番号で予約し、後の方は番号の照合 (`IsCurrentDeferredRequest`) で捨てられる。積み直しも落ちれば、次の Safety Net (10 秒後) で再び積む。
 
 ### 12.7 OnProcessStart() / OnThreadStart() の詳細
 
@@ -2275,39 +2299,49 @@ InitialScan()
   │
   ├── Phase 2: ルートを集め、子孫を収集し、系譜を求めてから登録する (未リリース)
   │   │
-  │   ├── collectDescendants(rootPid, out):
-  │   │   最初のルートのときに、processMap から親 → 子の索引を一度だけ作る
-  │   │   (engine_logic::BuildChildIndex。子は PID の昇順。クリティカルプロセスは入れない)
-  │   │   索引で rootPid の子孫を深さ優先で収集 (engine_logic::CollectDescendantPids。反復)
-  │   │   クリティカルプロセスは収集もたどりもしない
-  │   │   循環ガード: 呼び出し (ルート) ごとの visited 集合 (ルート自身を含む) に
-  │   │   登録済みの PID は収集・たどらない
+  │   ├── 子の索引 (ensureIndex): ルートか追跡中のプロセスがあるときに、processMap から
+  │   │   親 → 子の索引を一度だけ作る (engine_logic::BuildChildIndex。子は PID の昇順。
+  │   │   クリティカルプロセスは入れない: 収集もたどりもしない)。2. と 3. も同じ索引を使う
   │   │
-  │   ├── 1. ルートを集める (この段階では何も登録しない)
+  │   ├── 1. 設定のルートを集める (この段階では何も登録しない)
   │   │   ├── 名前のルート: 名前が名前の対象
   │   │   └── パスのルート (パスの対象があるとき): 名前が登録パスのファイル名か実体のファイル名で、
   │   │       名前の対象でなく、クリティカルでない。追跡中なら保存済みのパスで、未追跡なら
   │   │       OpenProcess と ResolveProcessPath で、登録パスに完全一致するもの
   │   │       (未追跡のハンドルは登録に引き継ぐ。追跡中のパスのルートも子孫を辿る)
-  │   ├── 2. 各ルートの子孫を収集 (collectDescendants)。追跡していないものがなければ
-  │   │      ここで終わる (ふだんの周期スキャン)
-  │   ├── 3. 系譜の元 (engine_logic::ScanAncestorLineages): 各ルートから辿り、経路の途中の
-  │   │      プロセスすべて (ルートでなくても) の分を子孫に引き継ぐ。各プロセスの分は、
-  │   │      追跡中なら系譜と (名前, 保存パス)、未追跡なら (名前, 解決したパス。なければ空)。
+  │   ├── 2. 追跡中の起点 (engine_logic::SelectTrackedScanRoots): 一覧にある追跡中のプロセス
+  │   │      (制御ハンドルか終了待ちのハンドルを持つもの。ハンドルがある間は PID が別の
+  │   │      プロセスに渡らない) のうち、設定のルートとその子孫 (覆われたもの) のどれでもない
+  │   │      ものがあるときだけ選ぶ。一覧の上の祖先に追跡中か覆われたプロセスがないもの
+  │   │      (最上位)。対象のランチャーが終了して子だけが残ったとき、その子が ETW の通知を
+  │   │      落とした孫の起点になる。親のリンクの循環 (PID の再利用) は辿るのを止める。
+  │   │      ほかの起点から届かない追跡中のプロセスは循環の下にあるので、その循環の上の
+  │   │      追跡中のプロセスのうち最小の PID を起点にする (循環の下の枝は、そこから届く)
+  │   ├── 3. 子孫と系譜 (engine_logic::PlanScanDescendants): 起点の並び (設定のルート、
+  │   │      追跡中の起点の順) の各起点から CollectDescendantPids (深さ優先、反復、起点ごとの
+  │   │      visited 集合で循環を止める) で辿り、追跡していないものを、最初に届いた起点の子として
+  │   │      並べる (同じ PID を 2 回並べない)。追跡していない子孫も、追跡していない設定の
+  │   │      ルートもなければここで終わる (ふだんの周期スキャン)。あれば系譜の元を求める
+  │   │      (engine_logic::ScanAncestorLineages): 各起点から辿り、経路の途中のプロセスすべて
+  │   │      (起点でなくても) の分を子孫に引き継ぐ。各プロセスの分は、追跡中なら系譜と
+  │   │      (名前, 保存パス)、未追跡なら (名前, 解決したパス。なければ空)。
   │   │      未追跡の名前のルートは、名前がパスの対象のファイル名か実体のファイル名でもあれば、
   │   │      1. でパスを解決しておく (入れ子のルートのどれから先に子孫を登録しても届くように)。
-  │   │      複数のルートから届けば合わせる。ルートの順序や、ルートを登録できたか
+  │   │      複数の起点から届けば合わせる。起点の順序や、ルートを登録できたか
   │   │      (OpenProcess の失敗など) に依らない
-  │   └── 4. 登録: 名前のルートとその子孫、次にパスのルートとその子孫。未追跡のものを
-  │       ├── ApplyOptimizationFromScan(pid, name, isChild=false, 0, 祖先)
-  │       └── ApplyOptimizationFromScan(childPid, childName, isChild=true, rootPid,
-  │                                     祖先 ∪ ルートの今の系譜と (名前, 保存パス))
-  │           (ルートの今の分: 3. でパスを取らなかった名前のルートが、登録で解決したパスも
+  │   └── 4. 登録: 名前のルートとその子孫、パスのルートとその子孫、追跡中の起点の子孫の順。
+  │       未追跡のものを
+  │       ├── ApplyOptimizationFromScan(pid, name, isChild=false, 0, 祖先)   (設定のルート)
+  │       └── ApplyOptimizationFromScan(childPid, childName, isChild=true, 起点の PID,
+  │                                     祖先 ∪ 起点の今の系譜と (名前, 保存パス))
+  │           (起点の今の分: 3. でパスを取らなかった名前のルートが、登録で解決したパスも
   │            子孫に渡すため。入れ子のルートの実体パスは 3. で渡る)
   │       (ApplyOptimizationFromScan: ApplyOptimization と同じ。新しく追跡に加えたら
   │        LOG_DEBUG "[SCAN] Picked up: ..."。§12.7)
   │       追跡済みのプロセスの系譜は変えない (PID を再利用した別の対象が親に見えても、入らない)
 ```
+
+**追跡中の起点** (未リリース): 以前は、起点が設定の名前・パスに合うプロセスだけだった。対象のランチャーが終了した後、追跡中の子が起動した孫の ETW の通知を落とすと、孫へ届く起点がなく、20 秒の全スキャンも 30 秒の控えの走査 (候補自身が対象の名前に合うときだけ) も拾わなかった (縮退モードの走査は、親が追跡中なら拾う)。追跡中の起点の子孫は、その起点の系譜を引き継ぐので、設定の再読み込みの判定 (§9.4) も以前の子と同じ。負荷: 追跡中のプロセスがあるときは毎回、子の索引を作り、設定のルートの子孫を集めて覆われたかを確かめる。全部が覆われていれば起点の選択はしない。起点の選択は同じ索引を使う。設定のルートも子孫もすべて追跡済みなら、系譜を求めずに終わる。
 
 **プロセスの一覧の取得 (`process_list.cpp`、未リリース)**:
 
@@ -2415,6 +2449,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 生成: ScheduleDeferredVerification() → new DeferredVerifyContext{engine, pid, step, seq, process}
       seq = ++deferredTimerSeq_ (タイマーごとに一意。持続タイマーの context は 0)
 保存: tp->deferredTimerContext = context  (one-shot)
+      tp->deferredDueTime = 今 + 遅延 (one-shot。作れなければ 0。外すとき 0 に戻す。§12.6 の積み直し)
       tp->persistentTimerContext = context (recurring)
 破棄:
   - DispatchEnforcementRequest(DEFERRED_VERIFICATION) → 発火したタイマーのハンドルと context を
@@ -2468,6 +2503,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `DeferredVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 遅延検証タイマー遅延計算 |
 | `FirstTrackingVerifyDelayMs` | `uint32_t(uint8_t, const EnginePolicy&) noexcept` | 低遅延の設定で新しく追跡したプロセスの最初の強制の後の遅延検証の遅延 (6 段階。§5.2) |
 | `NextDeferredVerifyDelayMs` | `uint32_t(bool, uint8_t, uint64_t, const EnginePolicy&) noexcept` | clean だった遅延検証の次の確認までの時間 (0 = 終わり。低遅延の設定での最初の強制の後は 6 段階、違反の後と以前の設定での最初の強制の後は 3 段階。最初の強制の後の途中で違反したときは、その 6 段階の残りの時刻まで。§5.2) |
+| `StepAggressiveVerification` | `AggressiveStep(bool ecoQosOn, uint8_t step, bool firstTracking, uint64_t sinceFirstMs, uint32_t violationCount, const EnginePolicy&) noexcept` | AGGRESSIVE の遅延検証の 1 段 (段 1 以上): 次の段の予約・STABLE へ・段 1 からのやり直し・PERSISTENT へ (§5.2) |
+| `DecideDeferredRecovery` | `DeferredRecovery(uint32_t pid, ProcessPhase, bool hasContext, uint8_t contextStep, uint32_t contextSeq, uint64_t dueTime, uint64_t phaseStartTime, uint64_t now, uint64_t graceMs) noexcept` | 届かなかった遅延検証の要求: 何もしない・同じ段と番号で積み直す・段 1 から予約し直す (§12.6) |
 | `ThreadEventRecheckDelayMs` | `uint32_t(uint64_t, uint64_t) noexcept` | レートリミット内に届いたスレッドのイベントの確かめ直しまでの時間 (リミットの残り。リミット外は 0 = 今すぐ確かめる。§5.2) |
 | `IsThreadEventCoveredByCheck` | `bool(uint64_t, uint64_t) noexcept` | スレッドのイベントの要求が、前回の確認 (確かめ直し) で覆われているか (状態を読む前にキューに入っていたか。§5.2) |
 | `ShouldRetryEtwStartWithLegacy` | `bool(bool, EtwStartStage, bool) noexcept` | 低遅延の設定の開始・有効化の失敗で、以前の設定でやり直すか (控え 0・1。§7.1) |
@@ -2491,6 +2528,8 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `ExitedParents<Holder>` | クラステンプレート (`Add`・`Find`・`Holds`・`Prune`・`RetainMatching`・`Clear`・`Size`) | 終了で削除した追跡中の親を、ハンドル (`Holder`) と系譜とともに猶予の間残す。`Find` は期限内の記録 (子の親の判定)、`Holds` は期限に関係なく記録があるか (ハンドルを持つ終了済みの PID を追跡し直さない)。期限切れと上限を超えた古いものは外し、外したハンドルは呼び出し側がロックの外で閉じる。呼び出し側のロックの下 (`trackedCs_`。§4.3.1) |
 | `ChildAncestorLineage` | `Lineage(const Lineage&, bool, const Lineage&, bool, const Lineage&)` (inline) | ETW の子の祖先の系譜を、子とした根拠と同じ条件で選ぶ (§4.3.1) |
 | `ScanAncestorLineages` | `unordered_map<uint32_t, Lineage>(const ChildIndex&, const vector<uint32_t>&, Own&&)` (テンプレート) | 全スキャンの子孫ごとの祖先の系譜。経路の途中のプロセスすべての分を引き継ぎ、ルートについて合わせる (§12.10) |
+| `SelectTrackedScanRoots` | `vector<uint32_t>(const vector<ProcessNode>&, const ChildIndex&, const unordered_set<uint32_t>& tracked, const unordered_set<uint32_t>& covered)` | 全スキャンの追跡中の起点: 追跡中で覆われていない、祖先に追跡中・覆われたものがない最上位。届かないものは、その上の循環の追跡中の最小の PID (§12.10) |
+| `PlanScanDescendants` | `ScanDescendantPlan(const ChildIndex&, const vector<uint32_t>& roots, bool rootsUntracked, IsTracked&&, Own&&)` (テンプレート) | 全スキャンで登録する子孫を起点ごとに (最初に届いた起点の子として、重複なし)。未追跡があれば系譜 (`ancestors`) も (§12.10) |
 | `TargetMatchSets` | 構造体 (`names`・`paths`・`pathFileNames`・`pathAliasNames`、`==`・`!=`) | 照合の集合の写し。設定の読み込みの前後で比べ、変わったときだけ世代を進め、削除した親の記録を消す (§4.3.1, §9.3) |
 | `IsChildOfTrackedParent` | `bool(bool, bool, bool, bool) noexcept` | 起動の要求を子として処理するか: 親が今追跡中、コールバックで追跡中だった (照合の集合が変わる設定の読み込みで世代が進んでいなければ)、削除の前に受け付けた (`RemovedParents`) のどれか (§4.3.1, §12.7) |
 | `TakeCriticalBatch` | `CriticalBatch<T>(std::deque<T>&, size_t)` (テンプレート) | キューの先頭から最大 n 件を順に取り出し、残りがあるか (`remaining`) を返す。§4.3.1 |
@@ -2993,6 +3032,7 @@ IsValidTargetEntry(entry)  ← パス
 | `ENFORCEMENT_CRITICAL_PER_TICK` | 512 | 1 tick CRITICAL 処理上限 (CPU バースト防止。残件は通知し直して次の起床で処理) |
 | `MAX_SAFETY_SCAN_PER_TICK` | 64 | SafetyNet ラウンドロビン 1 tick スキャン上限 (§9.14-E) |
 | `SAFETY_SCAN_BACKSTOP_MS` | 30,000 | SafetyNet 30 秒バックストップ (ETW silent drop 対応, §9.14-E) |
+| `DEFERRED_VERIFY_OVERDUE_MS` | 10,000 | one-shot タイマーの予定の時刻 (`deferredDueTime`) をこれより過ぎても要求が処理されなければ、Safety Net が積み直す。文脈のない AGGRESSIVE は、フェーズの開始からこれを過ぎたら段 1 から予約し直す (§12.6) |
 | `PERIODIC_FULL_SCAN_INTERVAL` | 20,000 | NORMAL モード周期 `InitialScan()` 間隔 ms。ETW 状態によらず EcoQoS 検知遅延上限を 20s に保証 (§9.18) |
 | `ETW_STALL_CHECK_INTERVAL` | 30,000 | ETW stall 検知チェック間隔 ms (§9.18) |
 | `ETW_RESTART_COOLDOWN_MS` | 180,000 | ETW 障害検知 → 再起動の最短間隔 ms。Phase B (障害検知) にのみ適用 (§9.18) |
@@ -3269,6 +3309,12 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**走査の起点に追跡中のプロセスを加える・届かなかった遅延検証の要求を回収する (Engine)**
+
+- **追跡中の起点**: 20 秒の全スキャン (`InitialScan`) は、設定のルートに加えて、設定のルートから届かない最上位の追跡中のプロセスからも子孫を辿る (`engine_logic::SelectTrackedScanRoots`・`PlanScanDescendants`)。対象のランチャーが終了した後、追跡中の子が起動した孫の ETW の通知を落としても、次の全スキャンで、その子の系譜を引き継いで追跡する (§12.10)。§9.4 の残る制限を書き直した
+- **遅延検証の要求の回収**: 一度だけ動く遅延検証のタイマーの要求が CRITICAL のキューの上限で捨てられると、以前は AGGRESSIVE のまま次の段に進まなかった。予定の時刻 (`TrackedProcess::deferredDueTime`) を 10 秒 (`DEFERRED_VERIFY_OVERDUE_MS`) 過ぎても処理されなければ、Safety Net が同じ段・同じ番号の要求を積み直す。タイマーを作れなかった AGGRESSIVE は段 1 から予約し直す (`engine_logic::DecideDeferredRecovery`。INFO `[SAFETY] Deferred verification requests that never came, ...`、`[DIAG]` の `deferredRequeued`) (§12.6)
+- **遅延検証の 1 段の判断を純粋関数に**: `engine_logic::StepAggressiveVerification` (挙動は以前と同じ) (§5.2)
 
 **走査で、再利用された PID を親と見なさない (Engine)**
 

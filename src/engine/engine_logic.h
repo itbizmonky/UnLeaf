@@ -97,6 +97,54 @@ bool IsThreadEventCoveredByCheck(uint64_t requestSeq, uint64_t checkSeq) noexcep
 // and must not touch the timers or the phase.
 bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept;
 
+// What the Safety Net does for one tracked process about its one-shot deferred timer.
+enum class DeferredRecoveryKind {
+    None,
+    Requeue,              // queue the timer's request again (pid, step, seq)
+    RescheduleFromStep1,  // AGGRESSIVE with no timer: schedule the verification from step 1
+};
+struct DeferredRecovery {
+    DeferredRecoveryKind kind = DeferredRecoveryKind::None;
+    uint32_t pid = 0;
+    uint8_t  step = 0;
+    uint32_t seq = 0;
+};
+
+// A one-shot timer queues its request once, when it fires: a full queue drops it, the timer does not
+// fire again, and nothing else moves the process on (AGGRESSIVE: neither the Safety Net check nor a
+// thread start event; STABLE / PERSISTENT: the re-check of a thread start event never comes).
+//   With a timer context due more than graceMs ago: queue its request again, the same step and
+//   sequence number (if the first one is still queued, whichever is handled second is stale:
+//   IsCurrentDeferredRequest). Whatever the phase.
+//   With no context, AGGRESSIVE for more than graceMs (its timer could not be created): schedule from
+//   step 1.
+// dueTime 0 (not known), or a clock before the due time or the phase start: nothing.
+DeferredRecovery DecideDeferredRecovery(uint32_t pid, ProcessPhase phase, bool hasContext,
+                                        uint8_t contextStep, uint32_t contextSeq, uint64_t dueTime,
+                                        uint64_t phaseStartTime, uint64_t now,
+                                        uint64_t graceMs) noexcept;
+
+// One step of the deferred verification in AGGRESSIVE (a current DEFERRED_VERIFICATION request of
+// step 1 or later). The caller checks the request (IsCurrentDeferredRequest) and handles step 0.
+enum class AggressiveStepKind {
+    ScheduleNext,       // clean: the next step (nextStep) after delayMs
+    ToStable,           // clean, and the sequence is over
+    RestartAggressive,  // a violation: AGGRESSIVE again, from step 1 with the schedule after a violation
+    ToPersistent,       // a violation, and enough of them: PERSISTENT
+};
+struct AggressiveStep {
+    AggressiveStepKind kind = AggressiveStepKind::ToStable;
+    uint8_t  nextStep = 0;
+    uint32_t delayMs = 0;
+};
+
+// ecoQosOn false: NextDeferredVerifyDelayMs(firstTracking, step, sinceFirstMs): 0 ends the sequence.
+// ecoQosOn true: a violation; violationCount includes it (NextPhaseOnViolation). The restart is step 1
+// after DeferredVerifyDelayMs(1): the schedule after a violation (the caller clears firstTracking).
+AggressiveStep StepAggressiveVerification(bool ecoQosOn, uint8_t step, bool firstTracking,
+                                          uint64_t sinceFirstMs, uint32_t violationCount,
+                                          const EnginePolicy& policy) noexcept;
+
 // Builds "PERSISTENT: name(pid), name(pid), ..." for the periodic stats log.
 // The result is never longer than maxChars. Room for "..." is kept while more entries follow,
 // so a list that is cut always ends with "..." (unless maxChars is below 15, the prefix plus
@@ -285,6 +333,19 @@ ChildIndex BuildChildIndex(const std::vector<ProcessNode>& processes);
 // included) stops at cycles (parent links can be circular when a pid is reused), so every
 // reachable descendant comes once and the root never does. Iterative: no recursion depth limit.
 std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t rootPid);
+
+// The tracked processes the full scan also walks from, besides the roots of the config (InitialScan):
+// those of `processes` that are tracked and not covered (a root of the config or one of its
+// descendants), with no tracked or covered process among their ancestors in the list (those are walked
+// from that ancestor). When the target that started a process has exited, its tracked children are
+// reached this way, and so are their children whose start events were lost. Ascending pid order.
+// A cycle of parent links (pid reuse) stops the walk up; of the tracked processes on such a cycle (each
+// with another as its ancestor), the smallest pid becomes a root unless another root reaches the cycle;
+// tracked processes on a branch below the cycle are reached from it. `index`: BuildChildIndex(processes).
+std::vector<uint32_t> SelectTrackedScanRoots(const std::vector<ProcessNode>& processes,
+                                             const ChildIndex& index,
+                                             const std::unordered_set<uint32_t>& tracked,
+                                             const std::unordered_set<uint32_t>& covered);
 
 // --- The process list of the scans (process_list.h) ---
 
@@ -519,6 +580,55 @@ std::unordered_map<uint32_t, Lineage> ScanAncestorLineages(const ChildIndex& ind
         }
     }
     return out;
+}
+
+// The descendants the full scan registers, per root (InitialScan). `roots` in the order the scan
+// handles them (the roots of the config, then SelectTrackedScanRoots).
+struct ScanDescendantGroup {
+    uint32_t rootPid = 0;
+    // Untracked descendants, depth first (CollectDescendantPids), each with the ancestors the walk
+    // found (ScanAncestorLineages over all the roots). The caller adds the root as it is tracked when
+    // it registers them (its path may be resolved only by its own registration in the same scan).
+    std::vector<std::pair<uint32_t, Lineage>> descendants;
+};
+struct ScanDescendantPlan {
+    std::vector<ScanDescendantGroup> groups;   // one per root, in the order of `roots`
+    bool anyUntracked = false;                 // some descendant is untracked
+    // ScanAncestorLineages over all the roots (a root that is also another root's descendant is
+    // registered with its entry). Empty when nothing is untracked.
+    std::unordered_map<uint32_t, Lineage> ancestors;
+};
+
+// A descendant reached from more than one root is in the group of the first one (the one the scan
+// handles first). Tracked ones are left out (`isTracked(pid)`). The lineages are only worked out when
+// something is untracked: a descendant, or a root (`rootsUntracked`, known to the caller). `own` as in
+// ScanAncestorLineages.
+template <class IsTracked, class Own>
+ScanDescendantPlan PlanScanDescendants(const ChildIndex& index, const std::vector<uint32_t>& roots,
+                                       bool rootsUntracked, IsTracked&& isTracked, Own&& own) {
+    ScanDescendantPlan plan;
+    plan.groups.reserve(roots.size());
+    std::unordered_set<uint32_t> planned;
+    for (const uint32_t root : roots) {
+        ScanDescendantGroup group;
+        group.rootPid = root;
+        for (const uint32_t pid : CollectDescendantPids(index, root)) {
+            if (isTracked(pid) || !planned.insert(pid).second) continue;
+            group.descendants.emplace_back(pid, Lineage{});
+        }
+        if (!group.descendants.empty()) plan.anyUntracked = true;
+        plan.groups.push_back(std::move(group));
+    }
+    if (plan.anyUntracked || rootsUntracked) {
+        plan.ancestors = ScanAncestorLineages(index, roots, own);
+        for (ScanDescendantGroup& group : plan.groups) {
+            for (auto& [pid, lineage] : group.descendants) {
+                const auto it = plan.ancestors.find(pid);
+                if (it != plan.ancestors.end()) lineage = it->second;
+            }
+        }
+    }
+    return plan;
 }
 
 // The process start requests queued and not yet dispatched, counted per pid (two requests of one pid,

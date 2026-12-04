@@ -237,6 +237,9 @@ struct TrackedProcess {
     HANDLE persistentTimer;          // PERSISTENT phase periodic enforcement timer
     DeferredVerifyContext* persistentTimerContext;  // Recurring timer context (owned pointer)
     DeferredVerifyContext* deferredTimerContext;    // One-shot timer context (owned pointer)
+    // When the one-shot timer is due to fire (0 = no timer): its request lost in a full queue is
+    // queued again by the Safety Net (engine_logic::DecideDeferredRecovery)
+    ULONGLONG deferredDueTime;
 
     bool needsPolicyRetry;               // true = fullPath unresolved at tracking time, SafetyNet will retry
 
@@ -258,6 +261,7 @@ struct TrackedProcess {
         , deferredTimer(nullptr), persistentTimer(nullptr)
         , persistentTimerContext(nullptr)
         , deferredTimerContext(nullptr)
+        , deferredDueTime(0)
         , needsPolicyRetry(false)
         , firstTrackingVerify(false), firstVerifyStartTime(0) {}
 };
@@ -323,7 +327,7 @@ private:
     void EngineControlLoop();
 
     // Enqueue an enforcement request (called from ETW callbacks and timers)
-    void EnqueueRequest(const EnforcementRequest& req);
+    bool EnqueueRequest(const EnforcementRequest& req);   // false: dropped (queue full)
 
     // Process the queued enforcement requests: up to ENFORCEMENT_CRITICAL_PER_TICK CRITICAL ones (the
     // event is signalled again when some are left) and all NON-CRITICAL ones
@@ -342,13 +346,16 @@ private:
     // SAFETY NET - Insurance consistency check (NOT monitoring)
     // Checks only tracked processes for EcoQoS re-enablement
     void HandleSafetyNetCheck();
+    // Safety Net: one-shot deferred timers whose request was dropped by a full queue
+    // (engine_logic::DecideDeferredRecovery). Control thread.
+    void RecoverLostDeferredRequests();
 
     // Process pending removal queue (called from EngineControlLoop only)
     void ProcessPendingRemovals();
 
     // Schedule deferred verification timer (AGGRESSIVE phase). givenDelayMs: the delay when not 0
     // (NextDeferredVerifyDelayMs), else the step's delay in the schedule of the sequence
-    void ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs = 0);
+    bool ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs = 0);   // true: timer set
 
     // Cancel all timers for a process (cleanup)
     // timersToDelete / ctxToDelete are accumulator vectors; deletion happens outside lock
@@ -685,6 +692,7 @@ private:
     DWORD     lastScannedPid_{0};          // round-robin cursor (monotonically increasing via std::max)
     uint32_t  lastCheckedDropCount_{0};    // differential drop detection baseline
     std::atomic<uint32_t> safetyRecoveredCount_{0};  // missed-target recovery counter
+    std::atomic<uint32_t> deferredRecoveredCount_{0};  // deferred timer requests queued again (Safety Net)
 
     // Last process liveness check time (zombie cleanup)
     ULONGLONG lastProcessLivenessCheck_;
@@ -947,6 +955,9 @@ private:
     // 30 秒 periodic バックストップ: ETW silent drop（kernel レベルのイベントロス）で
     // hasCriticalDrop が不発の場合でも最大 30 秒以内に ScanRunningProcessesForMissedTargets を発火。
     static constexpr ULONGLONG SAFETY_SCAN_BACKSTOP_MS = 30ULL * 1000;
+    // A one-shot deferred timer due this long ago whose request never came (dropped by a full queue):
+    // the Safety Net queues the request again (engine_logic::DecideDeferredRecovery)
+    static constexpr ULONGLONG DEFERRED_VERIFY_OVERDUE_MS = 10ULL * 1000;
 
     // §9.18: 周期 InitialScan + ETW stall 検知パラメータ
     // PERIODIC_FULL_SCAN_INTERVAL: NORMAL モードで 20 秒毎に InitialScan を発火し ETW silent drop を補正。EcoQoS 検知遅延上限を 20s に抑制する。

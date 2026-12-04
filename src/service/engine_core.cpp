@@ -850,7 +850,7 @@ void EngineCore::EngineControlLoop() {
 // §9.14-A: 2-queue CRITICAL/NON-CRITICAL split with TOTAL_LIMIT absolute guarantee.
 // ETW_THREAD_START, ETW_PRIORITY_CHANGE = NON-CRITICAL (droppable at SOFT_LIMIT).
 // All other types = CRITICAL (eviction from nonCritical first, then oldest-CRITICAL rotation).
-void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
+bool EngineCore::EnqueueRequest(const EnforcementRequest& req) {
     const bool isCritical = (req.type != EnforcementRequestType::ETW_THREAD_START &&
                              req.type != EnforcementRequestType::ETW_PRIORITY_CHANGE);
     bool wasEmpty;
@@ -865,7 +865,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
             if (nonCriticalQueue_.size() >= ENFORCEMENT_QUEUE_SOFT_LIMIT ||
                 total >= ENFORCEMENT_QUEUE_TOTAL_LIMIT) {
                 enforcementDropCount_.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return false;
             }
             nonCriticalQueue_.push_back(req);
             nonCriticalQueue_.back().queueSeq = enqueueSeq_.fetch_add(1) + 1;
@@ -875,7 +875,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                 uint32_t cnt = criticalDropCount_.fetch_add(1, std::memory_order_relaxed);
                 if ((cnt & 0xFF) == 0)
                     LOG_ALERT(L"[QUEUE] CRITICAL HARD drop=" + std::to_wstring(cnt + 1));
-                return;   // not queued: not pending either
+                return false;   // not queued: not pending either
             }
 
             // CRITICAL: 合計上限超過時の処理（TOTAL_LIMIT 絶対保証）
@@ -897,7 +897,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
                 } else {
                     // criticalQueue_ も空 = TOTAL_LIMIT=0 設定など異常構成 → 受け入れ不能
                     criticalDropCount_.fetch_add(1, std::memory_order_relaxed);
-                    return;
+                    return false;
                 }
             }
             criticalQueue_.push_back(req);
@@ -908,6 +908,7 @@ void EngineCore::EnqueueRequest(const EnforcementRequest& req) {
     if (wasEmpty) {
         SetEvent(enforcementRequestEvent_);
     }
+    return true;
 }
 
 // Process all queued enforcement requests
@@ -1172,23 +1173,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 PERF_ONLY(perf::Verify(req.pid, req.verifyStep, ecoQoSOn);)
 
-                if (!ecoQoSOn) {
-                    // Clean - schedule the next verification, or the sequence is over (0)
-                    const uint32_t nextDelayMs = engine_logic::NextDeferredVerifyDelayMs(
-                        tp.firstTrackingVerify, req.verifyStep, now - tp.firstVerifyStartTime, policy_);
-                    if (nextDelayMs == 0) {
-                        // Final verification passed -> transition to STABLE
-                        tp.phase = ProcessPhase::STABLE;
-                        tp.phaseStartTime = now;
-                        CancelProcessTimers(tp, timersToDelete, ctxToDelete);
-                        wchar_t logBuf[256];
-                        _snwprintf_s(logBuf, _TRUNCATE, L"[PHASE] %s (PID:%lu) -> STABLE", tp.name.c_str(), req.pid);
-                        LOG_DEBUG(logBuf);
-                    } else {
-                        // Schedule next verification
-                        ScheduleDeferredVerification(req.pid, req.verifyStep + 1, nextDelayMs);
-                    }
-                } else {
+                if (ecoQoSOn) {
                     // Violation detected
                     tp.violationCount++;
                     totalViolations_.fetch_add(1);
@@ -1196,22 +1181,46 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                         tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
                     }
                     tp.ecoQosCached = false;  // the state read before this enforcement is stale
+                }
+                const engine_logic::AggressiveStep step = engine_logic::StepAggressiveVerification(
+                    ecoQoSOn, req.verifyStep, tp.firstTrackingVerify, now - tp.firstVerifyStartTime,
+                    tp.violationCount, policy_);
 
-                    tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
-                    if (tp.phase == ProcessPhase::PERSISTENT) {
+                switch (step.kind) {
+                    case engine_logic::AggressiveStepKind::ScheduleNext:
+                        ScheduleDeferredVerification(req.pid, step.nextStep, step.delayMs);
+                        break;
+
+                    case engine_logic::AggressiveStepKind::ToStable: {
+                        // Final verification passed -> transition to STABLE
+                        tp.phase = ProcessPhase::STABLE;
+                        tp.phaseStartTime = now;
+                        CancelProcessTimers(tp, timersToDelete, ctxToDelete);
+                        wchar_t logBuf[256];
+                        _snwprintf_s(logBuf, _TRUNCATE, L"[PHASE] %s (PID:%lu) -> STABLE", tp.name.c_str(), req.pid);
+                        LOG_DEBUG(logBuf);
+                        break;
+                    }
+
+                    case engine_logic::AggressiveStepKind::ToPersistent: {
+                        tp.phase = ProcessPhase::PERSISTENT;
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
                         StartPersistentTimer(req.pid);
                         wchar_t logBuf[256];
                         _snwprintf_s(logBuf, _TRUNCATE, L"[PERSISTENT] %s (PID:%lu) violations=%u",
                                    tp.name.c_str(), req.pid, tp.violationCount);
                         LOG_DEBUG(logBuf);
-                    } else {
+                        break;
+                    }
+
+                    case engine_logic::AggressiveStepKind::RestartAggressive:
                         // Restart AGGRESSIVE with fresh verification sequence (the one after a violation)
+                        tp.phase = ProcessPhase::AGGRESSIVE;
                         tp.phaseStartTime = now;
                         CancelProcessTimers(tp, timersToDelete, ctxToDelete);
                         tp.firstTrackingVerify = false;
                         ScheduleDeferredVerification(req.pid, 1);
-                    }
+                        break;
                 }
                 tp.lastCheckTime = now;
             }
@@ -1485,6 +1494,11 @@ void EngineCore::HandleSafetyNetCheck() {
     // thread without lowering its priority)
     RescueThreadThrottling();
 
+    // One-shot deferred timers whose request never came (a full queue drops it and the timer does not
+    // fire again): the same request queued again, or the sequence scheduled again when no timer could
+    // be created. Before the return below: a process in AGGRESSIVE is not among pidsToCheck.
+    RecoverLostDeferredRequests();
+
     if (pidsToCheck.empty() && policyRetries.empty()) return;
 
     // Queue safety net checks for each tracked process
@@ -1529,6 +1543,47 @@ void EngineCore::HandleSafetyNetCheck() {
             ScanRunningProcessesForMissedTargets(MAX_SAFETY_SCAN_PER_TICK);
         }
     }
+}
+
+void EngineCore::RecoverLostDeferredRequests() {
+    std::vector<engine_logic::DeferredRecovery> actions;
+    std::wstring firstName;
+    {
+        const ULONGLONG now = GetTickCount64();
+        CSLockGuard lock(trackedCs_);
+        for (const auto& [pid, tp] : trackedProcesses_) {
+            // Without the control handle a deferred request does nothing (DispatchEnforcementRequest)
+            if (!tp->processHandle.get()) continue;
+            const DeferredVerifyContext* ctx = tp->deferredTimerContext;
+            const engine_logic::DeferredRecovery r = engine_logic::DecideDeferredRecovery(
+                pid, tp->phase, ctx != nullptr, ctx ? ctx->step : 0, ctx ? ctx->seq : 0,
+                tp->deferredDueTime, tp->phaseStartTime, now, DEFERRED_VERIFY_OVERDUE_MS);
+            if (r.kind == engine_logic::DeferredRecoveryKind::None) continue;
+            if (actions.empty()) firstName = tp->name;
+            actions.push_back(r);
+        }
+    }
+    if (actions.empty()) return;
+    // Outside the lock: ScheduleDeferredVerification takes it and may wait for a timer to be deleted
+    size_t done = 0;
+    for (const engine_logic::DeferredRecovery& r : actions) {
+        if (stopRequested_.load()) break;
+        // Counted only when taken (queue full, no timer: the next pass of the Safety Net tries again)
+        const bool taken = (r.kind == engine_logic::DeferredRecoveryKind::Requeue)
+            ? EnqueueRequest(EnforcementRequest(r.pid, EnforcementRequestType::DEFERRED_VERIFICATION,
+                                                r.step, r.seq))
+            : ScheduleDeferredVerification(r.pid, r.step);
+        if (taken) ++done;
+    }
+    if (done == 0) return;
+    deferredRecoveredCount_.fetch_add(static_cast<uint32_t>(done), std::memory_order_relaxed);
+    // One line per pass, only when some were taken (not a line per process every 10 s)
+    wchar_t logBuf[256];
+    _snwprintf_s(logBuf, _TRUNCATE,
+                 L"[SAFETY] Deferred verification requests that never came, queued again: %zu of %zu (first found: %s PID:%lu step=%u)",
+                 done, actions.size(), firstName.c_str(), static_cast<unsigned long>(actions.front().pid),
+                 static_cast<unsigned>(actions.front().step));
+    LOG_INFO(logBuf);
 }
 
 // §9.14-E: SafetyNet 2-pass round-robin scan for missed target processes.
@@ -1728,18 +1783,19 @@ void EngineCore::ProcessPendingRemovals() {
 // §9.14-C: std::exchange pattern ensures old timer/context are cancelled outside lock.
 // Previous implementation overwrote deferredTimer/deferredTimerContext without cancellation,
 // leaking the old handle and context when the same PID was re-scheduled.
-void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs) {
+bool EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD givenDelayMs) {
     LOG_RACE(L"SDV-enter pid=%lu tid=%lu step=%u lock=%d",
              pid, GetCurrentThreadId(), (unsigned)step, (int)trackedCs_.IsHeldByCurrentThread());
-    if (!timerQueue_) return;
+    if (!timerQueue_) return false;
 
     HANDLE oldTimer = nullptr;
+    bool created = false;
     DeferredVerifyContext* oldCtx = nullptr;
 
     {
         CSLockGuard lock(trackedCs_);
         auto it = trackedProcesses_.find(pid);
-        if (it == trackedProcesses_.end()) return;
+        if (it == trackedProcesses_.end()) return false;
 
         // The delay given, else the step's in the schedule of the sequence: the longer one after the
         // first enforcement, else the one after a violation
@@ -1747,7 +1803,7 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD giv
             it->second->firstTrackingVerify
                 ? engine_logic::FirstTrackingVerifyDelayMs(step, policy_)
                 : engine_logic::DeferredVerifyDelayMs(step, policy_));
-        if (delayMs == 0) return;
+        if (delayMs == 0) return false;
 
         LOG_RACE(L"SDV-inner pid=%lu tid=%lu lock=%d sz=%zu tp=%p timer=%p",
                  pid, GetCurrentThreadId(), (int)trackedCs_.IsHeldByCurrentThread(),
@@ -1765,8 +1821,11 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD giv
                                   context, delayMs, 0, WT_EXECUTEONLYONCE)) {
             it->second->deferredTimer        = timer;
             it->second->deferredTimerContext = context;
+            it->second->deferredDueTime      = GetTickCount64() + delayMs;
+            created = true;
         } else {
             delete context;
+            it->second->deferredDueTime = 0;   // no timer: in AGGRESSIVE the Safety Net schedules again
         }
     }
 
@@ -1784,6 +1843,7 @@ void EngineCore::ScheduleDeferredVerification(DWORD pid, uint8_t step, DWORD giv
         }
     }
     if (oldCtx)   delete oldCtx;
+    return created;
 }
 
 // Cancel all timers for a process
@@ -1796,6 +1856,7 @@ void EngineCore::CancelProcessTimers(TrackedProcess& tp,
         ctxToDelete.push_back(tp.deferredTimerContext);
         tp.deferredTimerContext = nullptr;
         tp.deferredTimer        = nullptr;
+        tp.deferredDueTime      = 0;
     }
     if (tp.persistentTimer && timerQueue_) {
         timersToDelete.push_back(tp.persistentTimer);
@@ -1818,6 +1879,7 @@ void EngineCore::DetachDeferredTimer(TrackedProcess& tp,
     }
     tp.deferredTimerContext = nullptr;
     tp.deferredTimer        = nullptr;
+    tp.deferredDueTime      = 0;
 }
 
 // The check of a thread start event, or its re-check once the rate limit ended (trackedCs_ held)
@@ -2691,13 +2753,15 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
             }
             wchar_t qBuf[320];
             swprintf_s(qBuf,
-                L"[DIAG] crit=%zu nc=%zu pending=%d drop=%u critDrop=%u critEvict=%u recovered=%u tracked=%zu",
+                L"[DIAG] crit=%zu nc=%zu pending=%d drop=%u critDrop=%u critEvict=%u recovered=%u "
+                L"deferredRequeued=%u tracked=%zu",
                 critSz, nonCritSz,
                 RegistryPolicyManager::Instance().GetPendingQueueSize(),
                 enforcementDropCount_.load(std::memory_order_relaxed),
                 criticalDropCount_.load(std::memory_order_relaxed),
                 criticalEvictCount_.load(std::memory_order_relaxed),
                 safetyRecoveredCount_.load(std::memory_order_relaxed),
+                deferredRecoveredCount_.load(std::memory_order_relaxed),
                 GetActiveProcessCount());
             LOG_DEBUG(qBuf);
         }
@@ -3288,27 +3352,23 @@ void EngineCore::InitialScan() {
     // the whole snapshot at every level (engine_logic::CollectDescendantPids: same result and
     // order, iterative). Critical processes are left out of the index: neither collected nor
     // walked through, as before.
+    std::vector<engine_logic::ProcessNode> nodes;   // the processes of the index (no critical ones)
     engine_logic::ChildIndex childIndex;
     bool childIndexBuilt = false;
-    auto collectDescendants = [&](DWORD rootPid, std::vector<std::pair<DWORD, std::wstring>>& out) {
-        if (!childIndexBuilt) {
+    auto ensureIndex = [&]() {
+        if (childIndexBuilt) return;
 #ifdef UNLEAF_PERF_TRACE
-            perf::IndexBegin();
+        perf::IndexBegin();
 #endif
-            std::vector<engine_logic::ProcessNode> nodes;
-            nodes.reserve(processMap.size());
-            for (const auto& [pid, info] : processMap) {
-                if (!IsCriticalProcess(info.name)) nodes.push_back({ pid, info.parentPid });
-            }
-            childIndex = engine_logic::BuildChildIndex(nodes);
-            childIndexBuilt = true;
+        nodes.reserve(processMap.size());
+        for (const auto& [pid, info] : processMap) {
+            if (!IsCriticalProcess(info.name)) nodes.push_back({ pid, info.parentPid });
+        }
+        childIndex = engine_logic::BuildChildIndex(nodes);
+        childIndexBuilt = true;
 #ifdef UNLEAF_PERF_TRACE
-            perf::IndexEnd();
+        perf::IndexEnd();
 #endif
-        }
-        for (const uint32_t pid : engine_logic::CollectDescendantPids(childIndex, rootPid)) {
-            out.emplace_back(pid, processMap.at(pid).name);
-        }
     };
 
     // Find and optimize target processes
@@ -3339,7 +3399,6 @@ void EngineCore::InitialScan() {
         ScopedHandle handle;     // an untracked path root: opened to resolve, handed to its registration
         std::wstring path;       // an untracked root's resolved path (a name root's only when it may
                                  // also be a path target)
-        std::vector<std::pair<DWORD, std::wstring>> descendants;
     };
     std::vector<ScanRoot> nameRoots;
     std::vector<ScanRoot> pathRoots;   // only when path targets configured
@@ -3395,28 +3454,48 @@ void EngineCore::InitialScan() {
         pathRoots.push_back(std::move(root));
     }
 
+    // The roots of the config, then the tracked processes none of them reaches (a target that started
+    // them has exited): their untracked descendants are those whose start events were lost
     std::vector<uint32_t> rootPids;
-    for (std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
-        for (ScanRoot& root : *roots) {
-            PERF_ONLY(perf::DescBegin();)
-            collectDescendants(root.pid, root.descendants);
-            PERF_ONLY(perf::DescEnd();)
-            rootPids.push_back(root.pid);
-            for (const auto& descendant : root.descendants) {
-                if (!anyUntracked && !IsTracked(descendant.first)) anyUntracked = true;
-            }
+    for (const std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
+        for (const ScanRoot& root : *roots) rootPids.push_back(root.pid);
+    }
+    std::unordered_set<uint32_t> trackedInList;
+    {
+        CSLockGuard lock(trackedCs_);
+        for (const auto& [pid, tp] : trackedProcesses_) {
+            // Only while a handle keeps the tracked process: its pid cannot have passed to another one
+            if (processMap.count(pid) == 0) continue;
+            if (tp->processHandle.get() || tp->waitProcessHandle.get()) trackedInList.insert(pid);
         }
     }
-
-    std::unordered_map<uint32_t, engine_logic::Lineage> ancestors;
-    if (anyUntracked) {
-        std::unordered_map<uint32_t, const std::wstring*> rootPaths;
-        for (const std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
-            for (const ScanRoot& root : *roots) {
-                if (!root.path.empty()) rootPaths.emplace(root.pid, &root.path);
-            }
+    PERF_ONLY(perf::DescBegin();)
+    if (!rootPids.empty() || !trackedInList.empty()) ensureIndex();
+    std::vector<uint32_t> trackedRoots;
+    if (!trackedInList.empty()) {
+        std::unordered_set<uint32_t> covered(rootPids.begin(), rootPids.end());
+        for (const uint32_t root : rootPids) {
+            for (const uint32_t pid : engine_logic::CollectDescendantPids(childIndex, root)) covered.insert(pid);
         }
-        ancestors = engine_logic::ScanAncestorLineages(childIndex, rootPids, [&](uint32_t pid) {
+        bool allCovered = true;
+        for (const uint32_t pid : trackedInList) {
+            if (covered.count(pid) == 0) { allCovered = false; break; }
+        }
+        if (!allCovered) trackedRoots = engine_logic::SelectTrackedScanRoots(nodes, childIndex, trackedInList, covered);
+    }
+    std::vector<uint32_t> allRoots = rootPids;
+    allRoots.insert(allRoots.end(), trackedRoots.begin(), trackedRoots.end());
+
+    std::unordered_map<uint32_t, const std::wstring*> rootPaths;
+    for (const std::vector<ScanRoot>* roots : { &nameRoots, &pathRoots }) {
+        for (const ScanRoot& root : *roots) {
+            if (!root.path.empty()) rootPaths.emplace(root.pid, &root.path);
+        }
+    }
+    const engine_logic::ScanDescendantPlan plan = engine_logic::PlanScanDescendants(
+        childIndex, allRoots, anyUntracked,
+        [&](uint32_t pid) { return IsTracked(pid); },
+        [&](uint32_t pid) {
             engine_logic::Lineage tracked;
             std::wstring path;
             if (!GetTrackedPath(pid, path, &tracked)) {
@@ -3427,41 +3506,43 @@ void EngineCore::InitialScan() {
             if (it == processMap.end()) return tracked;
             return engine_logic::ExtendLineage(tracked, {FoldCase(it->second.name), path});
         });
-    }
+    PERF_ONLY(perf::DescEnd();)
     auto ancestorsOf = [&](DWORD pid) {
-        const auto it = ancestors.find(pid);
-        return it != ancestors.end() ? it->second : engine_logic::Lineage{};
+        const auto it = plan.ancestors.find(pid);
+        return it != plan.ancestors.end() ? it->second : engine_logic::Lineage{};
     };
 
     // Optimize the descendants of a root (the parent pid handed on is the root's, as before). Their
     // ancestors also get the root as it is tracked now: its path, resolved by its registration just
     // before, is not in the walk's set when it was not tracked before this scan (a name root)
-    auto applyDescendants = [&](const ScanRoot& root) {
+    auto applyDescendants = [&](const engine_logic::ScanDescendantGroup& group) {
         engine_logic::Lineage rootNow;
         std::wstring rootPath;
-        if (GetTrackedPath(root.pid, rootPath, &rootNow)) {
-            rootNow = engine_logic::ExtendLineage(rootNow, {FoldCase(processMap.at(root.pid).name), rootPath});
+        if (GetTrackedPath(group.rootPid, rootPath, &rootNow)) {
+            rootNow = engine_logic::ExtendLineage(rootNow,
+                                                  {FoldCase(processMap.at(group.rootPid).name), rootPath});
         }
-        for (const auto& [childPid, childName] : root.descendants) {
+        for (const auto& [childPid, ancestors] : group.descendants) {
             if (!IsTracked(childPid)) {
-                ApplyOptimizationFromScan(childPid, childName, true, root.pid,
-                                          engine_logic::MergeLineage(ancestorsOf(childPid), rootNow));
+                ApplyOptimizationFromScan(childPid, processMap.at(childPid).name, true, group.rootPid,
+                                          engine_logic::MergeLineage(ancestors, rootNow));
             }
         }
     };
 
-    // Name targets and their descendants, then path targets and theirs (nothing to do when all of them
-    // are tracked: the usual periodic scan)
-    if (!anyUntracked) {
+    // Name targets and their descendants, then path targets and theirs, then the descendants of the
+    // tracked roots (nothing to do when all of them are tracked: the usual periodic scan)
+    if (!anyUntracked && !plan.anyUntracked) {
         PERF_ONLY(perf::ScanEnd(processMap.size());)
         return;
     }
+    size_t g = 0;   // plan.groups follow allRoots: the name roots, the path roots, the tracked roots
     for (const ScanRoot& root : nameRoots) {
         const std::wstring& name = processMap.at(root.pid).name;
         if (!IsCriticalProcess(name) && !IsTracked(root.pid)) {
             ApplyOptimizationFromScan(root.pid, name, false, 0, ancestorsOf(root.pid));
         }
-        applyDescendants(root);
+        applyDescendants(plan.groups[g++]);
     }
     for (ScanRoot& root : pathRoots) {
         // Hand off handle — no second OpenProcess (a no-op when tracked meanwhile)
@@ -3469,7 +3550,10 @@ void EngineCore::InitialScan() {
             ApplyOptimizationWithHandle(root.pid, processMap.at(root.pid).name, false, 0,
                                         std::move(root.handle), root.path, ancestorsOf(root.pid));
         }
-        applyDescendants(root);
+        applyDescendants(plan.groups[g++]);
+    }
+    for (; g < plan.groups.size(); ++g) {
+        applyDescendants(plan.groups[g]);
     }
     PERF_ONLY(perf::ScanEnd(processMap.size());)
 }

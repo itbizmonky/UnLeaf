@@ -2479,3 +2479,390 @@ TEST(BuildPathMatchSetsTest, EmptyEntriesAreSkipped) {
     EXPECT_TRUE(sets.fileNames.empty());
     EXPECT_TRUE(sets.aliasFileNames.empty());
 }
+
+// ============================================================
+// The full scan also walks from the tracked processes no root of the config reaches
+// (SelectTrackedScanRoots, PlanScanDescendants)
+// ============================================================
+
+using engine_logic::PlanScanDescendants;
+
+namespace {
+using PidSet = std::unordered_set<uint32_t>;
+std::vector<uint32_t> SelectTrackedScanRoots(const std::vector<ProcessNode>& list, const PidSet& tracked,
+                                             const PidSet& covered) {
+    return engine_logic::SelectTrackedScanRoots(list, BuildChildIndex(list), tracked, covered);
+}
+std::vector<uint32_t> PlannedPids(const engine_logic::ScanDescendantPlan& plan) {
+    std::vector<uint32_t> out;
+    for (const auto& group : plan.groups) {
+        for (const auto& [pid, lineage] : group.descendants) out.push_back(pid);
+    }
+    return out;
+}
+}  // namespace
+
+// (a) The launcher has exited: its tracked child A is the root the scan walks from
+TEST(SelectTrackedScanRootsTest, TrackedChildOfAnExitedLauncherIsARoot) {
+    const std::vector<ProcessNode> list{{20, 10}, {30, 20}};   // 10 is not in the list
+    EXPECT_EQ(SelectTrackedScanRoots(list, PidSet{20}, PidSet{}), (std::vector<uint32_t>{20}));
+}
+
+// (b) A tracked ancestor walks it: only the top one is a root
+TEST(SelectTrackedScanRootsTest, TrackedParentIsTheRootNotItsTrackedChild) {
+    const std::vector<ProcessNode> list{{20, 10}, {30, 20}, {40, 30}};
+    EXPECT_EQ(SelectTrackedScanRoots(list, PidSet{20, 30}, PidSet{}), (std::vector<uint32_t>{20}));
+    // also through an untracked process in between
+    const std::vector<ProcessNode> gap{{20, 10}, {25, 20}, {30, 25}};
+    EXPECT_EQ(SelectTrackedScanRoots(gap, PidSet{20, 30}, PidSet{}), (std::vector<uint32_t>{20}));
+}
+
+// (c) A tracked process a root of the config reaches is not one
+TEST(SelectTrackedScanRootsTest, CoveredProcessesAreNotRoots) {
+    const std::vector<ProcessNode> list{{5, 1}, {20, 5}, {30, 20}};
+    EXPECT_TRUE(SelectTrackedScanRoots(list, PidSet{20}, PidSet{5, 20, 30}).empty());
+    // nor one below a covered process that is not tracked
+    EXPECT_TRUE(SelectTrackedScanRoots(list, PidSet{30}, PidSet{5, 20}).empty());
+}
+
+// (d) Parent links in a cycle (pid reuse): the walk up ends, and one of the cycle becomes the root
+TEST(SelectTrackedScanRootsTest, CyclesEndAndOneOfThemIsARoot) {
+    const std::vector<ProcessNode> both{{20, 30}, {30, 20}, {40, 30}};
+    EXPECT_EQ(SelectTrackedScanRoots(both, PidSet{20, 30}, PidSet{}), (std::vector<uint32_t>{20}));
+    const std::vector<ProcessNode> one{{20, 30}, {30, 20}};   // 30 untracked
+    EXPECT_EQ(SelectTrackedScanRoots(one, PidSet{20}, PidSet{}), (std::vector<uint32_t>{20}));
+    const std::vector<ProcessNode> self{{20, 20}};
+    EXPECT_EQ(SelectTrackedScanRoots(self, PidSet{20}, PidSet{}), (std::vector<uint32_t>{20}));
+    // two separate cycles, and a root besides them: each cycle gets one
+    const std::vector<ProcessNode> two{{20, 30}, {30, 20}, {50, 60}, {60, 50}, {70, 1}};
+    EXPECT_EQ(SelectTrackedScanRoots(two, PidSet{20, 30, 50, 60, 70}, PidSet{}),
+              (std::vector<uint32_t>{20, 50, 70}));
+    // a tracked branch below the cycle with a smaller pid: the cycle's pid is the root, not the branch
+    const std::vector<ProcessNode> branch{{10, 20}, {20, 30}, {30, 20}};
+    EXPECT_EQ(SelectTrackedScanRoots(branch, PidSet{10, 20, 30}, PidSet{}), (std::vector<uint32_t>{20}));
+    EXPECT_EQ(SelectTrackedScanRoots(branch, PidSet{10, 30}, PidSet{}), (std::vector<uint32_t>{30}));
+}
+
+// (e) A tracked pid that is not in the list is not a root
+TEST(SelectTrackedScanRootsTest, TrackedPidsNotInTheListAreNotRoots) {
+    const std::vector<ProcessNode> list{{20, 10}};
+    EXPECT_TRUE(SelectTrackedScanRoots(list, PidSet{99}, PidSet{}).empty());
+    EXPECT_TRUE(SelectTrackedScanRoots(list, PidSet{}, PidSet{}).empty());
+}
+
+// The launcher has exited, A is tracked, and B (A's child, a name no target has) started with no event:
+// the scan registers B as A's child with A's lineage. Once B is tracked, the next scan has nothing to do
+TEST(ScanRecoveryTest, LostStartOfAGrandchildIsFoundUnderItsTrackedParent) {
+    const std::vector<ProcessNode> list{{20, 10}, {30, 20}};
+    const auto index = BuildChildIndex(list);
+    const Lineage lineageOfA = ExtendLineage({}, {L"launcher.exe", L""});
+    const std::map<uint32_t, std::wstring> names{{20, L"a.exe"}, {30, L"b.exe"}};
+    PidSet tracked{20};
+    const auto own = [&](uint32_t pid) {
+        return ExtendLineage(pid == 20 ? lineageOfA : Lineage{}, {names.at(pid), L""});
+    };
+    const auto isTracked = [&](uint32_t pid) { return tracked.count(pid) != 0; };
+
+    const auto roots = SelectTrackedScanRoots(list, tracked, PidSet{});   // no root of the config
+    ASSERT_EQ(roots, (std::vector<uint32_t>{20}));
+    const auto plan = PlanScanDescendants(index, roots, false, isTracked, own);
+    EXPECT_TRUE(plan.anyUntracked);
+    ASSERT_EQ(plan.groups.size(), 1u);
+    EXPECT_EQ(plan.groups[0].rootPid, 20u);   // B is registered as A's child
+    ASSERT_EQ(plan.groups[0].descendants.size(), 1u);
+    EXPECT_EQ(plan.groups[0].descendants[0].first, 30u);
+    // with A's lineage: kept while the launcher is a target
+    const TargetMatchSets launcherOnly{{L"launcher.exe"}, {}, {}, {}};
+    EXPECT_TRUE(engine_logic::LineageMatchesTargets(
+        ExtendLineage(plan.groups[0].descendants[0].second, {L"b.exe", L""}), launcherOnly));
+
+    tracked.insert(30);
+    const auto rescanRoots = SelectTrackedScanRoots(list, tracked, PidSet{});
+    EXPECT_EQ(rescanRoots, (std::vector<uint32_t>{20}));
+    const auto rescan = PlanScanDescendants(index, rescanRoots, false, isTracked, own);
+    EXPECT_FALSE(rescan.anyUntracked);
+    EXPECT_TRUE(PlannedPids(rescan).empty());
+    EXPECT_TRUE(rescan.ancestors.empty());   // nothing to work out in the steady state
+}
+
+// Roots of the config and tracked roots, overlapping: no pid is planned twice
+TEST(ScanRecoveryTest, OverlappingRootsPlanEachPidOnce) {
+    // config root 5 -> 20 (tracked) -> 30; exited parent 2 -> 40 (tracked) -> 50
+    const std::vector<ProcessNode> list{{5, 1}, {20, 5}, {30, 20}, {40, 2}, {50, 40}};
+    const auto index = BuildChildIndex(list);
+    const PidSet tracked{20, 40};
+    PidSet covered{5};
+    for (const uint32_t pid : CollectDescendantPids(index, 5)) covered.insert(pid);
+    const auto trackedRoots = SelectTrackedScanRoots(list, tracked, covered);
+    ASSERT_EQ(trackedRoots, (std::vector<uint32_t>{40}));
+    const auto isTracked = [&](uint32_t pid) { return tracked.count(pid) != 0; };
+    const auto own = [](uint32_t pid) { return ExtendLineage({}, {std::to_wstring(pid), L""}); };
+
+    const auto plan = PlanScanDescendants(index, {5, 40}, true, isTracked, own);
+    EXPECT_EQ(PlannedPids(plan), (std::vector<uint32_t>{30, 50}));
+    EXPECT_EQ(plan.groups[0].rootPid, 5u);
+    EXPECT_EQ(plan.groups[1].rootPid, 40u);
+    // the same root twice, or a root inside another: each pid in the group of the first root only
+    const auto nested = PlanScanDescendants(index, {5, 20, 5}, false, isTracked, own);
+    EXPECT_EQ(PlannedPids(nested), (std::vector<uint32_t>{30}));
+    EXPECT_EQ(nested.groups[0].descendants.size(), 1u);
+}
+
+// A root that is not tracked yet gets its lineage even when every descendant is tracked
+TEST(ScanRecoveryTest, UntrackedRootsGetTheirAncestors) {
+    const std::vector<ProcessNode> list{{5, 1}, {20, 5}};
+    const auto index = BuildChildIndex(list);
+    const auto own = [](uint32_t pid) { return ExtendLineage({}, {std::to_wstring(pid), L""}); };
+    const auto none = PlanScanDescendants(index, {5, 20}, false, [](uint32_t) { return true; }, own);
+    EXPECT_TRUE(none.ancestors.empty());
+    const auto some = PlanScanDescendants(index, {5, 20}, true, [](uint32_t) { return true; }, own);
+    ASSERT_EQ(some.ancestors.count(20), 1u);   // 20 is registered with 5's lineage
+    EXPECT_EQ(some.ancestors.at(20)->size(), 1u);
+}
+
+// ============================================================
+// A deferred verification request that never came (DecideDeferredRecovery)
+// ============================================================
+
+using engine_logic::DecideDeferredRecovery;
+using engine_logic::DeferredRecoveryKind;
+
+namespace {
+constexpr uint64_t kGrace = 10000;
+}  // namespace
+
+TEST(DecideDeferredRecoveryTest, NothingWithoutAContextOutsideAggressive) {
+    for (const ProcessPhase phase : {ProcessPhase::STABLE, ProcessPhase::PERSISTENT}) {
+        EXPECT_EQ(DecideDeferredRecovery(7, phase, false, 0, 0, 0, 0, 1000000, kGrace).kind,
+                  DeferredRecoveryKind::None);
+    }
+}
+
+TEST(DecideDeferredRecoveryTest, NothingBeforeTheGraceIsOver) {
+    // due time unknown (0), before it, at it, and up to the grace
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, true, 2, 7, 0, 0, 1000000, kGrace).kind,
+              DeferredRecoveryKind::None);
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, true, 2, 7, 5000, 0, 4000, kGrace).kind,
+              DeferredRecoveryKind::None);
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, true, 2, 7, 5000, 0, 5000, kGrace).kind,
+              DeferredRecoveryKind::None);
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, true, 2, 7, 5000, 0, 15000, kGrace).kind,
+              DeferredRecoveryKind::None);
+}
+
+TEST(DecideDeferredRecoveryTest, OverdueRequestIsQueuedAgainWithTheContextsStepAndSequence) {
+    const auto aggressive = DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, true, 2, 42, 5000, 0, 15001, kGrace);
+    EXPECT_EQ(aggressive.kind, DeferredRecoveryKind::Requeue);
+    EXPECT_EQ(aggressive.pid, 7u);
+    EXPECT_EQ(aggressive.step, 2u);
+    EXPECT_EQ(aggressive.seq, 42u);
+    // step 0 (the thread-event recheck) in STABLE and PERSISTENT
+    for (const ProcessPhase phase : {ProcessPhase::STABLE, ProcessPhase::PERSISTENT}) {
+        const auto recheck = DecideDeferredRecovery(8, phase, true, 0, 5, 5000, 0, 20000, kGrace);
+        EXPECT_EQ(recheck.kind, DeferredRecoveryKind::Requeue);
+        EXPECT_EQ(recheck.pid, 8u);
+        EXPECT_EQ(recheck.step, 0u);
+        EXPECT_EQ(recheck.seq, 5u);
+    }
+}
+
+TEST(DecideDeferredRecoveryTest, AggressiveWithoutATimerIsScheduledAgainFromStep1) {
+    // no timer could be created: AGGRESSIVE with no context
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, false, 0, 0, 0, 1000, 11000, kGrace).kind,
+              DeferredRecoveryKind::None);
+    const auto r = DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, false, 0, 0, 0, 1000, 11001, kGrace);
+    EXPECT_EQ(r.kind, DeferredRecoveryKind::RescheduleFromStep1);
+    EXPECT_EQ(r.pid, 7u);
+    EXPECT_EQ(r.step, 1u);
+    // a phase start after now (clock read before it) is not overdue
+    EXPECT_EQ(DecideDeferredRecovery(7, ProcessPhase::AGGRESSIVE, false, 0, 0, 0, 50000, 11001, kGrace).kind,
+              DeferredRecoveryKind::None);
+}
+
+// A small model of a tracked process's one-shot timer (its context and the numbering of the requests),
+// driven by the production functions: the request queued again is taken once, the late original is not
+namespace {
+struct DeferredModel {
+    ProcessPhase phase = ProcessPhase::AGGRESSIVE;
+    bool hasContext = false;
+    uint8_t step = 0;
+    uint32_t seq = 0;
+    uint64_t dueTime = 0;
+    uint64_t phaseStartTime = 0;
+    uint32_t violations = 0;
+    bool firstTracking = false;
+    uint64_t sinceFirstMs = 0;   // since the first verification sequence started
+    uint32_t nextSeq = 0;
+    int schedules = 0;   // timers set by the requests taken
+    int accepted = 0;
+
+    void Schedule(uint8_t s, uint32_t delayMs, uint64_t now) {
+        hasContext = true;
+        step = s;
+        seq = ++nextSeq;
+        dueTime = now + delayMs;
+    }
+    // DispatchEnforcementRequest's DEFERRED_VERIFICATION, with the same functions
+    bool Dispatch(uint8_t reqStep, uint32_t reqSeq, bool ecoQosOn, uint64_t now) {
+        if (!engine_logic::IsCurrentDeferredRequest(hasContext, seq, reqSeq)) return false;
+        ++accepted;
+        hasContext = false;   // DetachDeferredTimer
+        dueTime = 0;
+        if (reqStep == 0) return true;   // the thread-event recheck (STABLE / PERSISTENT)
+        if (ecoQosOn) ++violations;
+        const auto next = engine_logic::StepAggressiveVerification(ecoQosOn, reqStep, firstTracking,
+                                                                   sinceFirstMs, violations, EnginePolicy{});
+        switch (next.kind) {
+            case engine_logic::AggressiveStepKind::ScheduleNext:
+                Schedule(next.nextStep, next.delayMs, now);
+                ++schedules;
+                break;
+            case engine_logic::AggressiveStepKind::ToStable:
+                phase = ProcessPhase::STABLE;
+                break;
+            case engine_logic::AggressiveStepKind::ToPersistent:
+                phase = ProcessPhase::PERSISTENT;
+                break;
+            case engine_logic::AggressiveStepKind::RestartAggressive:
+                phase = ProcessPhase::AGGRESSIVE;
+                phaseStartTime = now;
+                firstTracking = false;
+                Schedule(next.nextStep, next.delayMs, now);
+                ++schedules;
+                break;
+        }
+        return true;
+    }
+};
+}  // namespace
+
+TEST(DeferredRecoveryModelTest, AggressiveRequestQueuedAgainIsTakenOnce) {
+    for (const bool ecoQosOn : {false, true}) {
+        DeferredModel m;
+        m.nextSeq = 6;
+        m.Schedule(2, 800, 1000);   // step 2, seq 7, due at 1800; its request is dropped
+        ASSERT_EQ(m.seq, 7u);
+        const uint64_t now = 1800 + kGrace + 1;
+        const auto r = DecideDeferredRecovery(1234, m.phase, m.hasContext, m.step, m.seq, m.dueTime,
+                                              m.phaseStartTime, now, kGrace);
+        ASSERT_EQ(r.kind, DeferredRecoveryKind::Requeue);
+        EXPECT_EQ(r.pid, 1234u);
+        EXPECT_EQ(r.step, 2u);
+        EXPECT_EQ(r.seq, 7u);
+        EXPECT_TRUE(m.Dispatch(r.step, r.seq, ecoQosOn, now));
+        if (ecoQosOn) {
+            EXPECT_EQ(m.violations, 1u);
+            EXPECT_EQ(m.step, 1u);          // AGGRESSIVE again, from step 1
+        } else {
+            EXPECT_EQ(m.step, 3u);          // the next step
+        }
+        EXPECT_EQ(m.seq, 8u);
+        EXPECT_FALSE(m.Dispatch(2, 7, ecoQosOn, now + 5));   // the original, late: refused
+        EXPECT_EQ(m.schedules, 1);
+        EXPECT_EQ(m.accepted, 1);
+        // the next pass: the new timer is not overdue
+        EXPECT_EQ(DecideDeferredRecovery(1234, m.phase, m.hasContext, m.step, m.seq, m.dueTime,
+                                         m.phaseStartTime, now + 10, kGrace).kind,
+                  DeferredRecoveryKind::None);
+    }
+}
+
+TEST(DeferredRecoveryModelTest, LastStepQueuedAgainEndsInStable) {
+    DeferredModel m;
+    m.sinceFirstMs = 100000;   // no time of the first sequence left
+    m.Schedule(3, 2000, 0);
+    const uint64_t now = 2000 + kGrace + 1;
+    const auto r = DecideDeferredRecovery(1, m.phase, m.hasContext, m.step, m.seq, m.dueTime,
+                                          m.phaseStartTime, now, kGrace);
+    ASSERT_EQ(r.kind, DeferredRecoveryKind::Requeue);
+    EXPECT_TRUE(m.Dispatch(r.step, r.seq, false, now));
+    EXPECT_EQ(m.phase, ProcessPhase::STABLE);
+    EXPECT_FALSE(m.hasContext);
+    EXPECT_FALSE(m.Dispatch(3, 1, false, now + 1));
+    EXPECT_EQ(m.accepted, 1);
+    EXPECT_EQ(DecideDeferredRecovery(1, m.phase, m.hasContext, m.step, m.seq, m.dueTime,
+                                     m.phaseStartTime, now + kGrace * 2, kGrace).kind,
+              DeferredRecoveryKind::None);
+}
+
+TEST(DeferredRecoveryModelTest, StableRecheckQueuedAgainIsTakenOnce) {
+    DeferredModel m;
+    m.phase = ProcessPhase::STABLE;
+    m.nextSeq = 4;
+    m.Schedule(0, 100, 0);   // the thread-event recheck, seq 5
+    const uint64_t now = 100 + kGrace + 1;
+    const auto r = DecideDeferredRecovery(9, m.phase, m.hasContext, m.step, m.seq, m.dueTime,
+                                          m.phaseStartTime, now, kGrace);
+    ASSERT_EQ(r.kind, DeferredRecoveryKind::Requeue);
+    EXPECT_EQ(r.step, 0u);
+    EXPECT_EQ(r.seq, 5u);
+    EXPECT_TRUE(m.Dispatch(r.step, r.seq, false, now));
+    EXPECT_FALSE(m.Dispatch(0, 5, false, now + 1));
+    EXPECT_EQ(m.accepted, 1);
+    EXPECT_EQ(m.phase, ProcessPhase::STABLE);
+}
+
+// ============================================================
+// StepAggressiveVerification: the same as the code it was moved from
+// ============================================================
+
+using engine_logic::AggressiveStepKind;
+using engine_logic::StepAggressiveVerification;
+
+TEST(StepAggressiveVerificationTest, EachBranchOnBothSchedules) {
+    const EnginePolicy policy{};
+    // the first sequence: the next step, then STABLE after its last step
+    auto next = StepAggressiveVerification(false, 1, true, 200, 0, policy);
+    EXPECT_EQ(next.kind, AggressiveStepKind::ScheduleNext);
+    EXPECT_EQ(next.nextStep, 2u);
+    EXPECT_EQ(next.delayMs, FirstTrackingVerifyDelayMs(2, policy));
+    EXPECT_EQ(StepAggressiveVerification(false, engine_logic::kFirstTrackingVerifySteps, true, 5000, 0, policy).kind,
+              AggressiveStepKind::ToStable);
+    // after a violation: the next step, then STABLE once no time of the first sequence is left
+    next = StepAggressiveVerification(false, 1, false, 100000, 1, policy);
+    EXPECT_EQ(next.kind, AggressiveStepKind::ScheduleNext);
+    EXPECT_EQ(next.nextStep, 2u);
+    EXPECT_EQ(next.delayMs, DeferredVerifyDelayMs(2, policy));
+    EXPECT_EQ(StepAggressiveVerification(false, engine_logic::kViolationVerifySteps, false, 100000, 1, policy).kind,
+              AggressiveStepKind::ToStable);
+    // a violation: AGGRESSIVE again from step 1, or PERSISTENT at the threshold (either schedule)
+    for (const bool first : {true, false}) {
+        const auto again = StepAggressiveVerification(true, 2, first, 1000, 1, policy);
+        EXPECT_EQ(again.kind, AggressiveStepKind::RestartAggressive);
+        EXPECT_EQ(again.nextStep, 1u);
+        EXPECT_EQ(again.delayMs, DeferredVerifyDelayMs(1, policy));
+        EXPECT_EQ(StepAggressiveVerification(true, 2, first, 1000, policy.violationThreshold, policy).kind,
+                  AggressiveStepKind::ToPersistent);
+    }
+}
+
+// Every input against the branches as they were written in DispatchEnforcementRequest
+TEST(StepAggressiveVerificationTest, MatchesTheFormerCodeForAllInputs) {
+    const EnginePolicy policy{};
+    for (const bool first : {true, false}) {
+        for (uint8_t step = 1; step <= engine_logic::kFirstTrackingVerifySteps + 1; ++step) {
+            for (const uint64_t since : {0ull, 500ull, 2000ull, 4000ull, 4950ull, 100000ull}) {
+                for (uint32_t violations = 0; violations <= policy.violationThreshold + 1; ++violations) {
+                    for (const bool eco : {false, true}) {
+                        const auto got = StepAggressiveVerification(eco, step, first, since, violations, policy);
+                        if (!eco) {
+                            const uint32_t d = NextDeferredVerifyDelayMs(first, step, since, policy);
+                            if (d == 0) {
+                                EXPECT_EQ(got.kind, AggressiveStepKind::ToStable);
+                            } else {
+                                EXPECT_EQ(got.kind, AggressiveStepKind::ScheduleNext);
+                                EXPECT_EQ(got.nextStep, step + 1);
+                                EXPECT_EQ(got.delayMs, d);
+                            }
+                        } else if (NextPhaseOnViolation(violations, policy) == ProcessPhase::PERSISTENT) {
+                            EXPECT_EQ(got.kind, AggressiveStepKind::ToPersistent);
+                        } else {
+                            EXPECT_EQ(got.kind, AggressiveStepKind::RestartAggressive);
+                            EXPECT_EQ(got.nextStep, 1u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

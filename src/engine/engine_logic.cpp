@@ -102,6 +102,51 @@ bool IsCurrentDeferredRequest(bool hasContext, uint32_t contextSeq, uint32_t req
     return hasContext && contextSeq == requestSeq;
 }
 
+DeferredRecovery DecideDeferredRecovery(uint32_t pid, ProcessPhase phase, bool hasContext,
+                                        uint8_t contextStep, uint32_t contextSeq, uint64_t dueTime,
+                                        uint64_t phaseStartTime, uint64_t now,
+                                        uint64_t graceMs) noexcept {
+    DeferredRecovery out;
+    out.pid = pid;
+    if (hasContext) {
+        if (dueTime != 0 && now >= dueTime && now - dueTime > graceMs) {
+            out.kind = DeferredRecoveryKind::Requeue;
+            out.step = contextStep;
+            out.seq = contextSeq;
+        }
+    } else if (phase == ProcessPhase::AGGRESSIVE && now >= phaseStartTime &&
+               now - phaseStartTime > graceMs) {
+        out.kind = DeferredRecoveryKind::RescheduleFromStep1;
+        out.step = 1;
+    }
+    return out;
+}
+
+AggressiveStep StepAggressiveVerification(bool ecoQosOn, uint8_t step, bool firstTracking,
+                                          uint64_t sinceFirstMs, uint32_t violationCount,
+                                          const EnginePolicy& policy) noexcept {
+    AggressiveStep out;
+    if (!ecoQosOn) {
+        const uint32_t delayMs = NextDeferredVerifyDelayMs(firstTracking, step, sinceFirstMs, policy);
+        if (delayMs == 0) {
+            out.kind = AggressiveStepKind::ToStable;
+        } else {
+            out.kind = AggressiveStepKind::ScheduleNext;
+            out.nextStep = static_cast<uint8_t>(step + 1);
+            out.delayMs = delayMs;
+        }
+        return out;
+    }
+    if (NextPhaseOnViolation(violationCount, policy) == ProcessPhase::PERSISTENT) {
+        out.kind = AggressiveStepKind::ToPersistent;
+    } else {
+        out.kind = AggressiveStepKind::RestartAggressive;
+        out.nextStep = 1;
+        out.delayMs = DeferredVerifyDelayMs(1, policy);
+    }
+    return out;
+}
+
 std::wstring FormatPersistentList(const std::vector<std::pair<std::wstring, uint32_t>>& items,
                                   size_t maxChars) {
     static const wchar_t kEllipsis[] = L"...";
@@ -344,6 +389,94 @@ std::vector<uint32_t> CollectDescendantPids(const ChildIndex& index, uint32_t ro
         out.push_back(child);
         walk(child);   // `top` is not used after this (push_back may move the frames)
     }
+    return out;
+}
+
+std::vector<uint32_t> SelectTrackedScanRoots(const std::vector<ProcessNode>& processes,
+                                             const ChildIndex& index,
+                                             const std::unordered_set<uint32_t>& tracked,
+                                             const std::unordered_set<uint32_t>& covered) {
+    std::vector<uint32_t> out;
+    if (tracked.empty()) return out;
+
+    std::unordered_map<uint32_t, uint32_t> parentOf;
+    parentOf.reserve(processes.size());
+    for (const ProcessNode& p : processes) parentOf.emplace(p.pid, p.parentPid);
+
+    std::vector<uint32_t> candidates;
+    for (const ProcessNode& p : processes) {
+        if (tracked.count(p.pid) == 0 || covered.count(p.pid) != 0) continue;
+        candidates.push_back(p.pid);
+        // Up the parent links while they stay in the list: a tracked or covered ancestor walks it
+        bool reachedFromAbove = false;
+        std::unordered_set<uint32_t> visited{ p.pid };
+        uint32_t up = p.parentPid;
+        while (up != 0 && visited.insert(up).second) {
+            const auto it = parentOf.find(up);
+            if (it == parentOf.end()) break;
+            if (tracked.count(up) != 0 || covered.count(up) != 0) {
+                reachedFromAbove = true;
+                break;
+            }
+            up = it->second;
+        }
+        if (!reachedFromAbove) out.push_back(p.pid);
+    }
+    std::sort(out.begin(), out.end());
+    std::sort(candidates.begin(), candidates.end());
+
+    // Tracked processes on a cycle of parent links (pid reuse) each see another as their ancestor and
+    // none is selected above. Reached: the covered processes, the roots and everything below them (one
+    // walk, shared visits). A candidate not reached hangs below such a cycle (any tracked ancestor off a
+    // cycle would be a root or below one): the smallest tracked pid on that cycle becomes the root, so a
+    // tracked branch below the cycle is reached from it rather than walked again.
+    if (candidates.size() == out.size()) return out;   // every candidate is a root already
+    std::unordered_set<uint32_t> reached;
+    std::vector<uint32_t> stack;
+    const auto reach = [&](uint32_t from) {
+        if (reached.insert(from).second) stack.push_back(from);
+        while (!stack.empty()) {
+            const uint32_t pid = stack.back();
+            stack.pop_back();
+            const auto it = index.find(pid);
+            if (it == index.end()) continue;
+            for (const uint32_t child : it->second) {
+                if (reached.insert(child).second) stack.push_back(child);
+            }
+        }
+    };
+    for (const uint32_t pid : covered) reach(pid);
+    for (const uint32_t root : out) reach(root);
+    for (const uint32_t pid : candidates) {
+        if (reached.count(pid) != 0) continue;
+        // Up the parent links to the first pid seen twice: it is on the cycle
+        std::unordered_set<uint32_t> seen{ pid };
+        uint32_t at = pid;
+        bool onCycle = false;
+        for (;;) {
+            const auto it = parentOf.find(at);
+            if (it == parentOf.end()) break;
+            at = it->second;
+            if (!seen.insert(at).second) { onCycle = true; break; }
+        }
+        uint32_t root = pid;   // fallback: the walk left the list (not expected here)
+        if (onCycle) {
+            const uint32_t start = at;
+            bool found = false;
+            do {
+                if (tracked.count(at) != 0 && (!found || at < root)) { root = at; found = true; }
+                at = parentOf.at(at);
+            } while (at != start);
+            if (!found) root = pid;
+        }
+        out.push_back(root);
+        reach(root);
+        if (reached.count(pid) == 0) {   // not below the cycle after all: a root of its own
+            out.push_back(pid);
+            reach(pid);
+        }
+    }
+        std::sort(out.begin(), out.end());
     return out;
 }
 
