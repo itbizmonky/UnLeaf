@@ -184,15 +184,27 @@ struct EtwSessionLoss {
     uint32_t realTimeBuffersLost = 0;  // EVENT_TRACE_PROPERTIES::RealTimeBuffersLost
 };
 struct EtwLostTrend {
-    EtwSessionLoss last{};       // the counts at the previous check (0 after a restart)
-    uint32_t growingChecks = 0;  // checks in a row in which a count grew
+    EtwSessionLoss last{};             // the counts at the previous check (0 after a restart)
+    uint32_t bufferGrowingChecks = 0;  // checks in a row in which RealTimeBuffersLost grew
+    bool eventsLosing = false;         // EventsLost grew at the previous check
+    uint32_t eventsLostAtBegin = 0;    // EventsLost before the current (or last) run of losses
 };
 
-// Takes the session's loss counts at this check. True once either count grew in
-// `checksToFallBack` checks in a row: events keep being lost. A check without growth starts the
-// count again. For the legacy settings the trend is cleared and the result is false.
-bool UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings, const EtwSessionLoss& now,
-                        uint32_t checksToFallBack) noexcept;
+enum class EtwLossStep {
+    None,       // nothing to report
+    LossBegan,  // EventsLost grew, and did not at the previous check
+    LossEnded,  // EventsLost did not grow, and did at the previous check
+    FallBack,   // RealTimeBuffersLost grew in `checksToFallBack` checks in a row
+};
+
+// Takes the session's loss counts at this check. Only lost real-time buffers (the consumer did not
+// keep up, which the legacy settings' larger buffers can absorb) lead to FallBack; a check without
+// their growth starts that count again. Lost events alone are only reported (LossBegan /
+// LossEnded): in the measured spells of lost events the legacy settings lost about as many.
+// FallBack wins over the other steps. On LossEnded, last.eventsLost - eventsLostAtBegin is the
+// number lost while it lasted. For the legacy settings the trend is cleared and the result is None.
+EtwLossStep UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings,
+                               const EtwSessionLoss& now, uint32_t checksToFallBack) noexcept;
 
 // A path target as configured: its canonical registered path and the exe name of that path
 // (lower-cased the way the engine compares names).

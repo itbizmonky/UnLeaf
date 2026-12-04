@@ -184,17 +184,27 @@ EtwReception CheckEtwReception(const EtwReceptionInput& in, uint64_t threadWindo
     return EtwReception::Ok;
 }
 
-bool UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings, const EtwSessionLoss& now,
-                        uint32_t checksToFallBack) noexcept {
+EtwLossStep UpdateEtwLostTrend(EtwLostTrend& trend, bool lowLatencySettings,
+                               const EtwSessionLoss& now, uint32_t checksToFallBack) noexcept {
     if (!lowLatencySettings) {
         trend = EtwLostTrend{};
-        return false;
+        return EtwLossStep::None;
     }
-    const bool grew = now.eventsLost > trend.last.eventsLost ||
-                      now.realTimeBuffersLost > trend.last.realTimeBuffersLost;
-    trend.growingChecks = grew ? trend.growingChecks + 1 : 0;
+    const bool buffersGrew = now.realTimeBuffersLost > trend.last.realTimeBuffersLost;
+    const bool eventsGrew = now.eventsLost > trend.last.eventsLost;
+    trend.bufferGrowingChecks = buffersGrew ? trend.bufferGrowingChecks + 1 : 0;
+
+    EtwLossStep step = EtwLossStep::None;
+    if (eventsGrew && !trend.eventsLosing) {
+        trend.eventsLostAtBegin = trend.last.eventsLost;
+        step = EtwLossStep::LossBegan;
+    } else if (!eventsGrew && trend.eventsLosing) {
+        step = EtwLossStep::LossEnded;
+    }
+    trend.eventsLosing = eventsGrew;
     trend.last = now;
-    return checksToFallBack > 0 && trend.growingChecks >= checksToFallBack;
+    if (checksToFallBack > 0 && trend.bufferGrowingChecks >= checksToFallBack) return EtwLossStep::FallBack;
+    return step;
 }
 
 std::map<std::wstring, std::wstring> BuildPolicyPaths(

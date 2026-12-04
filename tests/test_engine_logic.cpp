@@ -725,6 +725,7 @@ TEST(CheckEtwReceptionTest, LegacySettingsAreNeverChecked) {
         EXPECT_EQ(Reception(false, age, 0, 0), EtwReception::Ok);
 }
 
+using engine_logic::EtwLossStep;
 using engine_logic::EtwLostTrend;
 using engine_logic::UpdateEtwLostTrend;
 
@@ -732,43 +733,65 @@ namespace {
 engine_logic::EtwSessionLoss Loss(uint32_t events, uint32_t buffers = 0) { return { events, buffers }; }
 }
 
-// Control 4: lost events or real-time buffers growing in 2 checks in a row
-TEST(UpdateEtwLostTrendTest, FallsBackOnlyAfterTwoGrowingChecksInARow) {
+// Control 4: lost real-time buffers growing in 2 checks in a row
+TEST(UpdateEtwLostTrendTest, LostRealTimeBuffersFallBackAfterTwoGrowingChecksInARow) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0), 2));   // nothing lost
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // grew once
-    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(4), 2));    // grew twice in a row
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 0), 2), EtwLossStep::None);   // nothing lost
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 1), 2), EtwLossStep::None);   // grew once
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 2), 2), EtwLossStep::FallBack);
 }
 
-TEST(UpdateEtwLostTrendTest, LostRealTimeBuffersAloneCount) {
+TEST(UpdateEtwLostTrendTest, ACheckWithoutBufferGrowthStartsTheCountAgain) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0, 1), 2));
-    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(0, 2), 2));
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 1), 2), EtwLossStep::None);   // grew
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 1), 2), EtwLossStep::None);   // did not
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 3), 2), EtwLossStep::None);   // grew (count 1 again)
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 4), 2), EtwLossStep::FallBack);
 }
 
-TEST(UpdateEtwLostTrendTest, EitherCountGrowingKeepsTheRun) {
+// The measured spells of lost events: the legacy settings lost about as many, so no fallback
+TEST(UpdateEtwLostTrendTest, LostEventsAloneNeverFallBack) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5, 0), 2));   // events grew
-    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(5, 1), 2));    // then buffers grew
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(100), 2), EtwLossStep::LossBegan);
+    for (uint32_t i = 2; i <= 20; i++)
+        EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(100 * i), 2), EtwLossStep::None);
+    EXPECT_TRUE(t.eventsLosing);
 }
 
-TEST(UpdateEtwLostTrendTest, ACheckWithoutGrowthStartsTheCountAgain) {
+TEST(UpdateEtwLostTrendTest, ASpellOfLostEventsBeginsAndEnds) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // grew
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3), 2));   // did not
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));   // grew (count 1 again)
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(5), 2));
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(9), 2));
-    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(10), 2));
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(7), 2), EtwLossStep::LossBegan);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(30), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(30), 2), EtwLossStep::LossEnded);
+    EXPECT_EQ(t.last.eventsLost - t.eventsLostAtBegin, 30u);   // lost while it lasted
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(30), 2), EtwLossStep::None);
+    // A second spell counts from where the first one ended
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(35), 2), EtwLossStep::LossBegan);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(35), 2), EtwLossStep::LossEnded);
+    EXPECT_EQ(t.last.eventsLost - t.eventsLostAtBegin, 5u);
+}
+
+TEST(UpdateEtwLostTrendTest, LostEventsDoNotCountTowardTheBufferRun) {
+    EtwLostTrend t{};
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(5, 0), 2), EtwLossStep::LossBegan);   // events grew
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(5, 1), 2), EtwLossStep::LossEnded);   // then buffers
+    EXPECT_EQ(t.bufferGrowingChecks, 1u);
+}
+
+TEST(UpdateEtwLostTrendTest, FallBackWinsWhenBothGrow) {
+    EtwLostTrend t{};
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 1), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(9, 2), 2), EtwLossStep::FallBack);    // events began too
 }
 
 TEST(UpdateEtwLostTrendTest, LegacySettingsClearTheTrendAndNeverFallBack) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(3, 1), 2));   // grew once
-    EXPECT_FALSE(UpdateEtwLostTrend(t, false, Loss(10, 5), 2));
-    EXPECT_FALSE(UpdateEtwLostTrend(t, false, Loss(20, 9), 2));
-    EXPECT_EQ(t.growingChecks, 0u);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(3, 1), 2), EtwLossStep::LossBegan);
+    EXPECT_EQ(UpdateEtwLostTrend(t, false, Loss(10, 5), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, false, Loss(20, 9), 2), EtwLossStep::None);
+    EXPECT_EQ(t.bufferGrowingChecks, 0u);
+    EXPECT_FALSE(t.eventsLosing);
     EXPECT_EQ(t.last.eventsLost, 0u);
     EXPECT_EQ(t.last.realTimeBuffersLost, 0u);
 }
@@ -776,11 +799,11 @@ TEST(UpdateEtwLostTrendTest, LegacySettingsClearTheTrendAndNeverFallBack) {
 // After a restart the engine clears the trend (the new session's counts start at 0 again)
 TEST(UpdateEtwLostTrendTest, AClearedTrendCountsFromZero) {
     EtwLostTrend t{};
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(50, 7), 2));
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(50, 7), 2), EtwLossStep::LossBegan);
     t = EtwLostTrend{};                                // RestartETW()
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(0), 2));
-    EXPECT_FALSE(UpdateEtwLostTrend(t, true, Loss(1), 2));
-    EXPECT_TRUE(UpdateEtwLostTrend(t, true, Loss(2), 2));
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 0), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 1), 2), EtwLossStep::None);
+    EXPECT_EQ(UpdateEtwLostTrend(t, true, Loss(0, 2), 2), EtwLossStep::FallBack);
 }
 
 // ============================================================

@@ -2472,7 +2472,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `IsThreadEventCoveredByCheck` | `bool(uint64_t, uint64_t) noexcept` | スレッドのイベントの要求が、前回の確認 (確かめ直し) で覆われているか (状態を読む前にキューに入っていたか。§5.2) |
 | `ShouldRetryEtwStartWithLegacy` | `bool(bool, EtwStartStage, bool) noexcept` | 低遅延の設定の開始・有効化の失敗で、以前の設定でやり直すか (控え 0・1。§7.1) |
 | `CheckEtwReception` | `EtwReception(const EtwReceptionInput&, uint64_t, uint64_t) noexcept` | 低遅延のセッションの受信の確認 (控え 2。§15.3) |
-| `UpdateEtwLostTrend` | `bool(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | セッションの取りこぼしが続いているか (控え 4。§15.3) |
+| `UpdateEtwLostTrend` | `EtwLossStep(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | リアルタイムのバッファの損失が続いているか (控え 4 の `FallBack`) と、イベントの取りこぼしの始まり・止まり (`LossBegan`・`LossEnded`。記録だけ)。`FallBack` が優先。§15.3 |
 | `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 | `ClassifyBasicListStatus` | `BasicListStatus(int32_t)` | 軽いプロセスの一覧の問い合わせの状態の意味 (成功・領域を広げる・この実行中は使えない・その回だけ戻る。§12.10) |
@@ -2684,14 +2684,24 @@ PerformPeriodicMaintenance()
   │   │   │   │                   スレッドは PC 全体で常に作られるので、受信の障害) → LOG_ALERT
   │   │   │   └── NoProcessStart (開始から 600s (ETW_RECEPTION_PROCESS_WINDOW_MS) で ProcessStart が 0。
   │   │   │                       10 分どのプロセスも起動しない静かな PC でも起きる。想定した動作) → LOG_INFO
-  │   │   ├── 控え 4: セッションの統計 (QuerySessionLoss: EventsLost・RealTimeBuffersLost) の
-  │   │   │   どちらかが、前回の確認から増える回が 2 回 (ETW_LOST_GROWING_CHECKS) 続いた
-  │   │   │   (UpdateEtwLostTrend。約 1 分、取りこぼしが続いた) → LOG_ALERT
+  │   │   ├── 控え 4: セッションの統計 (QuerySessionLoss) の RealTimeBuffersLost が、前回の確認から
+  │   │   │   増える回が 2 回 (ETW_LOST_GROWING_CHECKS) 続いた (UpdateEtwLostTrend → FallBack。
+  │   │   │   受け手が追いつかずリアルタイムのバッファを失い続けた。以前の設定の大きなバッファで
+  │   │   │   吸収できる) → LOG_ALERT
   │   │   │   (イベントが届き続けて控え 2 が働かない場合の取りこぼし。取りこぼしの通知 (Opcode 32) は
   │   │   │   リアルタイムのバッファの損失を含まないので使わない)
-  │   │   └── どれかが成り立つ → UseLegacySession() (Service が止まるまで以前の設定) → RestartETW()
-  │   │       再起動の 3 分の待ち (ETW_RESTART_COOLDOWN_MS) は適用しない (一度だけ)。同じ回の
-  │   │       hot stall / cold dead の再起動はしない
+  │   │   ├── 控え 2 の NoThreadStart・NoProcessStart、または控え 4 の FallBack
+  │   │   │   → UseLegacySession() (Service が止まるまで以前の設定) → RestartETW()
+  │   │   │   再起動の 3 分の待ち (ETW_RESTART_COOLDOWN_MS) は適用しない (一度だけ)。同じ回の
+  │   │   │   hot stall / cold dead の再起動はしない
+  │   │   └── それ以外 (切り替えない回) で EventsLost だけが増える (書き込みの側の取りこぼし):
+  │   │       切り替えず、増え始めた回 (LossBegan) と増えなくなった回 (LossEnded。その間の件数) に
+  │   │       LOG_INFO を 1 行ずつ出すだけ。観測した取りこぼしの時間帯 (約 70 分。他のリアルタイムの
+  │   │       セッションのバックアップのファイルが満杯だった時間帯と一致したが、原因は特定していない)
+  │   │       では、以前の設定に切り替えても EventsLost の改善を確認できず、配信の約 1 秒の遅れだけが
+  │   │       Service の停止まで残ったため。取りこぼした ProcessStart の対象は、実行中なら周期
+  │   │       スキャン (20s) で再検出する (その前に終了したものは拾えない)。切り替える回は、この
+  │   │       INFO を出さない (再起動で記録を空にする)
   │   └── hot stall / cold dead → RestartETW()
   │
   ├── (30s ごと) Phase A: etwState_ == VERIFYING_RECOVERY のとき
@@ -2992,7 +3002,7 @@ IsValidTargetEntry(entry)  ← パス
 | `ETW_MIN_EVENTS_FOR_CHECK` | 100 | hot stall パス専用の誤検知防止閾値。cold dead パスには不要 (§9.18) |
 | `ETW_RECEPTION_THREAD_WINDOW_MS` | 120,000 | 低遅延のセッションで、開始からこの間 ThreadStart が 0 なら以前の設定に戻す ms (控え 2、§15.3) |
 | `ETW_RECEPTION_PROCESS_WINDOW_MS` | 600,000 | 低遅延のセッションで、開始からこの間 ProcessStart が 0 なら以前の設定に戻す ms (控え 2。静かな PC でも起きる、§15.3) |
-| `ETW_LOST_GROWING_CHECKS` | 2 | 低遅延のセッションで、`EventsLost` か `RealTimeBuffersLost` がこの回数続けて増えたら以前の設定に戻す (30s ごとの確認。控え 4、§15.3) |
+| `ETW_LOST_GROWING_CHECKS` | 2 | 低遅延のセッションで、`RealTimeBuffersLost` がこの回数続けて増えたら以前の設定に戻す (30s ごとの確認。控え 4、§15.3)。`EventsLost` だけの増加は記録だけ |
 
 容量制限定数 (`size_t` 型):
 
@@ -3386,7 +3396,7 @@ IsValidTargetEntry(entry)  ← パス
 **ETW のイベントを約 1 秒早く受け取る (Engine)**
 
 - **セッションの設定を低遅延に**: 以前の設定 (全イベント、CPU ごとの 128 KB のバッファ、既定の吐き出し) では、バッファが埋まらず、イベントが約 1 秒 (p50 0.9〜1.3 秒) 遅れて届いていた。プロセスとスレッドのイベントだけ (キーワード `0x30`) を、CPU で分けない 16 KB のバッファで受け、25 ms ごとに吐き出すようにした (p50 18〜28 ms)。受け取るイベントは約 98% 減る。v1.1.5 の「非ゼロのキーワードは全イベントを除外する」という注記は、Build 26300 の測定では成り立たないので訂正した (届かない OS では控え 2 で戻る) (§7.1)
-- **以前の設定に戻す控え**: 開始・有効化の失敗 (控え 0・1)、ThreadStart が 120 秒・ProcessStart が 600 秒届かない (控え 2)、復帰の確認の失敗 (控え 3)、セッションの `EventsLost` か `RealTimeBuffersLost` が 2 回続けて増える (控え 4) のときは、キーワードとセッションの設定を一緒に以前の設定へ戻し、Service が止まるまでそのままにする。ProcessStart・ThreadStart の受信の数を種類ごとに数えるようにした (§7.1, §7.2, §15.3)
+- **以前の設定に戻す控え**: 開始・有効化の失敗 (控え 0・1)、ThreadStart が 120 秒・ProcessStart が 600 秒届かない (控え 2)、復帰の確認の失敗 (控え 3)、セッションの `RealTimeBuffersLost` が 2 回続けて増える (控え 4) のときは、キーワードとセッションの設定を一緒に以前の設定へ戻し、Service が止まるまでそのままにする。`EventsLost` だけが増えるときは切り替えず、取りこぼしの始まりと止まりを INFO で記録する (観測した取りこぼしの時間帯では、以前の設定に切り替えても改善を確認できず、遅れだけが残ったため)。ProcessStart・ThreadStart の受信の数を種類ごとに数えるようにした (§7.1, §7.2, §15.3)
 - **新しいプロセスの遅延検証を約 5 秒まで**: 低遅延の設定では最初の強制が起動の直後になるので、新しく追跡したプロセスの最初の強制の後の遅延検証を、200ms・1 秒・3 秒の 3 回から、200ms と約 1 秒おきの 6 回 (4,950ms まで) にした。3 回のままでは、起動の 1.5 秒後や 3〜5 秒後に付けられた EcoQoS の解除が、以前の設定より遅くなる。違反の後のやり直しは、今までどおり 3 回。ただし 6 回の途中で違反したときは、その後も 4,950ms までの残りの時刻で確かめる。以前の設定に戻ったあとに追跡を始めたプロセスは、最初の強制の後も 3 回 (§4.4, §5.2)
 
 **設定ファイルの保存と読み込みの安全性 (Engine / 共通)**

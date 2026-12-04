@@ -2243,9 +2243,11 @@ bool EngineCore::CheckLowLatencyEtwSession(ULONGLONG now) {
     // Losses from the session's own statistics: lost-event notices to the consumer do not report
     // lost real-time buffers. A failed query leaves the trend as it is.
     engine_logic::EtwSessionLoss loss{};
-    const bool lostGrowing =
-        processMonitor_.QuerySessionLoss(loss.eventsLost, loss.realTimeBuffersLost) &&
-        engine_logic::UpdateEtwLostTrend(etwLostTrend_, lowLatency, loss, ETW_LOST_GROWING_CHECKS);
+    engine_logic::EtwLossStep lossStep = engine_logic::EtwLossStep::None;
+    if (processMonitor_.QuerySessionLoss(loss.eventsLost, loss.realTimeBuffersLost)) {
+        lossStep = engine_logic::UpdateEtwLostTrend(etwLostTrend_, lowLatency, loss, ETW_LOST_GROWING_CHECKS);
+    }
+    const bool lostGrowing = lossStep == engine_logic::EtwLossStep::FallBack;
 
     if (reception == engine_logic::EtwReception::NoThreadStart) {
         LOG_ALERT(L"ETW: No thread start received in " +
@@ -2257,11 +2259,23 @@ bool EngineCore::CheckLowLatencyEtwSession(ULONGLONG now) {
                  std::to_wstring(ETW_RECEPTION_PROCESS_WINDOW_MS / 1000) +
                  L"s with the low-latency session settings - restarting with the legacy settings");
     } else if (lostGrowing) {
-        LOG_ALERT(L"ETW: Events lost in " + std::to_wstring(ETW_LOST_GROWING_CHECKS) +
+        LOG_ALERT(L"ETW: Real-time buffers lost in " + std::to_wstring(ETW_LOST_GROWING_CHECKS) +
                   L" checks in a row with the low-latency session settings (events=" +
                   std::to_wstring(loss.eventsLost) + L", real-time buffers=" +
                   std::to_wstring(loss.realTimeBuffersLost) + L") - restarting with the legacy settings");
     } else {
+        // Lost events alone keep the low-latency settings (the legacy ones lost about as many in
+        // the measured spells): only the start and the end of a spell are logged. Not logged in a
+        // check that switches to the legacy settings (the restart clears the trend).
+        if (lossStep == engine_logic::EtwLossStep::LossBegan) {
+            LOG_INFO(L"ETW: Events are being lost (" + std::to_wstring(loss.eventsLost) +
+                     L" so far in this session) - keeping the low-latency session settings; running "
+                     L"targets are found again by the periodic scan");
+        } else if (lossStep == engine_logic::EtwLossStep::LossEnded) {
+            LOG_INFO(L"ETW: Events are no longer being lost (" +
+                     std::to_wstring(loss.eventsLost - etwLostTrend_.eventsLostAtBegin) +
+                     L" lost while it lasted)");
+        }
         return false;
     }
     processMonitor_.UseLegacySession();
@@ -2374,8 +2388,8 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
             }
         } else {
             // ── Phase B: 障害検知・再起動トリガー ─────────────────────────────────
-            // A low-latency session that does not receive, or keeps losing events, goes back to
-            // the legacy settings first (no stall restart in the same pass).
+            // A low-latency session that does not receive, or keeps losing real-time buffers, goes
+            // back to the legacy settings first (no stall restart in the same pass).
             const bool switchedToLegacy = operationMode_ == OperationMode::NORMAL &&
                                           !processMonitor_.UsesLegacySession() &&
                                           CheckLowLatencyEtwSession(now);

@@ -971,9 +971,10 @@ private:
     static constexpr ULONGLONG ETW_DEGRADED_RETRY_INTERVAL_MS = 600000;  // 10 分
     // Checks of a low-latency ETW session (Phase B, §15.3): no ThreadStart within
     // ETW_RECEPTION_THREAD_WINDOW_MS or no ProcessStart within ETW_RECEPTION_PROCESS_WINDOW_MS of
-    // the session start (the second can also be a quiet PC), or the session's lost events or lost
-    // real-time buffers growing in ETW_LOST_GROWING_CHECKS checks in a row -> the legacy session settings for good, and a
-    // restart (ETW_RESTART_COOLDOWN_MS does not apply: this happens once).
+    // the session start (the second can also be a quiet PC), or the session's lost real-time
+    // buffers growing in ETW_LOST_GROWING_CHECKS checks in a row -> the legacy session settings for
+    // good, and a restart (ETW_RESTART_COOLDOWN_MS does not apply: this happens once). Lost events
+    // alone are only logged (their start and end).
     static constexpr ULONGLONG ETW_RECEPTION_THREAD_WINDOW_MS  = 120000;  // 2 分
     static constexpr ULONGLONG ETW_RECEPTION_PROCESS_WINDOW_MS = 600000;  // 10 分
     static constexpr uint32_t  ETW_LOST_GROWING_CHECKS         = 2;
