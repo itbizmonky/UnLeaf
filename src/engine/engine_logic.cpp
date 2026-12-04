@@ -518,6 +518,18 @@ T ReadAt(const uint8_t* p) {
 }
 } // namespace
 
+void DropReusedParentLinks(std::vector<ListedProcess>& list) {
+    std::unordered_map<uint32_t, uint64_t> orderOf;
+    orderOf.reserve(list.size());
+    for (const ListedProcess& p : list) orderOf.emplace(p.pid, p.birthOrder);
+    for (ListedProcess& p : list) {
+        if (p.parentPid == 0 || p.birthOrder == 0) continue;
+        const auto parent = orderOf.find(p.parentPid);
+        // An unknown parent order is 0, so never later than the child
+        if (parent != orderOf.end() && parent->second > p.birthOrder) p.parentPid = 0;
+    }
+}
+
 bool ParseBasicProcessList(const uint8_t* buf, size_t len, std::vector<ListedProcess>& out) {
     out.clear();
     if (!buf || len < kBasicEntrySize) return false;
@@ -536,6 +548,7 @@ bool ParseBasicProcessList(const uint8_t* buf, size_t len, std::vector<ListedPro
         if ((nameLen % 2) != 0 || nameLen > nameMax) { out.clear(); return false; }
 
         ListedProcess p{ static_cast<uint32_t>(pid), static_cast<uint32_t>(parent), std::wstring() };
+        p.birthOrder = ReadAt<uint64_t>(e + kBasicEntrySequenceOffset);
         if (nameLen > 0) {
             if (nameBuf < base || nameBuf - base > len || nameLen > len - (nameBuf - base)) {
                 out.clear();

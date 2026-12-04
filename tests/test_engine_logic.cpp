@@ -1051,7 +1051,7 @@ using engine_logic::ParseBasicProcessList;
 // Builds the bytes the query writes: the entries one after another (each 48 bytes, the next offset
 // rounded up to 8), the names after all entries, the name pointers into the buffer itself.
 struct BasicListBuilder {
-    struct Item { uint64_t pid, parent; std::wstring name; };
+    struct Item { uint64_t pid, parent; std::wstring name; uint64_t sequence = 0; };
     BasicListBuilder() = default;
     BasicListBuilder(const BasicListBuilder&) = delete;   // the name pointers point into this object
     BasicListBuilder& operator=(const BasicListBuilder&) = delete;
@@ -1071,6 +1071,7 @@ struct BasicListBuilder {
             Put<uint32_t>(e, last ? 0u : static_cast<uint32_t>(engine_logic::kBasicEntrySize));
             Put<uint64_t>(e + engine_logic::kBasicEntryPidOffset, items[i].pid);
             Put<uint64_t>(e + engine_logic::kBasicEntryParentOffset, items[i].parent);
+            Put<uint64_t>(e + engine_logic::kBasicEntrySequenceOffset, items[i].sequence);
             const uint16_t nameBytes = static_cast<uint16_t>(items[i].name.size() * 2);
             Put<uint16_t>(e + engine_logic::kBasicEntryNameLenOffset, nameBytes);
             Put<uint16_t>(e + engine_logic::kBasicEntryNameMaxOffset, static_cast<uint16_t>(nameBytes + 2));
@@ -1222,6 +1223,54 @@ TEST(ParseBasicProcessListTest, NextOffsetLargerThanAnEntryIsFollowed) {
     ASSERT_EQ(out.size(), 2u);
     EXPECT_EQ(out[1].pid, 8u);
     EXPECT_EQ(out[1].parentPid, 4u);
+}
+
+TEST(ParseBasicProcessListTest, ReadsTheSequenceNumber) {
+    BasicListBuilder b;
+    b.items = { { 4, 0, L"System", 4 }, { 9120, 4, L"chrome.exe", 0x100000002ull } };
+    b.Build();
+    std::vector<ListedProcess> out;
+    ASSERT_TRUE(b.Parse(out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].birthOrder, 4u);
+    EXPECT_EQ(out[1].birthOrder, 0x100000002ull);
+}
+
+// ============================================================
+// DropReusedParentLinks
+// ============================================================
+
+namespace {
+std::vector<uint32_t> ParentsAfterDrop(std::vector<ListedProcess> list) {
+    engine_logic::DropReusedParentLinks(list);
+    std::vector<uint32_t> parents;
+    for (const auto& p : list) parents.push_back(p.parentPid);
+    return parents;
+}
+}  // namespace
+
+TEST(DropReusedParentLinksTest, ParentCreatedAfterTheChildIsDropped) {
+    // 100 holds the id of the exited parent of 200 and 300, and was created between them
+    EXPECT_EQ(ParentsAfterDrop({ { 200, 100, L"orphan.exe", 5 }, { 100, 0, L"target.exe", 7 }, { 300, 100, L"child.exe", 9 } }),
+              (std::vector<uint32_t>{ 0, 0, 100 }));
+}
+
+TEST(DropReusedParentLinksTest, KeptWhenEqualUnknownOrNotListed) {
+    EXPECT_EQ(ParentsAfterDrop({ { 100, 0, L"p.exe", 7 }, { 200, 100, L"same.exe", 7 } }),
+              (std::vector<uint32_t>{ 0, 100 }));
+    EXPECT_EQ(ParentsAfterDrop({ { 100, 0, L"p.exe", 0 }, { 200, 100, L"c.exe", 5 } }),
+              (std::vector<uint32_t>{ 0, 100 }));
+    EXPECT_EQ(ParentsAfterDrop({ { 100, 0, L"p.exe", 7 }, { 200, 100, L"c.exe", 0 } }),
+              (std::vector<uint32_t>{ 0, 100 }));
+    EXPECT_EQ(ParentsAfterDrop({ { 200, 999, L"c.exe", 5 } }), (std::vector<uint32_t>{ 999 }));
+}
+
+TEST(DropReusedParentLinksTest, BreaksTheCycleOfAReusedId) {
+    // The target's exited parent's id (100) was reused by the target's own child
+    std::vector<ListedProcess> list{ { 50, 100, L"target.exe", 3 }, { 100, 50, L"child.exe", 8 } };
+    engine_logic::DropReusedParentLinks(list);
+    EXPECT_EQ(list[0].parentPid, 0u);
+    EXPECT_EQ(list[1].parentPid, 50u);
 }
 
 // ============================================================

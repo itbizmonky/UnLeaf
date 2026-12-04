@@ -2311,9 +2311,9 @@ InitialScan()
 
 **プロセスの一覧の取得 (`process_list.cpp`、未リリース)**:
 
-スキャン (`InitialScan`・`ScanRunningProcessesForMissedTargets`・`InitialScanForDegradedMode`・`HasAnyTargetRunning`) は、プロセスの一覧を `ListProcesses()` で取り、各プロセスの PID・親 PID・イメージのファイル名を使う。以前は 4 か所とも `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` を使っていた。Toolhelp は全プロセスのスレッドの情報まで集めるので、1 回 約 5〜11 ms かかり、待機時の Service の CPU の約 4 割を占めていた (2026-12 の実測。プロセス 約 340、スレッド 約 6,000)。
+スキャン (`InitialScan`・`ScanRunningProcessesForMissedTargets`・`InitialScanForDegradedMode`・`HasAnyTargetRunning`) は、プロセスの一覧を `ListProcesses()` で取り、各プロセスの PID・親 PID・イメージのファイル名を使う (親 PID は、下の「再利用された親の PID」を適用した後の値)。以前は 4 か所とも `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` を使っていた。Toolhelp は全プロセスのスレッドの情報まで集めるので、1 回 約 5〜11 ms かかり、待機時の Service の CPU の約 4 割を占めていた (2026-12 の実測。プロセス 約 340、スレッド 約 6,000)。
 
-- **軽い一覧**: `NtQuerySystemInformation(SystemBasicProcessInformation = 252)` は、プロセスごとに PID・親 PID・シーケンス番号・名前を返す (スレッドの情報を集めないので、1 回 約 0.1〜0.5 ms)。UnLeaf はこのうち PID・親 PID・名前を取り出す。Windows 11 26100.4770 以降で使える。内容と順番は Toolhelp と同じ (実測。違いは PID 0 の名前だけで、Toolhelp の `[System Process]` が空になる。どちらも対象の名前・重要なプロセスの名前に一致しないので扱いは同じ)
+- **軽い一覧**: `NtQuerySystemInformation(SystemBasicProcessInformation = 252)` は、プロセスごとに PID・親 PID・シーケンス番号・名前を返す (スレッドの情報を集めないので、1 回 約 0.1〜0.5 ms)。UnLeaf はこのうち PID・親 PID・名前と、シーケンス番号 (生成順の値 `birthOrder`) を取り出す。Windows 11 26100.4770 以降で使える。内容と順番は Toolhelp と同じ (実測。違いは PID 0 の名前だけで、Toolhelp の `[System Process]` が空になる。どちらも対象の名前・重要なプロセスの名前に一致しないので扱いは同じ)
 - **戻る道**: 使えなければ、同じ呼び出しの中で Toolhelp で取る (以前と同じ内容)。
   - 使えないと判断し、その Service の実行中は試さない: ntdll に `NtQuerySystemInformation` がない、`STATUS_INVALID_INFO_CLASS` (Windows 10 と、26100.4770 より前の Windows 11)・`STATUS_NOT_IMPLEMENTED`・`STATUS_NOT_SUPPORTED`、内容が配置に合わない (下)。判断はメモリーにだけ持ち、INI などには書かない (Service を起動するたびに 1 回試し直す。OS の更新で使えるようになるため)
   - その回だけ Toolhelp: ほかの失敗 (メモリー不足など)、領域を広げても足りない場合、一覧を作る途中のメモリーの確保の失敗 (`std::bad_alloc`)
@@ -2323,13 +2323,25 @@ InitialScan()
 - **ログ**: スキャンが使う一覧を、Service の実行中に 1 回だけ、その一覧で実際に取れた最初の回に出す。軽い一覧で取れたら INFO `[SCAN] Process list: basic`。軽い一覧が使えないと決まった後に Toolhelp で取れたら INFO `[SCAN] Process list: toolhelp (basic list not available, status=0x...)` (内容が合わなかったときは `(basic list did not fit its layout)`)。内容が合わなかったときは、そのとき 1 回だけ ALERT `[SCAN] Process list: the basic list did not fit its layout - using Toolhelp` も出す (その回に Toolhelp で取れたかどうかによらない)。その回だけ Toolhelp に戻った場合は DEBUG `[SCAN] Process list: toolhelp for this scan (basic list status=0x...)`。どちらも取れなかった回は、方式の INFO と DEBUG を出さない (以前のスナップショットの失敗と同じ。上の ALERT だけは出る)。ログの行を作るメモリーの確保に失敗しても、取れた一覧はそのまま使う。「使えない」の判断とその理由は 1 つの原子変数に一緒に入れ、最初に判断した呼び出しのものだけを残す
 - **呼び出し元の変わらない点**: 一覧の作り方だけを替え、判断と順番は変えない。一覧が取れなければ (両方の失敗)、以前のスナップショットの失敗と同じく何もしないで戻る。`ScanRunningProcessesForMissedTargets` の 2 パスの走査は一覧の順番に依存する (今の走査にもある性質) ので、Toolhelp と同じ順番であることを前提にしている。性能トレースの目印 (`kScanSnapshot`) の位置は変えない (`InitialScan` は表の作成の後、ほかは一覧の取得の直後)
 
+**再利用された親の PID**:
+
+一覧の親 PID は、子を作った時点の値のまま残る (OS は更新も検証もしない)。元の親が終了して同じ PID を別のプロセスが使うと、残った子はそのプロセスの子に見え、新しい持ち主が対象だと、走査が無関係な子 (とその子孫) を対象の子として追跡する。`ListProcesses()` は、一覧を取った後に `engine_logic::DropReusedParentLinks` を適用し、**親 PID の持ち主が子より後に生まれている場合は、その子の親 PID を 0 (親なし) にする**。走査の各経路は、この一覧に従う。
+
+- 生成順の値 `ListedProcess::birthOrder` (大きいほど後に生まれた。0 = 不明):
+  - 軽い一覧: `SequenceNumber` (PID の再利用を見分けるための値。生成順に増えることは公式の説明にはなく、実測で生成時刻の順と一致することを確かめた)
+  - Toolhelp の一覧: 一覧の各プロセスを `PROCESS_QUERY_LIMITED_INFORMATION` で開いて読んだ生成時刻 (`ReadProcessCreationTime`)。1 回の一覧で約 0.8 ms (2026-12 の実測。369 プロセス、非昇格で 221 件を読めた条件)
+- リンクを外すのは、親子とも値が分かり、親の値の方が大きいときだけ。値が不明、同じ値、親 PID が一覧にない場合は残す
+- 一覧の取得・生成時刻の読み取り・リンクの適用は `ListForScan()` にまとめ、`ListProcesses()` はそれを呼ぶ。`ProcessLister::List` は一覧の生の内容のまま
+- 扱わない場合: 生成時刻を読めないプロセス (Toolhelp の場合)、一覧を取った後に PID が入れ替わる場合 (走査はもともと一覧の PID に適用する)、Toolhelp の場合に親と子の生成の間で時計が戻された場合 (実の親子を外すことがある。走査だけの影響で、ETW の起動の通知による追跡は変わらない)
+- ETW の起動の通知の親 PID は、子を作った時点の実際の親なので、変えない
+
 **InitialScanForDegradedMode との違い**:
 - `InitialScan`: 子孫プロセスの再帰的な収集を行う (ツリー構造を認識)
 - `InitialScanForDegradedMode`: 直接の親子関係のみチェック (フラットスキャン)
 
 **循環ガード (親 PID リンクの循環対策)**:
 
-一覧の親 PID (以前の Toolhelp の `th32ParentProcessID` と同じ値) は検証されないため、親プロセスが終了してその PID が再利用されると親子リンクが循環し得る。典型例は「対象プロセス T の元の親 (ランチャー等) が終了し、その PID (例: 2036) が T 自身の子プロセス Q に再利用される」ケースで、T の親リンクが Q を指し Q の親リンクが T を指す。各プロセスの親は 1 つだけなので、循環に到達できるのは循環内のプロセスをルートとしたときに限られる (= 循環内に対象プロセスがいる場合)。
+一覧の親 PID (以前の Toolhelp の `th32ParentProcessID` と同じ値) は検証されないため、親プロセスが終了してその PID が再利用されると親子リンクが循環し得る。典型例は「対象プロセス T の元の親 (ランチャー等) が終了し、その PID (例: 2036) が T 自身の子プロセス Q に再利用される」ケースで、T の親リンクが Q を指し Q の親リンクが T を指す。生成順の値が分かる場合は、上の「再利用された親の PID」で T の親リンクが外れて循環しないが、値が不明な場合のために、次の対策を残す。各プロセスの親は 1 つだけなので、循環に到達できるのは循環内のプロセスをルートとしたときに限られる (= 循環内に対象プロセスがいる場合)。
 
 - 旧実装 (v1.1.7 まで。v1.1.6 / v1.1.7 の実機ダンプ 9 件で確認) は `collectDescendants` が訪問済み判定を持たず、この状況で無限再帰して約 7,100 段 (スレッドスタック 1 MB) でスタックオーバーフロー (`0xC00000FD`) を起こしサービスが異常終了していた。`InitialScan` は起動時・設定リロード時に加え NORMAL モードで 20 秒周期 (§9.18) でも実行されるため、循環が発生すると長時間稼働後に発症し、SCM 再起動後も同じプロセス表のため起動 3〜5 秒後に再クラッシュした
 - 現行実装はルートごとの visited 集合 (ルート自身を含む) を持つ。循環のない入力では収集結果・順序とも従来と完全に同一で、循環のある入力では到達可能な子孫をちょうど 1 回ずつ収集して終了する (ルート自身は子孫に含まれない)
@@ -2465,6 +2477,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 | `ClassifyBasicListStatus` | `BasicListStatus(int32_t)` | 軽いプロセスの一覧の問い合わせの状態の意味 (成功・領域を広げる・この実行中は使えない・その回だけ戻る。§12.10) |
 | `ParseBasicProcessList` | `bool(const uint8_t*, size_t, vector<ListedProcess>&)` | 軽いプロセスの一覧の内容を確かめて取り出す (順番を保つ。合わなければ false で空。§12.10) |
+| `DropReusedParentLinks` | `void(vector<ListedProcess>&)` | 親 PID の持ち主が子より後に生まれている場合に、子の親 PID を 0 にする (§12.10) |
 | `BuildChildIndex` | `ChildIndex(const vector<ProcessNode>&)` | 周期スキャンの親 → 子の索引 (子は PID の昇順。§12.10) |
 | `CollectDescendantPids` | `vector<uint32_t>(const ChildIndex&, uint32_t)` | 索引で子孫を深さ優先で収集 (反復。ルートごとの visited で循環を止める。§12.10) |
 | `DecideProcessStart` | `ProcessStartDecision(bool, bool, bool, bool) noexcept` | ETW の起動のコールバックで要求を入れるか (`enqueue`) と、親が処理待ちで未追跡のためだけに入れたか (`earlyParent`)。入力は名前の対象・親が処理待ち・親が追跡中・パスの対象あり (§12.7) |
@@ -3246,6 +3259,11 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**走査で、再利用された PID を親と見なさない (Engine)**
+
+- プロセスの一覧の親 PID は、元の親が終了して PID が別のプロセスに使われても変わらないため、走査が、残った無関係な子を新しい持ち主の子として追跡することがあった (新しい持ち主が対象の場合)。一覧に生成順の値を持たせ、親の方が後に生まれているリンクを外す (§12.10)
+- Toolhelp の一覧 (Windows 10 など) では、一覧のたびに各プロセスの生成時刻を読む (約 0.8 ms)
 
 **付けられた EcoQoS をすぐ外す (Engine)**
 

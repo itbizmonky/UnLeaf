@@ -79,7 +79,20 @@ private:
 // The Toolhelp list alone (the method before the basic list). False, with `out` empty, on failure.
 bool ListProcessesWithToolhelp(std::vector<ListedProcess>& out);
 
-// The Service's list: one ProcessLister over ntdll's NtQuerySystemInformation. Logs once which list
+// The creation time of a running process (FILETIME ticks); 0 when it cannot be opened or read.
+uint64_t ReadProcessCreationTime(uint32_t pid);
+
+// (pid) -> its creation time, 0 when unknown (ReadProcessCreationTime; the tests pass their own).
+using CreationTimeFn = uint64_t (*)(uint32_t pid);
+
+// The list the scans use: `lister`'s list with each entry's creation order (the basic list carries it;
+// for a Toolhelp list every process is opened for its creation time) and without the parent links to a
+// process created after the child, whose id was reused (engine_logic::DropReusedParentLinks).
+ProcessListMethod ListForScan(ProcessLister& lister, std::vector<ListedProcess>& out,
+                              ProcessListMode mode = ProcessListMode::Auto, ProcessListDetail* detail = nullptr,
+                              CreationTimeFn creationTime = &ReadProcessCreationTime);
+
+// The Service's list (ListForScan): one ProcessLister over ntdll's NtQuerySystemInformation. Logs once which list
 // the scans use, at the first call that got a list by the settled method: INFO "[SCAN] Process list:
 // basic", or "toolhelp (...)" once the basic list is unavailable for the run. A fallback to Toolhelp
 // for one call only is a DEBUG line. A call that got no list (both failed) writes neither. Content

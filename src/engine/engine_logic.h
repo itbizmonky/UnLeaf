@@ -281,7 +281,17 @@ struct ListedProcess {
     uint32_t pid;
     uint32_t parentPid;
     std::wstring name;
+    // The creation order within one list: a larger value was created later (the basic list's sequence
+    // number, or the creation time for a Toolhelp list). 0: not known.
+    uint64_t birthOrder = 0;
 };
+
+// The parent id of a list is the one the child was created with. When that parent has exited and
+// another process got its id, the child looks like the new process's child. Such a link (the process
+// holding the parent id was created after the child) is dropped: the child's parentPid becomes 0.
+// A link is kept when either order is unknown, when both are equal, or when the parent id is not in
+// the list.
+void DropReusedParentLinks(std::vector<ListedProcess>& list);
 
 // What a status of NtQuerySystemInformation(SystemBasicProcessInformation) means for the caller.
 enum class BasicListStatus {
@@ -298,6 +308,7 @@ BasicListStatus ClassifyBasicListStatus(int32_t status);
 constexpr size_t kBasicEntrySize          = 48;
 constexpr size_t kBasicEntryPidOffset     = 8;
 constexpr size_t kBasicEntryParentOffset  = 16;
+constexpr size_t kBasicEntrySequenceOffset = 24;
 constexpr size_t kBasicEntryNameLenOffset = 32;
 constexpr size_t kBasicEntryNameMaxOffset = 34;
 constexpr size_t kBasicEntryNameBufOffset = 40;

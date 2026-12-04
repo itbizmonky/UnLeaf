@@ -26,6 +26,8 @@ static_assert(offsetof(SYSTEM_BASICPROCESS_INFORMATION, UniqueProcessId) == engi
               "basic entry pid");
 static_assert(offsetof(SYSTEM_BASICPROCESS_INFORMATION, InheritedFromUniqueProcessId) ==
               engine_logic::kBasicEntryParentOffset, "basic entry parent pid");
+static_assert(offsetof(SYSTEM_BASICPROCESS_INFORMATION, SequenceNumber) == engine_logic::kBasicEntrySequenceOffset,
+              "basic entry sequence number");
 static_assert(offsetof(SYSTEM_BASICPROCESS_INFORMATION, ImageName) + offsetof(UNICODE_STRING, Length) ==
               engine_logic::kBasicEntryNameLenOffset, "basic entry name length");
 static_assert(offsetof(SYSTEM_BASICPROCESS_INFORMATION, ImageName) + offsetof(UNICODE_STRING, MaximumLength) ==
@@ -183,12 +185,35 @@ void LogListMethod(const ProcessLister& lister, const ProcessListDetail& d, Proc
 
 } // namespace
 
+uint64_t ReadProcessCreationTime(uint32_t pid) {
+    if (pid == 0) return 0;
+    ScopedHandle process = MakeScopedHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process) return 0;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) return 0;
+    return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+ProcessListMethod ListForScan(ProcessLister& lister, std::vector<ListedProcess>& out, ProcessListMode mode,
+                              ProcessListDetail* detail, CreationTimeFn creationTime) {
+    const ProcessListMethod method = lister.List(out, mode, detail);
+    if (method == ProcessListMethod::Toolhelp) {
+        for (ListedProcess& p : out) p.birthOrder = creationTime(p.pid);
+    }
+    try {
+        engine_logic::DropReusedParentLinks(out);
+    } catch (const std::bad_alloc&) {
+        // No memory for the check: the list is used as it was taken
+    }
+    return method;
+}
+
 ProcessListMethod ListProcesses(std::vector<ListedProcess>& out) {
     static ProcessLister lister(NtQuerySystemInformationOrNull() ? &QueryBasicProcessInformation : nullptr);
     static std::atomic<bool> logged{false};
 
     ProcessListDetail d;
-    const ProcessListMethod method = lister.List(out, ProcessListMode::Auto, &d);
+    const ProcessListMethod method = ListForScan(lister, out, ProcessListMode::Auto, &d);
     try {
         LogListMethod(lister, d, method, logged);
     } catch (const std::exception&) {

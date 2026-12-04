@@ -113,6 +113,63 @@ TEST(ProcessListTest, AutoAndToolhelpAgreeOnThisProcessAndItsParent) {
     if (!inToolhelp.empty()) EXPECT_EQ(_wcsicmp(inAuto.c_str(), inToolhelp.c_str()), 0);
 }
 
+// --- The list the scans use: the creation order and the reused parent links ---
+
+namespace {
+
+const ListedProcess* Find(const std::vector<ListedProcess>& list, DWORD pid) {
+    for (const auto& p : list) if (p.pid == pid) return &p;
+    return nullptr;
+}
+
+DWORD g_fakeParent = 0;
+// Reads the parent of this process as created after everything else
+uint64_t ParentLooksNewer(uint32_t pid) { return pid == g_fakeParent ? 200u : 100u; }
+
+} // namespace
+
+TEST(ListForScanTest, AutoListOrdersThisProcessAfterItsParent) {
+    std::vector<ListedProcess> out;
+    const ProcessListMethod method = unleaf::ListProcesses(out);
+    ASSERT_NE(method, ProcessListMethod::None);
+    ExpectThisProcess(out);   // the real parent link stays
+    const ListedProcess* self = Find(out, GetCurrentProcessId());
+    ASSERT_NE(self, nullptr);
+    EXPECT_NE(self->birthOrder, 0u);
+    const ListedProcess* parent = Find(out, self->parentPid);
+    if (!parent || parent->birthOrder == 0) return;
+    if (method == ProcessListMethod::Basic) EXPECT_LT(parent->birthOrder, self->birthOrder);
+    else EXPECT_LE(parent->birthOrder, self->birthOrder);
+}
+
+TEST(ListForScanTest, ToolhelpListGetsCreationTimesAndKeepsTheRealLink) {
+    ProcessLister lister(&ScriptedQuery);
+    std::vector<ListedProcess> out;
+    ASSERT_EQ(unleaf::ListForScan(lister, out, ProcessListMode::ToolhelpOnly), ProcessListMethod::Toolhelp);
+    ExpectThisProcess(out);
+    const ListedProcess* self = Find(out, GetCurrentProcessId());
+    ASSERT_NE(self, nullptr);
+    EXPECT_EQ(self->birthOrder, unleaf::ReadProcessCreationTime(GetCurrentProcessId()));
+    EXPECT_NE(self->birthOrder, 0u);
+    const ListedProcess* parent = Find(out, self->parentPid);
+    if (parent && parent->birthOrder != 0) EXPECT_LE(parent->birthOrder, self->birthOrder);
+}
+
+TEST(ListForScanTest, ToolhelpLinkToAProcessCreatedLaterIsDropped) {
+    g_fakeParent = ToolhelpParentOfThisProcess();
+    std::vector<ListedProcess> raw;
+    ASSERT_TRUE(ListProcessesWithToolhelp(raw));
+    if (g_fakeParent == 0 || !Find(raw, g_fakeParent)) GTEST_SKIP() << "the parent of this process is not running";
+
+    ProcessLister lister(&ScriptedQuery);
+    std::vector<ListedProcess> out;
+    ASSERT_EQ(unleaf::ListForScan(lister, out, ProcessListMode::ToolhelpOnly, nullptr, &ParentLooksNewer),
+              ProcessListMethod::Toolhelp);
+    const ListedProcess* self = Find(out, GetCurrentProcessId());
+    ASSERT_NE(self, nullptr);
+    EXPECT_EQ(self->parentPid, 0u);
+}
+
 // --- The basic list's fallbacks ---
 
 TEST_F(ScriptedListerTest, SuccessIsTheBasicList) {
