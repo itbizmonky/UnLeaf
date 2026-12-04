@@ -453,11 +453,15 @@ TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
     OwnThreadStarts threads;
     std::mutex m;
     std::vector<std::pair<DWORD, DWORD>> lowered;   // (pid, tid) of this process
+    // For the failure message only: the first 32 (pid, tid) of all processes. Kept apart from
+    // `lowered`, so other processes cannot crowd out this process's notifications.
+    std::vector<std::pair<DWORD, DWORD>> loweredAll;
     ProcessMonitor monitor(UniquePrefix(L"Priority"));
 
     ASSERT_TRUE(monitor.Start(seen.Callback(), threads.Callback(), [&](DWORD pid, DWORD tid) {
-        if (pid != GetCurrentProcessId()) return;
         std::lock_guard<std::mutex> lk(m);
+        if (loweredAll.size() < 32) loweredAll.emplace_back(pid, tid);
+        if (pid != GetCurrentProcessId()) return;
         lowered.emplace_back(pid, tid);
     }));
     ASSERT_FALSE(monitor.UsesLegacySession()) << "the low-latency settings were rejected";
@@ -511,6 +515,20 @@ TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
     });
     uint32_t eventsLost = 0, buffersLost = 0;
     const bool queried = monitor.QuerySessionLoss(eventsLost, buffersLost);
+    auto notified = [&] {   // the lowered notifications received, as pid:tid
+        std::lock_guard<std::mutex> lk(m);
+        std::string out = "; this process " + std::to_string(GetCurrentProcessId())
+            + ", the thread " + std::to_string(tid)
+            + "; the lists below are read after the wait ended and may include later notifications";
+        auto add = [&out](const char* title, const std::vector<std::pair<DWORD, DWORD>>& list) {
+            out += title;
+            for (const auto& e : list) out += ' ' + std::to_string(e.first) + ':' + std::to_string(e.second);
+            if (list.empty()) out += " none";
+        };
+        add("; notified for this process (pid:tid):", lowered);
+        add("; notified for all processes, first 32:", loweredAll);
+        return out;
+    };
     EXPECT_TRUE(gotLowered)
         << "no lowered priority of the thread after " << lowerings << " lowerings in 10 s"
         << " (last failed SetThreadPriority error " << lastSetError << ")"
@@ -520,7 +538,8 @@ TEST_F(ProcessMonitorTest, LowLatencySessionReportsALoweredThreadPriority) {
         << ", priority events " << monitor.GetPriorityEventCount()
         << ", lowered " << monitor.GetPriorityLoweredCount()
         << ", session statistics " << (queried ? "read" : "not read")
-        << ": EventsLost " << eventsLost << ", RealTimeBuffersLost " << buffersLost << ")";
+        << ": EventsLost " << eventsLost << ", RealTimeBuffersLost " << buffersLost << ")"
+        << notified();
     EXPECT_GT(monitor.GetPriorityEventCount(), 0u);
     EXPECT_GT(monitor.GetPriorityLoweredCount(), 0u);
 

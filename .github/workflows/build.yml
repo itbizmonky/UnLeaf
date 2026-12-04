@@ -30,4 +30,9 @@ jobs:
         run: cmake --build build --config Release
 
       - name: Run tests
-        run: ctest --test-dir build -C Release --output-on-failure -j 4
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -E '^ProcessMonitorTest\.' -j 4
+
+      # These start real ETW sessions of the same provider, so they run one at a time
+      - name: Run ETW tests one at a time
+        if: success() || failure()
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^ProcessMonitorTest\.' -j 1
