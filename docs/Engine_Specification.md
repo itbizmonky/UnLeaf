@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
 > **対象バージョン**: v1.1.9 (C++ Native)
-> **最終更新**: 2026-10-01
+> **最終更新**: 2026-12-05
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -1009,7 +1009,7 @@ if (pEvent->EventHeader.EventDescriptor.Opcode == EVENT_TRACE_TYPE_LOST_EVENT) {
 | パイプ名 | `\\.\pipe\UnLeafServicePipe` |
 | アクセスモード | `PIPE_ACCESS_DUPLEX \| FILE_FLAG_OVERLAPPED` |
 | パイプモード | `PIPE_TYPE_MESSAGE \| PIPE_READMODE_MESSAGE` |
-| インスタンス数 | `PIPE_UNLIMITED_INSTANCES` |
+| インスタンス数 | `PIPE_UNLIMITED_INSTANCES` を指定。実際には、接続待ちの間は 1 つ、要求の処理中だけ最大 2 つ (処理中 1 + 次の待ち受け 1。§8.3) |
 | バッファサイズ | 65,536 バイト (入出力各) |
 | セキュリティ | DACL: SYSTEM + Administrators のみ |
 | I/O タイムアウト | 5,000 ms (クライアントごと) |
@@ -1049,24 +1049,36 @@ ServerLoop()
   ├── PipeSecurityDescriptor 初期化
   │   失敗 → "IPC disabled" → return (DACL なしでは起動しない)
   │
-  └── while (!stopRequested_)
-      │
-      ├── CreateNamedPipeW(PIPE_NAME, DUPLEX | OVERLAPPED, MESSAGE)
-      │   DACL = SYSTEM + Admins only
-      │   失敗 → consecutiveFailures++
-      │          backoff = min(1000 * 2^(failures-1), 30000) ms
-      │          10 回連続失敗で LOG_ERROR
-      │
-      ├── ConnectNamedPipe(pipeHandle, &overlapped)
-      │   ERROR_IO_PENDING → WaitForMultipleObjects:
-      │     [0] overlapped.hEvent → クライアント接続
-      │     [1] stopEvent_        → サービス停止
-      │
-      │   WAIT_OBJECT_0 + 1 (stopEvent) → CancelIo → break
-      │   WAIT_OBJECT_0 (接続) → HandleClient()
-      │
-      └── CloseHandle(pipeHandle)
+  ├── next = INVALID (次の接続のために作り置いたインスタンス)
+  │
+  ├── while (!stopRequested_)
+  │   │
+  │   ├── pipeHandle = next (あれば。next は空に戻す)
+  │   │   無ければ CreateNamedPipeW(PIPE_NAME, DUPLEX | OVERLAPPED, MESSAGE)
+  │   │   DACL = SYSTEM + Admins only
+  │   │   失敗 → consecutiveFailures++
+  │   │          backoff = 1000 * 2^min(failures-1, 4) ms (1・2・4・8・16 秒、5 回目以降は 16 秒)
+  │   │          10 回連続失敗で LOG_ERROR
+  │   │
+  │   ├── ConnectNamedPipe(pipeHandle, &overlapped)
+  │   │   ERROR_IO_PENDING → WaitForMultipleObjects:
+  │   │     [0] overlapped.hEvent → クライアント接続
+  │   │     [1] stopEvent_        → サービス停止
+  │   │   ERROR_PIPE_CONNECTED (作り置きに先につながっていた) → 接続として扱う
+  │   │
+  │   │   WAIT_OBJECT_0 + 1 (stopEvent) → CancelIo → break
+  │   │   WAIT_OBJECT_0 (接続) ↓
+  │   │
+  │   ├── next = CreateNamedPipeW(同じ引数・同じ DACL)   ← 処理の前に次を作る
+  │   │   失敗しても続ける (次の回は上の作成と後退に戻る)
+  │   │
+  │   ├── HandleClient(pipeHandle)
+  │   └── CloseHandle(pipeHandle)
+  │
+  └── next があれば CloseHandle(next)
 ```
+
+次の待ち受けを処理の前に作るのは、1 要求 1 接続のクライアント (Manager は 3 秒ごとに `CMD_GET_STATS` → `CMD_HEALTH_CHECK` を続けて送る) の 2 件目が、処理中のインスタンスを閉じて次を作るまでの間に当たって失敗しない (`ERROR_FILE_NOT_FOUND`・`ERROR_PIPE_BUSY`) ようにするため。処理は今までどおり 1 つのスレッドで 1 件ずつで、処理中に来た接続は、前の要求の処理が終わってから受ける。Service の停止時は作り置きも閉じるので、そこにつないで待っているクライアントは `ERROR_BROKEN_PIPE` で戻る。
 
 #### HandleClient の詳細フロー
 
@@ -1094,7 +1106,7 @@ HandleClient(pipeHandle)
       WriteFile(header) → WriteFile(data) → FlushFileBuffers
 ```
 
-失敗時の復旧: `CreateNamedPipeW` が連続失敗した場合、指数バックオフ (1s → 30s) で再試行する。
+失敗時の復旧: `CreateNamedPipeW` が連続失敗した場合、指数バックオフ (1 秒から倍に増やし、5 回目以降は 16 秒) で再試行する。
 
 ### 8.4 メッセージフォーマット
 
@@ -3352,6 +3364,10 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**続けて送る要求の 2 件目が失敗しないようにする (Engine・IPC)**
+
+- IPC のサーバーは、接続を受けたら、その要求を処理する前に次の待ち受けのインスタンスを作る。以前は処理の後に閉じてから次を作っていたため、Manager が続けて送る 2 件目 (`CMD_HEALTH_CHECK`) の接続がその間に当たって失敗し、状態の帯が「状態を確認できません」になることが多かった。インスタンスは、接続待ちの間は 1 つ、要求の処理中だけ最大 2 つ。コマンドと応答の形式、DACL、権限の区分は変えていない (§8.1、§8.3)
 
 **Service が使う設定ファイルの信頼と、Manager の保存の確認 (Engine・Manager)**
 

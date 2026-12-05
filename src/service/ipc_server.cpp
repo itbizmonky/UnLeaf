@@ -85,9 +85,9 @@ void IPCServer::ServerLoop() {
 
     int consecutiveFailures = 0;
 
-    while (!stopRequested_.load()) {
-        // Create named pipe instance with overlapped I/O support
-        HANDLE pipeHandle = CreateNamedPipeW(
+    // One pipe instance (overlapped I/O, the DACL above)
+    auto createInstance = [&pipeSecurity]() {
+        return CreateNamedPipeW(
             PIPE_NAME,
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
@@ -97,6 +97,17 @@ void IPCServer::ServerLoop() {
             0,      // Default timeout
             pipeSecurity.GetSecurityAttributes()
         );
+    };
+
+    // The instance made ready for the next client while one is being served. A client that
+    // sends two requests back to back (one connection each) finds it at once; without it, the
+    // second connection fails while this loop closes the served instance and makes a new one.
+    HANDLE next = INVALID_HANDLE_VALUE;
+
+    while (!stopRequested_.load()) {
+        HANDLE pipeHandle = next;
+        next = INVALID_HANDLE_VALUE;
+        if (pipeHandle == INVALID_HANDLE_VALUE) pipeHandle = createInstance();
 
         if (pipeHandle == INVALID_HANDLE_VALUE) {
             consecutiveFailures++;
@@ -156,11 +167,17 @@ void IPCServer::ServerLoop() {
 
         CloseHandle(overlapped.hEvent);
 
+        // Make the next instance before serving this client (at most two instances: this one
+        // and the waiting one). If it cannot be made, the next round makes one as before.
+        next = createInstance();
+
         // Handle client in this thread (simple approach)
         // For high-concurrency, use thread pool
         HandleClient(pipeHandle);
         CloseHandle(pipeHandle);
     }
+
+    if (next != INVALID_HANDLE_VALUE) CloseHandle(next);
 
     LOG_INFO(L"IPC: Server loop ended");
 }
