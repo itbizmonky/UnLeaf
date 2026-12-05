@@ -206,7 +206,7 @@ bool EngineCore::Initialize(const std::wstring& baseDir) {
     }
 
     // Initialize config
-    if (!UnLeafConfig::Instance().Initialize(baseDir)) {
+    if (!UnLeafConfig::Instance().Initialize(baseDir, TrustCheck::Enforce)) {
         LOG_ERROR(L"Engine: Failed to initialize config");
         CleanupHandles();
         return false;
@@ -240,7 +240,9 @@ bool EngineCore::Initialize(const std::wstring& baseDir) {
         configDir.c_str(),
         FALSE,  // Do not watch subtree
         // FILE_NAME: saves replace UnLeaf.ini by renaming a temp file over it
-        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME
+        // SECURITY: a file refused for its permissions is read again once they are fixed
+        // (HasFileChanged is true while reloadPending_ is set, whatever the timestamp)
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SECURITY
     );
     if (configChangeHandle_ == INVALID_HANDLE_VALUE) {
         LOG_ALERT(L"Engine: FindFirstChangeNotification failed - config changes require restart");

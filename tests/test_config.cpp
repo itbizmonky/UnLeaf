@@ -56,6 +56,25 @@ protected:
         cfg.readFailureLogged_ = false;
         cfg.reloadPending_ = false;
         cfg.saveMutexName_ = L"Local\\UnLeafConfigSaveTest-" + std::to_wstring(GetCurrentProcessId());
+        cfg.trustCheck_ = TrustCheck::GuardWrites;
+        cfg.programPath_.clear();
+        cfg.lastContentHash_ = 0;
+        cfg.haveContentHash_ = false;
+        cfg.untrustedLogged_ = false;
+        cfg.settingsFromUntrusted_ = false;
+        // The test folders hold no Service program: files are trusted unless a test says otherwise
+        cfg.trustOverride_ = [](const FileSecurityInfo&, bool) { return true; };
+    }
+
+    // Judges every file read (newFile=false) and every new file (newFile=true) by `judge`;
+    // nullptr: the real check against UnLeaf_Service.exe in the folder
+    bool callIsTrustedFile(const FileSecurityInfo& sec, std::wstring& why) {
+        return config().IsTrustedFile(sec, false, why);
+    }
+    void setProgramPath(const std::wstring& path) { config().programPath_ = path; }
+
+    void setTrust(std::function<bool(const FileSecurityInfo&, bool)> judge) {
+        config().trustOverride_ = std::move(judge);
     }
 
     void SetUp() override { ResetConfigState(); }
@@ -387,12 +406,14 @@ protected:
 
     fs::path iniPath() const { return dir_ / L"UnLeaf.ini"; }
     fs::path jsonPath() const { return dir_ / L"UnLeaf.json"; }
-    bool init() { return config().Initialize(dir_.wstring()); }
+    bool init(TrustCheck trust = TrustCheck::GuardWrites) {
+        return config().Initialize(dir_.wstring(), trust);
+    }
 
     // Simulates a fresh process start on the same directory
-    bool reinit() {
+    bool reinit(TrustCheck trust = TrustCheck::GuardWrites) {
         ResetConfigState();
-        return init();
+        return init(trust);
     }
 };
 
@@ -951,4 +972,318 @@ TEST_F(ConfigFileTest, PersistLogEnabledRefusesMissingFile) {
     fs::remove(iniPath());
     EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_FALSE(fs::exists(iniPath()));
+}
+
+// --- A file weaker than the Service program, and a file changed after it was read ---
+
+namespace {
+size_t CountTempFiles(const fs::path& dir) {
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().extension() == L".tmp") ++n;
+    }
+    return n;
+}
+bool IsElevatedToken() {
+    HANDLE token = nullptr;
+    TOKEN_ELEVATION elevation = {};
+    DWORD size = 0;
+    const bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+        elevation.TokenIsElevated != 0;
+    if (token) CloseHandle(token);
+    return ok;
+}
+std::wstring OwnerOf(const fs::path& p) {
+    FileSecurityInfo sec;
+    return ReadFileSecurityOf(p.wstring(), sec) ? sec.ownerSid : std::wstring();
+}
+const auto kRefuse = [](const FileSecurityInfo&, bool) { return false; };
+const auto kAccept = [](const FileSecurityInfo&, bool) { return true; };
+}  // namespace
+
+// The Service does not start on such a file and does not touch it
+TEST_F(ConfigFileTest, EnforceRefusesAnUntrustedFileAtStartup) {
+    const std::string ini = "[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+    setTrust(kRefuse);
+    EXPECT_FALSE(init(TrustCheck::Enforce));
+    EXPECT_TRUE(config().GetTargets().empty());
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+}
+
+// A reload keeps the previous settings, and the fixed file is read even with the same timestamp
+TEST_F(ConfigFileTest, EnforceReloadOfAnUntrustedFileKeepsThePreviousSettings) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init(TrustCheck::Enforce));
+    WriteRaw(iniPath(), "[Targets]\ncalc.exe=1\n");
+    setTrust(kRefuse);
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Failed);
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
+    EXPECT_FALSE(config().IsTargetEnabled(L"calc.exe"));
+    EXPECT_TRUE(config().HasFileChanged());
+    setTrust(kAccept);
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsTargetEnabled(L"calc.exe"));
+}
+
+// The Manager shows the file but does not write it until it is fixed
+TEST_F(ConfigFileTest, GuardWritesShowsAnUntrustedFileButDoesNotSaveIt) {
+    const std::string ini = "[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+    setTrust(kRefuse);
+    ASSERT_TRUE(init(TrustCheck::GuardWrites));
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
+    EXPECT_FALSE(config().IsSaveAllowed());
+    EXPECT_FALSE(config().HasFileChanged());   // not read again at every check
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+
+    setTrust(kAccept);   // the permissions were fixed
+    EXPECT_TRUE(config().Save());
+    EXPECT_TRUE(config().IsSaveAllowed());
+    EXPECT_NE(ReadAll(iniPath()).find("calc.exe=1"), std::string::npos);
+}
+
+// The new file is checked before it replaces the INI: refused, the INI and no temp file remain
+TEST_F(ConfigFileTest, ARefusedNewFileKeepsTheIni) {
+    ASSERT_TRUE(init());
+    const std::string before = ReadAll(iniPath());
+    bool newFileJudged = false;
+    setTrust([&](const FileSecurityInfo&, bool newFile) {
+        if (!newFile) return true;
+        newFileJudged = true;
+        return false;
+    });
+    ASSERT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Added);
+    EXPECT_FALSE(config().Save());
+    EXPECT_TRUE(newFileJudged);
+    EXPECT_EQ(ReadAll(iniPath()), before);
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+    newFileJudged = false;
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_TRUE(newFileJudged);
+    EXPECT_EQ(ReadAll(iniPath()), before);
+}
+
+// The legacy JSON of such a file becomes no INI, for the Service and for the Manager
+TEST_F(ConfigFileTest, AnUntrustedLegacyJsonIsNotMigrated) {
+    const std::string json = R"({"version":1,"targets":[{"name":"notepad.exe","enabled":true}]})";
+    for (const TrustCheck trust : { TrustCheck::Enforce, TrustCheck::GuardWrites }) {
+        WriteRaw(jsonPath(), json);
+        ResetConfigState();
+        setTrust(kRefuse);
+        EXPECT_FALSE(init(trust));
+        EXPECT_FALSE(fs::exists(iniPath()));
+        EXPECT_EQ(ReadAll(jsonPath()), json);
+        EXPECT_FALSE(config().IsSaveAllowed());
+    }
+}
+
+// A full save does not overwrite a file that changed after it was read (same timestamp included)
+TEST_F(ConfigFileTest, SaveRefusesAFileChangedAfterItWasRead) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    ASSERT_TRUE(init());
+    const auto stamp = fs::last_write_time(iniPath());
+    const std::string edited = "[Targets]\ncalc.exe=1\n";
+    WriteRaw(iniPath(), edited);
+    fs::last_write_time(iniPath(), stamp);
+    ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
+    EXPECT_FALSE(config().Save());
+    EXPECT_EQ(ReadAll(iniPath()), edited);
+    EXPECT_TRUE(config().HasFileChanged());   // read again at the next check
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
+    EXPECT_TRUE(config().IsTargetEnabled(L"calc.exe"));
+    EXPECT_TRUE(config().Save());
+}
+
+TEST_F(ConfigFileTest, SaveWritesAnUnchangedOrMissingFile) {
+    ASSERT_TRUE(init());
+    ASSERT_EQ(config().AddTarget(L"notepad.exe"), AddTargetResult::Added);
+    EXPECT_TRUE(config().Save());
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    EXPECT_TRUE(config().Save());   // its own write is what it last wrote
+    // a line update by the Service with the same value leaves the bytes as they are
+    EXPECT_TRUE(config().PersistLogEnabled(config().IsLogEnabled()));
+    ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
+    EXPECT_TRUE(config().Save());
+    fs::remove(iniPath());
+    EXPECT_TRUE(config().Save());
+    EXPECT_NE(ReadAll(iniPath()).find("mspaint.exe=1"), std::string::npos);
+}
+
+// The Manager showed a refused file and the file is gone: the settings shown never become an INI
+TEST_F(ConfigFileTest, SettingsShownFromARefusedFileAreNotSavedWhenItIsGone) {
+    WriteRaw(iniPath(), "[Targets]\nnotepad.exe=1\n");
+    setTrust(kRefuse);
+    ASSERT_TRUE(init(TrustCheck::GuardWrites));
+    fs::remove(iniPath());
+    setTrust(kAccept);   // whatever a new file would be
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_EQ(config().Reload(), ConfigLoadResult::NotFound);
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(fs::exists(iniPath()));
+    EXPECT_FALSE(config().IsSaveAllowed());
+}
+
+// A file on a volume without ACLs is accepted only when the program is on one too
+TEST_F(ConfigFileTest, ANoAclFileIsRefusedWhenTheProgramKeepsAcls) {
+    setTrust(nullptr);
+    const fs::path program = dir_ / L"UnLeaf_Service.exe";
+    WriteRaw(program, "stand-in");
+    setProgramPath(program.wstring());
+    ASSERT_EQ(VolumeAclSupport(program.wstring()), AclSupport::Yes);   // the temp folder is on NTFS
+    FileSecurityInfo programSec;
+    ASSERT_TRUE(ReadFileSecurityOf(program.wstring(), programSec));
+    ASSERT_FALSE(programSec.volumeId.empty());
+    // As ReadWholeFile reports a file on FAT32/exFAT, given the program's own volume id so that
+    // only the program keeping ACLs refuses it (the volume comparison: SameVolumeWithoutAclsTest)
+    FileSecurityInfo noAcls;
+    noAcls.aclsSupported = false;
+    noAcls.volumeKnown = true;
+    noAcls.volumeId = programSec.volumeId;
+    std::wstring why;
+    EXPECT_FALSE(callIsTrustedFile(noAcls, why));
+    EXPECT_FALSE(why.empty());
+    setProgramPath((dir_ / L"missing.exe").wstring());
+    EXPECT_FALSE(callIsTrustedFile(noAcls, why));
+}
+
+namespace {
+// Sets the owner of a file (the token must be able to: its own SID, or Administrators when elevated)
+bool SetOwner(const fs::path& p, const std::wstring& sidText) {
+    PSID sid = nullptr;
+    if (!ConvertStringSidToSidW(sidText.c_str(), &sid)) return false;
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+                                            OWNER_SECURITY_INFORMATION, sid, nullptr, nullptr, nullptr);
+    LocalFree(sid);
+    return err == ERROR_SUCCESS;
+}
+// Sets the mandatory integrity label of a file from an SDDL "S:(ML;;NW;;;HI)"
+bool SetLabel(const fs::path& p, const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL sacl = nullptr;
+    GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted);
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+                                            LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
+}
+DWORD WriteLevelOf(const fs::path& p) {
+    FileSecurityInfo sec;
+    return ReadFileSecurityOf(p.wstring(), sec) ? sec.writeLevel : 0xFFFFFFFF;
+}
+
+// While alive, new objects of this process get `sidText` as their default owner
+class DefaultOwner {
+public:
+    explicit DefaultOwner(const std::wstring& sidText) {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token_)) return;
+        DWORD len = 0;
+        GetTokenInformation(token_, TokenOwner, nullptr, 0, &len);
+        saved_.resize(len);
+        if (!GetTokenInformation(token_, TokenOwner, saved_.data(), len, &len)) return;
+        PSID sid = nullptr;
+        if (!ConvertStringSidToSidW(sidText.c_str(), &sid)) return;
+        TOKEN_OWNER owner{ sid };
+        ok_ = SetTokenInformation(token_, TokenOwner, &owner, sizeof(owner)) != FALSE;
+        LocalFree(sid);
+    }
+    ~DefaultOwner() {
+        if (ok_) SetTokenInformation(token_, TokenOwner, saved_.data(), static_cast<DWORD>(saved_.size()));
+        if (token_) CloseHandle(token_);
+    }
+    bool ok() const { return ok_; }
+private:
+    HANDLE token_ = nullptr;
+    std::vector<BYTE> saved_;
+    bool ok_ = false;
+};
+}  // namespace
+
+// The real check, with real permissions (needs an elevated token to set the owners)
+TEST_F(ConfigFileTest, RealPermissionsAreComparedWithTheServiceProgram) {
+    if (!IsElevatedToken()) GTEST_SKIP() << "needs an elevated token";
+    const std::wstring user = CurrentUserSid();
+    const std::wstring admins = L"S-1-5-32-544";
+    const std::wstring guarded = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+    const fs::path program = dir_ / L"UnLeaf_Service.exe";
+    WriteRaw(program, "stand-in for the Service program");
+    ASSERT_TRUE(SetDirectoryDacl(program, guarded));   // users only run it
+    ASSERT_TRUE(SetOwner(program, admins));
+    const std::string ini = "[Targets]\nnotepad.exe=1\n";
+    WriteRaw(iniPath(), ini);
+
+    // 1. Users may write the INI, not the program
+    ASSERT_TRUE(SetDirectoryDacl(iniPath(), L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)"));
+    ASSERT_TRUE(SetOwner(iniPath(), admins));
+    ResetConfigState();
+    setTrust(nullptr);
+    EXPECT_FALSE(init(TrustCheck::Enforce));
+
+    // 2. Refused only for its owner (the same permissions as the program): not used, not rewritten
+    ASSERT_TRUE(SetDirectoryDacl(iniPath(), guarded));
+    ASSERT_TRUE(SetOwner(iniPath(), user));
+    ASSERT_EQ(OwnerOf(iniPath()), user);
+    ResetConfigState();
+    setTrust(nullptr);
+    EXPECT_FALSE(init(TrustCheck::Enforce));
+    ResetConfigState();
+    setTrust(nullptr);
+    ASSERT_TRUE(init(TrustCheck::GuardWrites));
+    ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+    EXPECT_FALSE(config().Save());
+    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_EQ(ReadAll(iniPath()), ini);
+    EXPECT_EQ(OwnerOf(iniPath()), user);
+
+    // 3. Owned by Administrators: accepted. A save by a process whose default owner is the user
+    //    still leaves Administrators as the owner, and the Service accepts what was saved
+    ASSERT_TRUE(SetOwner(iniPath(), admins));
+    ResetConfigState();
+    setTrust(nullptr);
+    ASSERT_TRUE(init(TrustCheck::GuardWrites));
+    {
+        DefaultOwner asUser(user);
+        ASSERT_TRUE(asUser.ok());
+        const fs::path probe = dir_ / L"probe.txt";
+        WriteRaw(probe, "x");
+        ASSERT_EQ(OwnerOf(probe), user);   // the premise: new files would be the user's
+        ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
+        ASSERT_TRUE(config().Save());
+        EXPECT_EQ(OwnerOf(iniPath()), admins);
+        ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
+        EXPECT_TRUE(config().Save());
+        EXPECT_TRUE(config().PersistLogEnabled(false));
+        EXPECT_EQ(OwnerOf(iniPath()), admins);
+    }
+    ResetConfigState();
+    setTrust(nullptr);
+    EXPECT_TRUE(init(TrustCheck::Enforce));
+    EXPECT_TRUE(config().IsTargetEnabled(L"mspaint.exe"));
+    EXPECT_FALSE(config().IsLogEnabled());
+
+    // 4. The program and the INI both labelled High (no-write-up): a save keeps the INI's label
+    ASSERT_TRUE(SetLabel(program, L"S:(ML;;NW;;;HI)"));
+    ASSERT_TRUE(SetLabel(iniPath(), L"S:(ML;;NW;;;HI)"));
+    ASSERT_EQ(WriteLevelOf(iniPath()), 0x3000u);
+    ResetConfigState();
+    setTrust(nullptr);
+    ASSERT_TRUE(init(TrustCheck::GuardWrites));
+    ASSERT_EQ(config().AddTarget(L"notepad2.exe"), AddTargetResult::Added);
+    EXPECT_TRUE(config().Save());
+    EXPECT_EQ(WriteLevelOf(iniPath()), 0x3000u);
+    EXPECT_TRUE(config().PersistLogEnabled(true));
+    EXPECT_EQ(WriteLevelOf(iniPath()), 0x3000u);
+    ResetConfigState();
+    setTrust(nullptr);
+    EXPECT_TRUE(init(TrustCheck::Enforce));
+    EXPECT_TRUE(config().IsTargetEnabled(L"notepad2.exe"));
 }

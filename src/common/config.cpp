@@ -73,14 +73,29 @@ std::wstring ErrorSuffix(DWORD err) {
     return L" (error=" + std::to_wstring(err) + L")";
 }
 
-ReadFileResult ReadWithRetry(const std::wstring& path, int retries, std::string& out, DWORD& err) {
-    ReadFileResult r = ReadWholeFile(path, kMaxConfigBytes, out, &err);
+ReadFileResult ReadWithRetry(const std::wstring& path, int retries, std::string& out, DWORD& err,
+                             FileSecurityInfo* security = nullptr) {
+    ReadFileResult r = ReadWholeFile(path, kMaxConfigBytes, out, &err, security);
     for (int i = 0; r == ReadFileResult::Retry && i < retries; ++i) {
         Sleep(kReadRetryDelayMs);
-        r = ReadWholeFile(path, kMaxConfigBytes, out, &err);
+        r = ReadWholeFile(path, kMaxConfigBytes, out, &err, security);
     }
     return r;
 }
+
+// FNV-1a, 64 bit: tells whether the file still holds the bytes this process last read or wrote
+// (a change check, not a defence against tampering: the trust check covers who may write it)
+uint64_t Fnv1a64(const std::string& bytes) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const char c : bytes) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+constexpr wchar_t kUntrustedFix[] =
+    L" - check its permissions: only accounts that can also change UnLeaf_Service.exe may write it";
 
 // Inter-process lock serializing UnLeaf's own writers of UnLeaf.ini (Manager and Service).
 // Only SYSTEM and Administrators may open the mutex; the handle asks for the minimum rights.
@@ -141,14 +156,21 @@ UnLeafConfig::UnLeafConfig()
     , saveBlockError_(0)
     , readFailureLogged_(false)
     , reloadPending_(false)
-    , saveMutexName_(L"Global\\UnLeafConfigSave") {
+    , saveMutexName_(L"Global\\UnLeafConfigSave")
+    , trustCheck_(TrustCheck::GuardWrites)
+    , lastContentHash_(0)
+    , haveContentHash_(false)
+    , untrustedLogged_(false)
+    , settingsFromUntrusted_(false) {
 }
 
-bool UnLeafConfig::Initialize(const std::wstring& baseDir) {
+bool UnLeafConfig::Initialize(const std::wstring& baseDir, TrustCheck trust) {
     CSLockGuard lock(cs_);
 
     try {
         configPath_ = baseDir + L"\\" + CONFIG_FILENAME;
+        programPath_ = baseDir + L"\\UnLeaf_Service.exe";
+        trustCheck_ = trust;
 
         // A second round only happens when another UnLeaf process created the INI between
         // our read and our own create-only write; we then read theirs.
@@ -214,11 +236,14 @@ bool UnLeafConfig::CreateDefaultFile(bool& alreadyExists) {
     ApplySettings(ParsedSettings{});
 
     DWORD err = ERROR_SUCCESS;
-    const AtomicWriteResult r =
-        WriteFileAtomically(configPath_, SerializeIni(), /*createOnly=*/true, &err);
+    const std::string bytes = SerializeIni();
+    const AtomicWriteResult r = WriteIni(configPath_, bytes, /*createOnly=*/true, err);
     if (r == AtomicWriteResult::Ok) {
         lastModTime_ = GetFileModTime();
         reloadPending_ = false;
+        lastContentHash_ = Fnv1a64(bytes);
+        haveContentHash_ = true;
+        settingsFromUntrusted_ = false;
         AllowSaving();
         return true;
     }
@@ -235,13 +260,21 @@ UnLeafConfig::MigrationResult UnLeafConfig::MigrateFromJson(const std::wstring& 
 
     std::string content;
     DWORD err = ERROR_SUCCESS;
-    const ReadFileResult rr = ReadWithRetry(oldPath, kInitReadRetries, content, err);
+    FileSecurityInfo security;
+    const ReadFileResult rr = ReadWithRetry(oldPath, kInitReadRetries, content, err, &security);
     if (rr == ReadFileResult::NotFound) {
         return MigrationResult::NoLegacyFile;
     }
     if (rr != ReadFileResult::Ok) {
         LOG_ERROR(L"Config: Cannot read legacy " + oldPath + ErrorSuffix(err) +
                   L" - migration aborted, file kept");
+        return MigrationResult::Failed;
+    }
+    // Its content would become the INI's: not from a file weaker than the Service program
+    std::wstring why;
+    if (!IsTrustedFile(security, /*newFile=*/false, why)) {
+        LOG_ERROR(L"Config: Legacy " + oldPath + L" is not migrated: " + why + kUntrustedFix +
+                  L" (file kept)");
         return MigrationResult::Failed;
     }
 
@@ -258,8 +291,8 @@ UnLeafConfig::MigrationResult UnLeafConfig::MigrateFromJson(const std::wstring& 
 
     // The legacy file is never deleted: if this write does not survive (power loss) or the
     // checks above missed a defect, the original data is still there.
-    const AtomicWriteResult r =
-        WriteFileAtomically(configPath_, SerializeIni(), /*createOnly=*/true, &err);
+    const std::string bytes = SerializeIni();
+    const AtomicWriteResult r = WriteIni(configPath_, bytes, /*createOnly=*/true, err);
     if (r == AtomicWriteResult::AlreadyExists) {
         return MigrationResult::IniAppeared;
     }
@@ -272,6 +305,9 @@ UnLeafConfig::MigrationResult UnLeafConfig::MigrateFromJson(const std::wstring& 
 
     lastModTime_ = GetFileModTime();
     reloadPending_ = false;
+    lastContentHash_ = Fnv1a64(bytes);
+    haveContentHash_ = true;
+    settingsFromUntrusted_ = false;
     AllowSaving();
     LOG_INFO(L"Config: Migrated from JSON to INI format (" +
              std::to_wstring(targets_.size()) + L" targets, legacy file kept)");
@@ -306,7 +342,8 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
 
     std::string content;
     DWORD err = ERROR_SUCCESS;
-    switch (ReadWholeFile(configPath_, kMaxConfigBytes, content, &err)) {
+    FileSecurityInfo security;
+    switch (ReadWholeFile(configPath_, kMaxConfigBytes, content, &err, &security)) {
         case ReadFileResult::NotFound:
             lastModTime_ = modTime;
             reloadPending_ = false;
@@ -329,6 +366,28 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
 
         case ReadFileResult::Ok:
             break;
+    }
+
+    // Owner and DACL of the very file read. The Service does not use a file that someone who
+    // cannot change the Service program can write; the Manager shows it but does not write it.
+    std::wstring untrustedWhy;
+    const bool trusted = IsTrustedFile(security, /*newFile=*/false, untrustedWhy);
+    if (!trusted) {
+        if (!untrustedLogged_) {
+            untrustedLogged_ = true;
+            LOG_ERROR(L"Config: " + configPath_ + L" is not used: " + untrustedWhy + kUntrustedFix +
+                      (trustCheck_ == TrustCheck::Enforce ? L" (keeping previous settings)"
+                                                          : L" (saving is disabled)"));
+        }
+        if (trustCheck_ == TrustCheck::Enforce) {
+            // As for an unreadable file: fixed permissions do not change the timestamp
+            reloadPending_ = true;
+            BlockSaving(SaveBlock::Untrusted);
+            return ConfigLoadResult::Failed;
+        }
+    } else if (untrustedLogged_) {
+        untrustedLogged_ = false;
+        LOG_INFO(L"Config: " + configPath_ + L" permissions are acceptable again");
     }
 
     if (IsUnsupportedEncoding(content)) {
@@ -355,6 +414,9 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
     lastModTime_ = modTime;
     reloadPending_ = false;
     readFailureLogged_ = false;
+    lastContentHash_ = Fnv1a64(content);
+    haveContentHash_ = true;
+    settingsFromUntrusted_ = !trusted;   // the Manager (GuardWrites) shows such a file
 
     // In both cases the settings are applied as before (existing setups keep working), but a
     // full save would lose content (lines the parser could not place, or the original bytes of
@@ -367,6 +429,10 @@ ConfigLoadResult UnLeafConfig::LoadFromDisk() {
         BlockSaving(SaveBlock::InvalidUtf8Line, badUtf8Line);
         LOG_ERROR(L"Config: Line " + std::to_wstring(badUtf8Line) +
                   L" is not valid UTF-8 - saving is disabled until the file is saved as UTF-8");
+    } else if (!trusted) {
+        // The Manager (GuardWrites): Save() checks the file again and saves once it is fixed.
+        // No reloadPending_: reading the same content again every check would only redraw.
+        BlockSaving(SaveBlock::Untrusted);
     } else {
         if (saveBlock_ != SaveBlock::None) {
             LOG_INFO(L"Config: File read successfully - saving re-enabled");
@@ -384,7 +450,8 @@ bool UnLeafConfig::Save() {
     CSLockGuard lock(cs_);
 
     try {
-        if (saveBlock_ != SaveBlock::None) {
+        // Untrusted is checked again below on the file as it is now
+        if (saveBlock_ != SaveBlock::None && saveBlock_ != SaveBlock::Untrusted) {
             LOG_ALERT(L"Config: Save skipped - " + configPath_ + L": " + DescribeSaveBlockLocked() +
                       L" (fix the file to re-enable saving)");
             return false;
@@ -401,15 +468,56 @@ bool UnLeafConfig::Save() {
             return false;
         }
 
+        // The file as it is now, under the save lock: replaced only when it still holds what this
+        // process last read or wrote, and is no weaker than the Service program. A file that is
+        // gone is written anew (as before).
         DWORD err = ERROR_SUCCESS;
-        if (WriteFileAtomically(configPath_, iniContent, /*createOnly=*/false, &err) !=
-                AtomicWriteResult::Ok) {
+        std::string current;
+        FileSecurityInfo security;
+        const ReadFileResult rr = ReadWithRetry(configPath_, kPersistReadRetries, current, err, &security);
+        if (rr == ReadFileResult::Ok) {
+            std::wstring why;
+            if (!IsTrustedFile(security, /*newFile=*/false, why)) {
+                BlockSaving(SaveBlock::Untrusted);
+                LOG_ALERT(L"Config: Save skipped - " + configPath_ + L" is not written: " + why + kUntrustedFix);
+                return false;
+            }
+            if (!haveContentHash_ || Fnv1a64(current) != lastContentHash_) {
+                reloadPending_ = true;   // read it at the next check
+                LOG_ALERT(L"Config: Save skipped - " + configPath_ +
+                          L" changed after it was read; it is read again (make the change again)");
+                return false;
+            }
+            settingsFromUntrusted_ = false;   // the same bytes, in a file that is no weaker now
+        } else if (rr == ReadFileResult::NotFound) {
+            // Settings shown from a refused file never become a new INI
+            if (settingsFromUntrusted_) {
+                BlockSaving(SaveBlock::Untrusted);
+                LOG_ALERT(L"Config: Save skipped - " + configPath_ + L" is gone, and the settings "
+                          L"shown came from a file that was not used" + kUntrustedFix);
+                return false;
+            }
+        } else {
+            reloadPending_ = true;
+            LOG_ERROR(L"Config: Save failed - cannot read " + configPath_ + L" to check it" + ErrorSuffix(err));
+            return false;
+        }
+        if (saveBlock_ == SaveBlock::Untrusted) {
+            LOG_INFO(L"Config: " + configPath_ + L" permissions are acceptable again - saving re-enabled");
+            untrustedLogged_ = false;
+            AllowSaving();
+        }
+
+        const AtomicWriteResult wr = WriteIni(configPath_, iniContent, /*createOnly=*/false, err);
+        if (wr != AtomicWriteResult::Ok) {
             LOG_ERROR(L"Config: Save failed - " + configPath_ + ErrorSuffix(err));
             return false;
         }
 
         lastModTime_ = GetFileModTime();
         reloadPending_ = false;   // the file now holds exactly the in-memory settings
+        lastContentHash_ = Fnv1a64(iniContent);
+        haveContentHash_ = true;
         return true;
     }
     catch (const std::exception& e) {
@@ -461,6 +569,9 @@ std::wstring UnLeafConfig::DescribeSaveBlockLocked() const {
             return L"line " + std::to_wstring(saveBlockLine_) + L" is not valid UTF-8";
         case SaveBlock::MigrationFailed:
             return L"the legacy " + std::wstring(CONFIG_FILENAME_OLD) + L" could not be migrated";
+        case SaveBlock::Untrusted:
+            return L"the file can be written by an account that cannot change the Service program "
+                   L"(check its permissions)";
     }
     return std::wstring();
 }
@@ -487,8 +598,16 @@ bool UnLeafConfig::PersistLogEnabled(bool enabled) {
 
         std::string content;
         DWORD err = ERROR_SUCCESS;
-        if (ReadWithRetry(path, kPersistReadRetries, content, err) != ReadFileResult::Ok) {
+        FileSecurityInfo security;
+        if (ReadWithRetry(path, kPersistReadRetries, content, err, &security) != ReadFileResult::Ok) {
             LOG_ERROR(L"Config: LogEnabled not saved - cannot read " + path + ErrorSuffix(err));
+            return false;
+        }
+        // Never rewrite a file weaker than the Service program (the rewrite would carry its
+        // content into a file this process owns)
+        std::wstring why;
+        if (!IsTrustedFile(security, /*newFile=*/false, why)) {
+            LOG_ALERT(L"Config: LogEnabled not saved - " + path + L" is not written: " + why + kUntrustedFix);
             return false;
         }
         if (IsUnsupportedEncoding(content)) {
@@ -514,9 +633,16 @@ bool UnLeafConfig::PersistLogEnabled(bool enabled) {
             return true;   // already on disk (normally saved by the Manager just before)
         }
 
-        if (WriteFileAtomically(path, patched, /*createOnly=*/false, &err) != AtomicWriteResult::Ok) {
+        if (WriteIni(path, patched, /*createOnly=*/false, err) != AtomicWriteResult::Ok) {
             LOG_ERROR(L"Config: LogEnabled not saved - " + path + ErrorSuffix(err));
             return false;
+        }
+        {
+            CSLockGuard lock(cs_);
+            if (path == configPath_) {
+                lastContentHash_ = Fnv1a64(patched);
+                haveContentHash_ = true;
+            }
         }
         return true;
     }
@@ -1059,6 +1185,42 @@ bool UnLeafConfig::SetTargetEnabled(const std::wstring& name, bool enabled) {
 void UnLeafConfig::SetTargets(const std::vector<TargetProcess>& targets) {
     CSLockGuard lock(cs_);
     targets_ = targets;
+}
+
+bool UnLeafConfig::IsTrustedFile(const FileSecurityInfo& security, bool newFile,
+                                 std::wstring& why) const {
+    // programPath_ and trustOverride_ are set before use (Initialize, tests) and not changed after
+    if (trustOverride_) {
+        if (trustOverride_(security, newFile)) return true;
+        why = L"refused by the test";
+        return false;
+    }
+    FileSecurityInfo program;
+    const bool haveProgram = ReadFileSecurityOf(programPath_, program);
+    if (!security.aclsSupported) {
+        // No ACLs: nothing to compare, and nothing to protect when the program is on the same volume.
+        // A file only linked from the program's folder to another volume is not accepted.
+        if (SameVolumeWithoutAcls(security, program)) {
+            return true;
+        }
+        why = L"it is on a volume without access control lists, and the Service program is not on "
+              L"that same volume";
+        return false;
+    }
+    return NoWeakerThanProgram(security, haveProgram ? &program : nullptr, TrustedAdminSids(), &why);
+}
+
+AtomicWriteResult UnLeafConfig::WriteIni(const std::wstring& path, const std::string& bytes,
+                                         bool createOnly, DWORD& err) const {
+    AtomicWriteGuard guard;
+    guard.ownerAdministrators = true;   // not the personal SID of the administrator who saved
+    guard.acceptBeforeRename = [this, &path](const FileSecurityInfo& security) {
+        std::wstring why;
+        if (IsTrustedFile(security, /*newFile=*/true, why)) return true;
+        LOG_ALERT(L"Config: " + path + L" is not replaced: the new file is refused (" + why + L")" + kUntrustedFix);
+        return false;
+    };
+    return WriteFileAtomically(path, bytes, createOnly, &err, nullptr, false, &guard);
 }
 
 bool UnLeafConfig::HasFileChanged() const {

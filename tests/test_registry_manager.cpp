@@ -1152,6 +1152,19 @@ TEST_F(RegistryPolicyManagerTest, LegacyManifestNoWeakerThanTheExecutableIsUsed)
     EXPECT_EQ(IfeoCount(m), 1u);
 }
 
+// A deny entry on the program: the accounts its allow entries name are not counted as able to
+// rewrite it, so the same open permissions on the legacy file are not accepted
+TEST_F(RegistryPolicyManagerTest, LegacyManifestIsNotUsedWhenTheProgramDeniesItsWriters) {
+    const std::wstring weak = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + user_ + L")(A;;FRFW;;;WD)";
+    WriteRaw(ManifestFile(), "[IFEOPolicies]\r\napp.exe\r\n\r\n[PowerThrottlePolicies]\r\n");
+    WriteRaw(dir_ / L"UnLeaf_Service.exe", "stand-in for the Service program");
+    ASSERT_TRUE(SetFileDacl(ManifestFile(), weak));
+    ASSERT_TRUE(SetFileDacl(dir_ / L"UnLeaf_Service.exe", L"D:P(D;;FW;;;BG)" + weak.substr(3)));
+
+    auto m = Make();
+    EXPECT_TRUE(IsUnusable(m));
+}
+
 // R2-1: a repair that could not record keeps being tried
 TEST_F(RegistryPolicyManagerTest, RepairIsTriedAgainAfterTheManifestCouldNotBeSaved) {
     RegPut(IfeoPerf(L"app.exe"), L"CpuPriorityClass", 2);

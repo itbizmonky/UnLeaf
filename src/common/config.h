@@ -4,6 +4,7 @@
 
 #include "types.h"
 #include "scoped_handle.h"
+#include "file_utils.h"
 #include <string>
 #include <vector>
 #include <functional>
@@ -34,6 +35,13 @@ enum class AddTargetResult {
     Invalid      // not a valid name or absolute path (IsValidTargetEntry)
 };
 
+// How the process that loads the configuration treats a file that is weaker than the Service
+// program (NoWeakerThanProgram: someone who cannot change UnLeaf_Service.exe can write it).
+enum class TrustCheck {
+    Enforce,      // the Service: such a file is not used (as if unreadable) and not written
+    GuardWrites   // the Manager: shown, so that an administrator can see and fix it, but not written
+};
+
 // Result of reading UnLeaf.ini from disk.
 enum class ConfigLoadResult {
     Ok,        // read and applied (saving may still be blocked by a malformed header)
@@ -51,18 +59,26 @@ public:
     // Returns false if the file exists but cannot be read, if a legacy JSON migration fails,
     // or if a new default file cannot be created. A malformed section header returns true
     // (settings are applied as before) but blocks saving: check IsSaveAllowed().
-    bool Initialize(const std::wstring& baseDir);
+    // `trust`: see TrustCheck (Enforce also returns false for a file weaker than the program).
+    bool Initialize(const std::wstring& baseDir, TrustCheck trust);
 
     // Reload configuration from file. Settings are replaced only on Ok.
     ConfigLoadResult Reload();
 
     // Save current configuration to file (atomic replace, serialized across UnLeaf
-    // processes). Returns false without writing while IsSaveAllowed() is false.
+    // processes). Returns false without writing while IsSaveAllowed() is false, except that a
+    // block for a file weaker than the Service program (SaveBlock::Untrusted) is judged again
+    // here on the file as it is now: once fixed, this call saves. Also returns false when the
+    // file on disk is no longer what was last read or written (changed since: it is read again
+    // at the next check), is weaker than the Service program, or is gone while the settings
+    // shown came from a file that was refused.
     bool Save();
 
     // False while the file on disk could not be read or has a malformed section header,
     // so that a full Save() never overwrites content UnLeaf did not understand.
     // Becomes true again after the next successful read of a well-formed file.
+    // Also false while the file was last found weaker than the Service program; that state is
+    // the last judgment only: Save() judges the file again (see Save()).
     bool IsSaveAllowed() const;
 
     // Why saving is blocked, for logs (e.g. "malformed section header at line 3"); empty
@@ -71,7 +87,8 @@ public:
 
     // Rewrites only the LogEnabled line(s) of [Logging] in the file on disk (adding the key
     // or section if missing). Other bytes are kept as-is and in-memory settings are not
-    // touched. Fails without writing if the file cannot be read or has a malformed header.
+    // touched. Fails without writing if the file cannot be read, has a malformed header or is
+    // weaker than the Service program.
     bool PersistLogEnabled(bool enabled);
 
     // Manager window state (position/size persistence)
@@ -144,7 +161,8 @@ private:
         NotUtf8Text,       // UTF-16/UTF-32 (BOM or NUL bytes)
         MalformedHeader,   // "[..." line without ']' (saveBlockLine_)
         InvalidUtf8Line,   // non-comment line that is not valid UTF-8 (saveBlockLine_)
-        MigrationFailed    // legacy UnLeaf.json could not be migrated
+        MigrationFailed,   // legacy UnLeaf.json could not be migrated
+        Untrusted          // weaker than the Service program (NoWeakerThanProgram)
     };
     void BlockSaving(SaveBlock reason, int line = 0, DWORD error = 0);
     void AllowSaving();
@@ -185,6 +203,17 @@ private:
     // Get file modification time
     uint64_t GetFileModTime() const;
 
+    // Whether a file read (or a new file about to replace the INI, `newFile`) is no weaker than
+    // the Service program (NoWeakerThanProgram). On a volume without ACLs: true only when the
+    // program is on that same volume (also without ACLs).
+    // `why` receives the reason when not.
+    bool IsTrustedFile(const FileSecurityInfo& security, bool newFile, std::wstring& why) const;
+
+    // WriteFileAtomically for the INI: Administrators as the owner of the new file, and the new
+    // file must pass IsTrustedFile before it replaces the INI (Rejected otherwise).
+    AtomicWriteResult WriteIni(const std::wstring& path, const std::string& bytes, bool createOnly,
+                               DWORD& err) const;
+
     std::wstring configPath_;
     std::vector<TargetProcess> targets_;
     LogLevel logLevel_;
@@ -203,6 +232,14 @@ private:
     bool readFailureLogged_;      // suppresses repeated errors while the file stays unreadable
     bool reloadPending_;          // last read was Retry/Failed: re-read even if the timestamp is unchanged
     std::wstring saveMutexName_;  // inter-process save lock (tests substitute their own name)
+    TrustCheck   trustCheck_;     // Initialize's argument
+    std::wstring programPath_;    // UnLeaf_Service.exe in the base directory: what files are compared to
+    uint64_t     lastContentHash_;  // FNV-1a of the bytes last read (Ok) or written by this process
+    bool         haveContentHash_;
+    bool         untrustedLogged_;  // suppresses repeated errors while the file stays untrusted
+    bool         settingsFromUntrusted_;  // the settings in memory came from a refused file (GuardWrites)
+    // Tests: replaces IsTrustedFile's judgment (file security, newFile) when set
+    std::function<bool(const FileSecurityInfo&, bool)> trustOverride_;
 };
 
 } // namespace unleaf

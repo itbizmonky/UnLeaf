@@ -632,17 +632,13 @@ void RegistryPolicyManager::LoadManifest() {
                 LogManifestUnusable(L"the owner is not SYSTEM or Administrators");
                 return;
             }
-            std::set<std::wstring> allowed(trustedSids_.begin(), trustedSids_.end());
-            std::set<std::wstring> exeWriters;
-            if (WriterSids(baseDir_ + L"\\UnLeaf_Service.exe", exeWriters)) {
-                allowed.insert(exeWriters.begin(), exeWriters.end());
-            }
-            for (const std::wstring& sid : WriterSidsOf(security)) {
-                if (allowed.count(sid) == 0) {
-                    LogManifestUnusable(L"it can be written by " + sid +
-                                        L", who cannot write the Service program in the same folder");
-                    return;
-                }
+            const std::set<std::wstring> trusted(trustedSids_.begin(), trustedSids_.end());
+            FileSecurityInfo program;
+            const bool haveProgram = ReadFileSecurityOf(baseDir_ + L"\\UnLeaf_Service.exe", program);
+            std::wstring why;
+            if (!NoWeakerThanProgram(security, haveProgram ? &program : nullptr, trusted, &why)) {
+                LogManifestUnusable(why);
+                return;
             }
         }
         loadedLegacy_ = true;

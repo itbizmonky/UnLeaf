@@ -421,3 +421,313 @@ TEST_F(FileUtilsTest, FlushRenameOptionStillWritesTheFileAndLeavesNoTempFile) {
     EXPECT_EQ(ReadAll(file_), "again");
     EXPECT_EQ(CountTempFiles(dir_), 0u);
 }
+
+// --- NoWeakerThanProgram: a file the Service relies on is no weaker than the Service program ---
+
+namespace {
+const std::wstring kSY = L"S-1-5-18", kBA = L"S-1-5-32-544", kAU = L"S-1-5-11", kBU = L"S-1-5-32-545";
+const std::wstring kBG = L"S-1-5-32-546", kWD = L"S-1-1-0", kOwnerRights = L"S-1-3-4";
+const std::wstring kUser = L"S-1-5-21-1-2-3-1001", kOther = L"S-1-5-21-1-2-3-1002";
+constexpr DWORD kModify = 0x1301BF, kRead = 0x1200A9;
+
+FileAceInfo Allow(const std::wstring& sid, DWORD mask, BYTE flags = 0) {
+    FileAceInfo a; a.type = ACCESS_ALLOWED_ACE_TYPE; a.flags = flags; a.mask = mask; a.sid = sid; return a;
+}
+FileAceInfo Deny() { FileAceInfo a; a.type = ACCESS_DENIED_ACE_TYPE; return a; }   // as ReadWholeFile reports it
+FileSecurityInfo Sec(const std::wstring& owner, std::vector<FileAceInfo> aces) {
+    FileSecurityInfo s; s.aclsSupported = true; s.valid = true; s.ownerSid = owner;
+    s.daclPresent = true; s.aces = std::move(aces); return s;
+}
+// The deployed folder today: Administrators, SYSTEM and Authenticated Users may write, owned by the user
+FileSecurityInfo Deployed(const std::wstring& owner = kUser) {
+    return Sec(owner, { Allow(kSY, FILE_ALL_ACCESS), Allow(kBA, FILE_ALL_ACCESS), Allow(kAU, kModify),
+                        Allow(kBU, kRead) });
+}
+bool Judge(const FileSecurityInfo& file, const FileSecurityInfo* program, std::wstring* why = nullptr) {
+    return NoWeakerThanProgram(file, program, TrustedAdminSids(), why);
+}
+}  // namespace
+
+TEST(NoWeakerThanProgramTest, TheDeployedPermissionsPassAndAnExtraWriterDoesNot) {
+    const FileSecurityInfo program = Deployed();
+    EXPECT_TRUE(Judge(Deployed(), &program));
+    FileSecurityInfo ini = Deployed();
+    ini.aces.push_back(Allow(kBG, FILE_GENERIC_WRITE));
+    std::wstring why;
+    EXPECT_FALSE(Judge(ini, &program, &why));
+    EXPECT_NE(why.find(kBG), std::wstring::npos);
+}
+
+TEST(NoWeakerThanProgramTest, AProtectedProgramRefusesAFileUsersCanWrite) {
+    const FileSecurityInfo program = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kBA, FILE_ALL_ACCESS),
+                                                Allow(kBU, kRead) });
+    EXPECT_FALSE(Judge(Deployed(kBA), &program));
+    // the same file without the users' write
+    EXPECT_TRUE(Judge(Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kBA, FILE_ALL_ACCESS), Allow(kBU, kRead) }),
+                      &program));
+}
+
+TEST(NoWeakerThanProgramTest, ADenyEntryOnTheProgramCountsNoWriters) {
+    FileSecurityInfo program = Deployed();
+    program.aces.insert(program.aces.begin(), Deny());
+    EXPECT_FALSE(Judge(Deployed(), &program));
+}
+
+TEST(NoWeakerThanProgramTest, AppendOrDeleteOnlyDoesNotRewriteTheProgram) {
+    const FileSecurityInfo ini = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kOther, FILE_GENERIC_WRITE) });
+    for (const DWORD only : { static_cast<DWORD>(FILE_APPEND_DATA), static_cast<DWORD>(DELETE) }) {
+        const FileSecurityInfo program = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kOther, kRead | only) });
+        EXPECT_FALSE(Judge(ini, &program)) << only;
+    }
+    const FileSecurityInfo writable = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kOther, FILE_WRITE_DATA) });
+    EXPECT_TRUE(Judge(ini, &writable));
+}
+
+TEST(NoWeakerThanProgramTest, OwnerRightsDecideWhatTheOwnerAndTakingOwnershipGive) {
+    const FileSecurityInfo ownedByUser = Sec(kUser, { Allow(kSY, FILE_ALL_ACCESS) });                 // the owner writes
+    const FileSecurityInfo takerWrites = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kOther, FILE_GENERIC_WRITE) });
+    for (const DWORD ownerRights : { kRead, static_cast<DWORD>(WRITE_OWNER) }) {
+        const FileSecurityInfo program = Sec(kUser, { Allow(kSY, FILE_ALL_ACCESS),
+                                                      Allow(kOwnerRights, ownerRights),
+                                                      Allow(kOther, kRead | WRITE_OWNER) });
+        EXPECT_FALSE(Judge(ownedByUser, &program)) << ownerRights;
+        EXPECT_FALSE(Judge(takerWrites, &program)) << ownerRights;
+    }
+    const FileSecurityInfo program = Sec(kUser, { Allow(kSY, FILE_ALL_ACCESS),
+                                                  Allow(kOwnerRights, kRead | FILE_WRITE_DATA),
+                                                  Allow(kOther, kRead | WRITE_OWNER) });
+    EXPECT_TRUE(Judge(ownedByUser, &program));
+    EXPECT_TRUE(Judge(takerWrites, &program));
+    // without OWNER RIGHTS the owner keeps its implied rights, and taking ownership counts
+    const FileSecurityInfo plain = Sec(kUser, { Allow(kSY, FILE_ALL_ACCESS), Allow(kOther, kRead | WRITE_OWNER) });
+    EXPECT_TRUE(Judge(ownedByUser, &plain));
+    EXPECT_TRUE(Judge(takerWrites, &plain));
+}
+
+TEST(NoWeakerThanProgramTest, OnlyTrustedWritersNeedNoProgram) {
+    const FileSecurityInfo trustedOnly = Sec(kSY, { Allow(kSY, FILE_ALL_ACCESS), Allow(kBA, FILE_ALL_ACCESS),
+                                                    Allow(kBU, kRead) });
+    EXPECT_TRUE(Judge(trustedOnly, nullptr));
+    EXPECT_FALSE(Judge(Deployed(), nullptr));
+    FileSecurityInfo unreadable;
+    EXPECT_FALSE(Judge(Deployed(), &unreadable));
+}
+
+TEST(NoWeakerThanProgramTest, KindsOfEntriesOwnersAndNullDacls) {
+    const FileSecurityInfo program = Deployed();
+    FileSecurityInfo conditional = Deployed();
+    FileAceInfo callback; callback.type = ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+    conditional.aces.push_back(callback);
+    EXPECT_FALSE(Judge(conditional, &program));
+    // owned by another user, who cannot rewrite the program
+    EXPECT_FALSE(Judge(Deployed(kOther), &program));
+    // an inherit-only entry does not apply to the file itself
+    FileSecurityInfo inheritOnly = Sec(kBA, { Allow(kSY, FILE_ALL_ACCESS), Allow(kBG, FILE_ALL_ACCESS, INHERIT_ONLY_ACE) });
+    EXPECT_TRUE(Judge(inheritOnly, nullptr));
+    // OWNER RIGHTS on the file means its owner
+    EXPECT_TRUE(Judge(Sec(kBA, { Allow(kOwnerRights, FILE_ALL_ACCESS) }), nullptr));
+    // NULL DACL: a file anyone can write is refused; a program anyone can rewrite accepts anything
+    FileSecurityInfo nullFile = Deployed(); nullFile.daclPresent = false; nullFile.aces.clear();
+    EXPECT_FALSE(Judge(nullFile, &program));
+    FileSecurityInfo nullProgram = Deployed(); nullProgram.daclPresent = false; nullProgram.aces.clear();
+    FileSecurityInfo anyone = Deployed(); anyone.aces.push_back(Allow(kWD, FILE_ALL_ACCESS));
+    EXPECT_TRUE(Judge(anyone, &nullProgram));
+}
+
+// --- AtomicWriteGuard ---
+
+TEST_F(FileUtilsTest, GuardThatRefusesKeepsTheOldFileAndLeavesNoTempFile) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "old", false), AtomicWriteResult::Ok);
+    bool asked = false;
+    AtomicWriteGuard guard;
+    guard.acceptBeforeRename = [&](const FileSecurityInfo& sec) {
+        asked = true;
+        EXPECT_TRUE(sec.valid);
+        return false;
+    };
+    DWORD err = 0;
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "new", false, &err, nullptr, false, &guard),
+              AtomicWriteResult::Rejected);
+    EXPECT_TRUE(asked);
+    EXPECT_EQ(ReadAll(file_), "old");
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+TEST_F(FileUtilsTest, GuardThatAcceptsWritesAndAdministratorsOwnWhenTheTokenCan) {
+    std::wstring owner;
+    AtomicWriteGuard guard;
+    guard.ownerAdministrators = true;
+    guard.acceptBeforeRename = [&](const FileSecurityInfo& sec) { owner = sec.ownerSid; return true; };
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "new", false, nullptr, nullptr, false, &guard),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "new");
+    EXPECT_FALSE(owner.empty());
+
+    HANDLE token = nullptr;
+    TOKEN_ELEVATION elevation = {};
+    DWORD size = 0;
+    const bool elevated = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+        elevation.TokenIsElevated != 0;
+    if (token) CloseHandle(token);
+    if (elevated) EXPECT_EQ(owner, kBA);   // a non-elevated token keeps its default owner
+}
+
+// The program's integrity label refuses writes from below a level the file accepts
+TEST(NoWeakerThanProgramTest, AnIntegrityLabelOnTheProgramIsCompared) {
+    FileSecurityInfo high = Deployed();
+    high.writeLevel = 0x3000;   // High, no-write-up
+    EXPECT_FALSE(Judge(Deployed(), &high));
+    FileSecurityInfo highFile = Deployed();
+    highFile.writeLevel = 0x3000;
+    EXPECT_TRUE(Judge(highFile, &high));
+    FileSecurityInfo unknown = Deployed();
+    unknown.labelKnown = false;
+    EXPECT_FALSE(Judge(Deployed(), &unknown));
+    FileSecurityInfo noPolicy = Deployed();
+    noPolicy.writeLevel = 0;    // a label without no-write-up
+    EXPECT_TRUE(Judge(Deployed(), &noPolicy));
+    FileSecurityInfo nullHigh = Deployed();
+    nullHigh.daclPresent = false; nullHigh.aces.clear(); nullHigh.writeLevel = 0x3000;
+    EXPECT_FALSE(Judge(Deployed(), &nullHigh));
+}
+
+TEST_F(FileUtilsTest, AnUnlabeledFileReadsAsMediumWithNoWriteUp) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "data", false), AtomicWriteResult::Ok);
+    FileSecurityInfo sec;
+    ASSERT_TRUE(ReadFileSecurityOf(file_.wstring(), sec));
+    EXPECT_TRUE(sec.labelKnown);
+    EXPECT_EQ(sec.writeLevel, 0x2000u);
+}
+
+namespace {
+// Sets the mandatory integrity label of a file from an SDDL such as "S:(ML;;NW;;;LW)"
+bool SetLabelSddl(const fs::path& p, const wchar_t* sddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL sacl = nullptr;
+    GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted);
+    const DWORD err = SetNamedSecurityInfoW(const_cast<LPWSTR>(p.c_str()), SE_FILE_OBJECT,
+                                            LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl);
+    LocalFree(sd);
+    return err == ERROR_SUCCESS;
+}
+DWORD WriteLevelOfFile(const fs::path& p) {
+    FileSecurityInfo sec;
+    return ReadFileSecurityOf(p.wstring(), sec) && sec.labelKnown ? sec.writeLevel : 0xFFFFFFFFu;
+}
+AtomicWriteGuard AcceptAllAsAdministrators() {
+    AtomicWriteGuard guard;
+    guard.ownerAdministrators = true;
+    guard.acceptBeforeRename = [](const FileSecurityInfo&) { return true; };
+    return guard;
+}
+} // anonymous namespace
+
+// A replaced file keeps its integrity label (here Low, which any token can set)
+TEST_F(FileUtilsTest, GuardKeepsTheLabelOfTheFileItReplaces) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "old", false), AtomicWriteResult::Ok);
+    ASSERT_TRUE(SetLabelSddl(file_, L"S:(ML;;NW;;;LW)"));
+    ASSERT_EQ(WriteLevelOfFile(file_), 0x1000u);
+    const AtomicWriteGuard guard = AcceptAllAsAdministrators();
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "new", false, nullptr, nullptr, false, &guard),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "new");
+    EXPECT_EQ(WriteLevelOfFile(file_), 0x1000u);
+
+    // A file created where none was gets the default label
+    const fs::path fresh = dir_ / L"fresh.ini";
+    ASSERT_EQ(WriteFileAtomically(fresh.wstring(), "x", false, nullptr, nullptr, false, &guard),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(WriteLevelOfFile(fresh), 0x2000u);
+}
+
+// When the label cannot be given to the new file, nothing is replaced
+TEST_F(FileUtilsTest, GuardThatCannotKeepTheLabelKeepsTheOldFile) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "old", false), AtomicWriteResult::Ok);
+    ASSERT_TRUE(SetLabelSddl(file_, L"S:(ML;;NW;;;LW)"));
+    // Setting a label needs WRITE_OWNER, which the copied DACL denies to this user
+    const std::wstring user = CurrentUserSid();
+    ASSERT_FALSE(user.empty());
+    ASSERT_TRUE(SetProtectedDacl(file_, L"D:P(D;;WO;;;" + user + L")(A;;FA;;;" + user +
+                                        L")(A;;FA;;;SY)(A;;FA;;;BA)"));
+    const AtomicWriteGuard guard = AcceptAllAsAdministrators();
+    DWORD err = 0;
+    EXPECT_EQ(WriteFileAtomically(file_.wstring(), "new", false, &err, nullptr, false, &guard),
+              AtomicWriteResult::Failed);
+    EXPECT_NE(err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(ReadAll(file_), "old");
+    EXPECT_EQ(WriteLevelOfFile(file_), 0x1000u);
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}
+
+// The volume of a file is named by its volume GUID, the same for files on one volume
+TEST_F(FileUtilsTest, FilesOnOneVolumeHaveTheSameVolumeId) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "a", false), AtomicWriteResult::Ok);
+    const fs::path other = dir_ / L"other.ini";
+    ASSERT_EQ(WriteFileAtomically(other.wstring(), "b", false), AtomicWriteResult::Ok);
+    FileSecurityInfo a, b;
+    ASSERT_TRUE(ReadFileSecurityOf(file_.wstring(), a));
+    ASSERT_TRUE(ReadFileSecurityOf(other.wstring(), b));
+    ASSERT_EQ(a.volumeId.rfind(L"\\\\?\\Volume{", 0), 0u);
+    EXPECT_EQ(a.volumeId.back(), L'}');
+    EXPECT_EQ(a.volumeId, b.volumeId);
+    EXPECT_FALSE(SameVolumeWithoutAcls(a, b));   // this volume keeps ACLs
+}
+
+TEST(SameVolumeWithoutAclsTest, OnlyOneKnownVolumeWithoutAcls) {
+    FileSecurityInfo fat;
+    fat.volumeKnown = true;
+    fat.aclsSupported = false;
+    fat.volumeId = L"\\\\?\\Volume{11111111-1111-1111-1111-111111111111}";
+    FileSecurityInfo same = fat;
+    EXPECT_TRUE(SameVolumeWithoutAcls(fat, same));
+
+    FileSecurityInfo otherVolume = fat;   // e.g. a copy of the same image on another device
+    otherVolume.volumeId = L"\\\\?\\Volume{22222222-2222-2222-2222-222222222222}";
+    EXPECT_FALSE(SameVolumeWithoutAcls(fat, otherVolume));
+
+    FileSecurityInfo unknownId = fat;
+    unknownId.volumeId.clear();
+    EXPECT_FALSE(SameVolumeWithoutAcls(fat, unknownId));
+    EXPECT_FALSE(SameVolumeWithoutAcls(unknownId, unknownId));
+
+    FileSecurityInfo notQueried = fat;
+    notQueried.volumeKnown = false;
+    EXPECT_FALSE(SameVolumeWithoutAcls(fat, notQueried));
+
+    FileSecurityInfo withAcls = fat;
+    withAcls.aclsSupported = true;
+    EXPECT_FALSE(SameVolumeWithoutAcls(fat, withAcls));
+    EXPECT_FALSE(SameVolumeWithoutAcls(withAcls, fat));
+}
+
+// A file without a label (Medium) keeps Medium when its folder gives new files another label
+TEST_F(FileUtilsTest, GuardKeepsMediumWhenTheFolderGivesNewFilesALabel) {
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "old", false), AtomicWriteResult::Ok);
+    ASSERT_EQ(WriteLevelOfFile(file_), 0x2000u);
+    // The folder gives new files Low; set on its handle so that the existing file is not changed
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;OICI;NW;;;LW)",
+                                                                     SDDL_REVISION_1, &sd, nullptr));
+    HANDLE h = CreateFileW(dir_.c_str(), READ_CONTROL | WRITE_OWNER,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    const bool set = SetKernelObjectSecurity(h, LABEL_SECURITY_INFORMATION, sd) != FALSE;
+    CloseHandle(h);
+    LocalFree(sd);
+    ASSERT_TRUE(set);
+    const fs::path probe = dir_ / L"probe.ini";
+    ASSERT_EQ(WriteFileAtomically(probe.wstring(), "p", false), AtomicWriteResult::Ok);
+    ASSERT_EQ(WriteLevelOfFile(probe), 0x1000u);   // new files do get Low
+    ASSERT_EQ(WriteLevelOfFile(file_), 0x2000u);
+
+    const AtomicWriteGuard guard = AcceptAllAsAdministrators();
+    ASSERT_EQ(WriteFileAtomically(file_.wstring(), "new", false, nullptr, nullptr, false, &guard),
+              AtomicWriteResult::Ok);
+    EXPECT_EQ(ReadAll(file_), "new");
+    EXPECT_EQ(WriteLevelOfFile(file_), 0x2000u);
+    EXPECT_EQ(CountTempFiles(dir_), 0u);
+}

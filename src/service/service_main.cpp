@@ -84,7 +84,7 @@ bool ServiceMain::RunAsConsole() {
     LightweightLogger::Instance().SetRotationEnabled(true);
 
     // Initialize config
-    UnLeafConfig::Instance().Initialize(baseDir_);
+    UnLeafConfig::Instance().Initialize(baseDir_, TrustCheck::Enforce);
 
     // Install crash dump handler if enabled via [Logging] CrashDump=1.
     // Default is disabled, so production users who do not opt in see no
@@ -183,7 +183,7 @@ void WINAPI ServiceMain::ServiceMainFunc(DWORD argc, LPWSTR* argv) {
     }
     LightweightLogger::Instance().SetRotationEnabled(true);
 
-    if (!UnLeafConfig::Instance().Initialize(service.baseDir_)) {
+    if (!UnLeafConfig::Instance().Initialize(service.baseDir_, TrustCheck::Enforce)) {
         service.ReportStatus(SERVICE_STOPPED, 2);
         return;
     }
