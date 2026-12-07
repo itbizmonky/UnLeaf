@@ -85,12 +85,6 @@ public:
     // while saving is allowed.
     std::wstring DescribeSaveBlock() const;
 
-    // Rewrites only the LogEnabled line(s) of [Logging] in the file on disk (adding the key
-    // or section if missing). Other bytes are kept as-is and in-memory settings are not
-    // touched. Fails without writing if the file cannot be read, has a malformed header or is
-    // weaker than the Service program.
-    bool PersistLogEnabled(bool enabled);
-
     // Manager window state (position/size persistence)
     ManagerWindowState GetManagerWindowState() const;
     void SetManagerWindowState(const ManagerWindowState& state);
@@ -206,9 +200,6 @@ private:
 
     // 1-based line number of the first non-comment line that is not valid UTF-8, or 0
     static int FindInvalidUtf8Line(const std::string& content);
-
-    // Returns `content` with every [Logging] LogEnabled value set to `enabled`
-    static std::string PatchLogEnabled(const std::string& content, bool enabled);
 
     // Get file modification time
     uint64_t GetFileModTime() const;

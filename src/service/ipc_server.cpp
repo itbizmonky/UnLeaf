@@ -281,7 +281,6 @@ CommandPermission IPCServer::GetCommandPermission(IPCCommand cmd) {
         case IPCCommand::CMD_ADD_TARGET:
         case IPCCommand::CMD_REMOVE_TARGET:
         case IPCCommand::CMD_SET_INTERVAL:
-        case IPCCommand::CMD_SET_LOG_ENABLED:
             return CommandPermission::ADMIN;
 
         case IPCCommand::CMD_STOP_SERVICE:
@@ -501,34 +500,6 @@ std::string IPCServer::ProcessCommand(IPCCommand cmd, const std::string& data) {
                 LOG_ERROR(L"[EXC] CMD_HEALTH_CHECK JSON: unknown exception");
                 return R"({"schema_version":1,"status":"error","error":"JSON serialization failed"})";
             }
-        }
-        case IPCCommand::CMD_SET_LOG_ENABLED: {
-            if (data.empty()) {
-                return R"({"error": "Missing enabled flag"})";
-            }
-
-            bool enabled = (data[0] != 0);
-
-            // Update logger
-            LightweightLogger::Instance().SetEnabled(enabled);
-
-            // Persist only the LogEnabled line. A full Save() from this thread would write the
-            // Service's in-memory copy over changes the Manager has just saved (e.g. a new
-            // target the engine has not reloaded yet). In-memory settings follow on the next
-            // reload of the file.
-            const bool persisted = UnLeafConfig::Instance().PersistLogEnabled(enabled);
-
-            // Log the change
-            if (enabled) {
-                LOG_INFO(L"Service: Log output enabled via IPC");
-            } else {
-                LOG_INFO(L"Service: Log output disabled via IPC");
-            }
-
-            if (!persisted) {
-                return R"({"error": "Failed to save log setting to config file"})";
-            }
-            return R"({"success": true})";
         }
         default:
             return R"({"error": "Unknown command"})";

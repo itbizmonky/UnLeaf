@@ -167,8 +167,9 @@ enum class IPCCommand : uint32_t {
     CMD_SET_INTERVAL = 6,
     CMD_GET_LOGS = 7,
     CMD_GET_STATS = 8,           // Performance statistics and active count
-    CMD_HEALTH_CHECK = 9,
-    CMD_SET_LOG_ENABLED = 10
+    CMD_HEALTH_CHECK = 9
+    // 10: reserved (was CMD_SET_LOG_ENABLED, removed). Not reused: an old client that sends
+    // it gets the unknown-command answer.
 };
 
 // IPC Response Types

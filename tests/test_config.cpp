@@ -1,6 +1,6 @@
 // UnLeaf Unit Tests - Config parser/serializer/target management/file handling
 // Tests: ParseIni, SerializeIni, AddTarget, RemoveTarget, IsTargetEnabled, SetTargetEnabled,
-//        Initialize/Reload/Save on disk, legacy JSON migration, PersistLogEnabled
+//        Initialize/Reload/Save on disk, legacy JSON migration
 
 #include <gtest/gtest.h>
 #include "common/config.h"
@@ -36,10 +36,6 @@ protected:
 
     static int callFindInvalidUtf8Line(const std::string& content) {
         return UnLeafConfig::FindInvalidUtf8Line(content);
-    }
-
-    static std::string callPatchLogEnabled(const std::string& content, bool enabled) {
-        return UnLeafConfig::PatchLogEnabled(content, enabled);
     }
 
     void setConfigPath(const std::wstring& path) { config().configPath_ = path; }
@@ -384,11 +380,6 @@ TEST_F(ConfigParserTest, InvalidUtf8LineDetected) {
     EXPECT_EQ(callFindInvalidUtf8Line(""), 0);
 }
 
-TEST_F(ConfigParserTest, PatchLogEnabledLeavesMatchingValueUntouched) {
-    const std::string content = "[Logging]\r\nLogEnabled = yes\r\n[Targets]\r\nnotepad.exe=1";
-    EXPECT_EQ(callPatchLogEnabled(content, true), content);
-}
-
 // ============================================================
 // ConfigFileTest - Initialize / Reload / Save / migration on a temp directory
 // ============================================================
@@ -578,7 +569,6 @@ TEST_F(ConfigFileTest, Utf16IniIsNeitherUsedNorOverwritten) {
     EXPECT_FALSE(init());
     EXPECT_FALSE(config().IsSaveAllowed());
     EXPECT_FALSE(config().Save());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_EQ(ReadAll(iniPath()), utf16);
 }
 
@@ -652,7 +642,6 @@ TEST_F(ConfigFileTest, InvalidUtf8TargetLineAppliesSettingsButBlocksSaving) {
     EXPECT_TRUE(config().IsTargetEnabled(L"notepad.exe"));
     EXPECT_FALSE(config().IsSaveAllowed());
     EXPECT_FALSE(config().Save());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_EQ(ReadAll(iniPath()), ini);
 }
 
@@ -668,7 +657,6 @@ TEST_F(ConfigFileTest, Utf8JapanesePathAllowsSaving) {
     EXPECT_TRUE(init());
     EXPECT_TRUE(config().IsSaveAllowed());
     EXPECT_TRUE(config().Save());
-    EXPECT_TRUE(config().PersistLogEnabled(false));
 }
 
 TEST_F(ConfigFileTest, MissingFileKeepsSettingsAndAllowsSaving) {
@@ -805,77 +793,6 @@ TEST_F(ConfigFileTest, ExistingIniWinsOverUnmigratedJson) {
     EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
     EXPECT_EQ(ReadAll(iniPath()), ini);
     EXPECT_EQ(ReadAll(jsonPath()), json);
-}
-
-// --- PersistLogEnabled ---
-
-TEST_F(ConfigFileTest, PersistLogEnabledChangesOnlyThatLine) {
-    const std::string ini =
-        "; my notes\r\n[Logging]\r\nLogLevel=DEBUG\r\nLogEnabled = 1\r\n\r\n[Targets]\r\nnotepad.exe=1\r\n";
-    WriteRaw(iniPath(), ini);
-    ASSERT_TRUE(init());
-    ASSERT_TRUE(config().IsLogEnabled());
-
-    EXPECT_TRUE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()),
-        "; my notes\r\n[Logging]\r\nLogLevel=DEBUG\r\nLogEnabled = 0\r\n\r\n[Targets]\r\nnotepad.exe=1\r\n");
-    EXPECT_TRUE(config().IsLogEnabled());   // memory untouched until the next reload
-
-    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
-    EXPECT_FALSE(config().IsLogEnabled());
-    EXPECT_EQ(config().GetLogLevel(), LogLevel::LOG_DEBUG);
-}
-
-TEST_F(ConfigFileTest, PersistLogEnabledHandlesBomCaseDuplicatesAndSections) {
-    const std::string ini =
-        "\xEF\xBB\xBF[LOGGING]\nlogenabled=1\n[Targets]\nnotepad.exe=1\n[logging]\n  LOGENABLED=yes\nLogEnabled=on\n";
-    WriteRaw(iniPath(), ini);
-    ASSERT_TRUE(init());
-
-    EXPECT_TRUE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()),
-        "\xEF\xBB\xBF[LOGGING]\nlogenabled=0\n[Targets]\nnotepad.exe=1\n[logging]\n  LOGENABLED=0\nLogEnabled=0\n");
-
-    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
-    EXPECT_FALSE(config().IsLogEnabled());
-    EXPECT_EQ(config().GetTargets().size(), 1u);
-}
-
-TEST_F(ConfigFileTest, PersistLogEnabledAddsMissingKey) {
-    WriteRaw(iniPath(), "[Logging]\nLogLevel=INFO\n[Targets]\nnotepad.exe=1\n");
-    ASSERT_TRUE(init());
-    EXPECT_TRUE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()), "[Logging]\nLogEnabled=0\nLogLevel=INFO\n[Targets]\nnotepad.exe=1\n");
-    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
-    EXPECT_FALSE(config().IsLogEnabled());
-}
-
-TEST_F(ConfigFileTest, PersistLogEnabledAddsMissingSection) {
-    WriteRaw(iniPath(), "[Targets]\r\nnotepad.exe=1");
-    ASSERT_TRUE(init());
-    EXPECT_TRUE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()), "[Targets]\r\nnotepad.exe=1\r\n[Logging]\r\nLogEnabled=0\r\n");
-    EXPECT_EQ(config().Reload(), ConfigLoadResult::Ok);
-    EXPECT_FALSE(config().IsLogEnabled());
-    EXPECT_EQ(config().GetTargets().size(), 1u);
-}
-
-TEST_F(ConfigFileTest, PersistLogEnabledSameValueDoesNotWrite) {
-    const std::string ini = "[Logging]\nLogEnabled=0\n[Targets]\n";
-    WriteRaw(iniPath(), ini);
-    ASSERT_TRUE(init());
-    const auto before = fs::last_write_time(iniPath());
-    EXPECT_TRUE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()), ini);
-    EXPECT_EQ(fs::last_write_time(iniPath()), before);
-}
-
-TEST_F(ConfigFileTest, PersistLogEnabledRefusesMalformedHeader) {
-    const std::string ini = "[Logging\nLogEnabled=1\n[Targets]\nnotepad.exe=1\n";
-    WriteRaw(iniPath(), ini);
-    ASSERT_TRUE(init());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
-    EXPECT_EQ(ReadAll(iniPath()), ini);
 }
 
 // --- Registration names (B5) ---
@@ -1032,14 +949,6 @@ TEST_F(ConfigFileTest, SaveBlockReasonWhenFileStaysBusyAtStartup) {
     EXPECT_TRUE(config().IsSaveAllowed());
 }
 
-TEST_F(ConfigFileTest, PersistLogEnabledRefusesMissingFile) {
-    WriteRaw(iniPath(), "[Targets]\n");
-    ASSERT_TRUE(init());
-    fs::remove(iniPath());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
-    EXPECT_FALSE(fs::exists(iniPath()));
-}
-
 // --- A file weaker than the Service program, and a file changed after it was read ---
 
 namespace {
@@ -1076,7 +985,7 @@ TEST_F(ConfigFileTest, EnforceRefusesAnUntrustedFileAtStartup) {
     EXPECT_FALSE(init(TrustCheck::Enforce));
     EXPECT_TRUE(config().GetTargets().empty());
     EXPECT_FALSE(config().IsSaveAllowed());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
+    EXPECT_FALSE(config().Save());
     EXPECT_EQ(ReadAll(iniPath()), ini);
 }
 
@@ -1106,7 +1015,6 @@ TEST_F(ConfigFileTest, GuardWritesShowsAnUntrustedFileButDoesNotSaveIt) {
     EXPECT_FALSE(config().HasFileChanged());   // not read again at every check
     ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
     EXPECT_FALSE(config().Save());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_EQ(ReadAll(iniPath()), ini);
 
     setTrust(kAccept);   // the permissions were fixed
@@ -1130,10 +1038,6 @@ TEST_F(ConfigFileTest, ARefusedNewFileKeepsTheIni) {
     EXPECT_TRUE(newFileJudged);
     EXPECT_EQ(ReadAll(iniPath()), before);
     EXPECT_EQ(CountTempFiles(dir_), 0u);
-    newFileJudged = false;
-    EXPECT_FALSE(config().PersistLogEnabled(false));
-    EXPECT_TRUE(newFileJudged);
-    EXPECT_EQ(ReadAll(iniPath()), before);
 }
 
 // The legacy JSON of such a file becomes no INI, for the Service and for the Manager
@@ -1173,8 +1077,6 @@ TEST_F(ConfigFileTest, SaveWritesAnUnchangedOrMissingFile) {
     EXPECT_TRUE(config().Save());
     ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
     EXPECT_TRUE(config().Save());   // its own write is what it last wrote
-    // a line update by the Service with the same value leaves the bytes as they are
-    EXPECT_TRUE(config().PersistLogEnabled(config().IsLogEnabled()));
     ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
     EXPECT_TRUE(config().Save());
     fs::remove(iniPath());
@@ -1306,7 +1208,6 @@ TEST_F(ConfigFileTest, RealPermissionsAreComparedWithTheServiceProgram) {
     ASSERT_TRUE(init(TrustCheck::GuardWrites));
     ASSERT_EQ(config().AddTarget(L"calc.exe"), AddTargetResult::Added);
     EXPECT_FALSE(config().Save());
-    EXPECT_FALSE(config().PersistLogEnabled(false));
     EXPECT_EQ(ReadAll(iniPath()), ini);
     EXPECT_EQ(OwnerOf(iniPath()), user);
 
@@ -1327,14 +1228,11 @@ TEST_F(ConfigFileTest, RealPermissionsAreComparedWithTheServiceProgram) {
         EXPECT_EQ(OwnerOf(iniPath()), admins);
         ASSERT_EQ(config().AddTarget(L"mspaint.exe"), AddTargetResult::Added);
         EXPECT_TRUE(config().Save());
-        EXPECT_TRUE(config().PersistLogEnabled(false));
-        EXPECT_EQ(OwnerOf(iniPath()), admins);
     }
     ResetConfigState();
     setTrust(nullptr);
     EXPECT_TRUE(init(TrustCheck::Enforce));
     EXPECT_TRUE(config().IsTargetEnabled(L"mspaint.exe"));
-    EXPECT_FALSE(config().IsLogEnabled());
 
     // 4. The program and the INI both labelled High (no-write-up): a save keeps the INI's label
     ASSERT_TRUE(SetLabel(program, L"S:(ML;;NW;;;HI)"));
@@ -1345,8 +1243,6 @@ TEST_F(ConfigFileTest, RealPermissionsAreComparedWithTheServiceProgram) {
     ASSERT_TRUE(init(TrustCheck::GuardWrites));
     ASSERT_EQ(config().AddTarget(L"notepad2.exe"), AddTargetResult::Added);
     EXPECT_TRUE(config().Save());
-    EXPECT_EQ(WriteLevelOf(iniPath()), 0x3000u);
-    EXPECT_TRUE(config().PersistLogEnabled(true));
     EXPECT_EQ(WriteLevelOf(iniPath()), 0x3000u);
     ResetConfigState();
     setTrust(nullptr);
