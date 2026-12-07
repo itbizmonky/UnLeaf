@@ -1394,6 +1394,7 @@ WriteFileAtomically(path, bytes, createOnly)
   - それ以外は書かずに `false` を返す。中身が違えば `reloadPending_` を立て、次の確認で読み直させる (ALERT「changed after it was read」)。弱ければ保存を止める (`Untrusted`)。読めなければ失敗 (ERROR)。
   - 記録するバイト列: 読み込みの成功 (`Ok`)、新規作成、移行で書いた INI、全体の保存の成功。更新時刻が同じまま中身が変わっても気づく (以前の変化の検知は更新時刻だけだった)。
   - Manager の呼び出し元は、保存の失敗をすでに扱う (対象の変更を元に戻してエラーを表示する、ログの設定はライブログに出す、ウィンドウの位置は捨てる)。
+- `UnLeafConfig::ReadTargetsOf(iniPath, out)` (静的。未リリース): パスで指定した INI の対象の一覧だけを読む。読み込み (書き込み中は 100 ms 間隔で最大 3 回やり直す)・UTF-16 などの拒否・解析は `Reload()` と同じで、インスタンスの設定・状態は変えない。Manager が、自分の設定とは別のフォルダーの INI の対象をログに残すときに使う。
 - `Initialize()`: ファイルがあれば、`Retry` の間だけ最長 2 秒 (100ms × 20 回) 読み直す。読めなければ保存を止めて `false` を返す (Service は起動しない)。見出しが壊れている場合や UTF-8 として正しくない行がある場合は、設定を反映して `true` を返す (従来どおり起動する) が、保存は止める。ファイルがなければ §9.5 の移行を試し、旧 JSON もなければ初期設定を作成のみ (`createOnly`) で作る。
 
 #### 9.6.4 Service が INI を書く場合
@@ -1427,6 +1428,7 @@ Service は LocalSystem で動き、設定に従ってレジストリ (IFEO・Po
 - 新規作成 (`CreateDefaultFile`) では元の内容がないので、読む側の判定はしない (置き換える前の判定はする)。
 - ログのファイル (Service が書くだけで、読んで操作に使わない) は対象にしない。
 - 旧形式のマニフェスト (§10.4) も同じ判定を使う。
+- 所有者・DACL・整合性ラベルの読み取りは `file_utils::ReadFileSecurityOf(path, info)` (パス。フォルダーも開く (`FILE_FLAG_BACKUP_SEMANTICS`)) と `ReadFileSecurityOfHandle(h, info)` (開いているハンドル。未リリース) で行う。
 
 ---
 
@@ -1538,6 +1540,8 @@ T<TAB>chrome.exe<TAB>2<TAB>c:\program files\google\chrome\application\chrome.exe
 - **IFEO の名前**は、空でない、255 文字以内、`\` と制御文字を含まないこと。
 
 #### 解釈できない、または信頼できないマニフェスト
+
+使うか拒むかの判定は `manifest::RefusalReason(parsed, security, program, aclOk, trusted)` (純粋関数。拒む理由、使えるなら空) にまとめてある (未リリース)。`LoadManifest()` はこれを呼び、Manager も同じ判定を使う。理由の文面と判定は以前と同じ。
 
 次のときは、ファイルを上書きも削除もせず、記録を根拠にしたレジストリの変更を行わない (ERROR ログに理由と行番号を出す。ファイルを確認して、不要なら削除すると、次の起動で通常に戻る)。エンジン本体の EcoQoS の解除 (プロセス単位) は、今までどおり動く。
 
@@ -3372,6 +3376,12 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**フォルダーの権限の読み取りと、判定の共用 (Engine・Manager)**
+
+- `file_utils::ReadFileSecurityOf` はフォルダーも読む (`FILE_FLAG_BACKUP_SEMANTICS`)。開いているハンドルから読む `ReadFileSecurityOfHandle` を加えた (§9.6.5)
+- マニフェストを使うか拒むかの判定を `manifest::RefusalReason()` に移した。`LoadManifest()` の動きと理由の文面は変わらない (§10.4)
+- パスで指定した INI の対象だけを読む `UnLeafConfig::ReadTargetsOf()` を加えた。Service の動きは変わらない (§9.6.3)
 
 **Manager も軽いプロセスの一覧を使う (Manager)**
 
