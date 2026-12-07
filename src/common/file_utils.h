@@ -64,9 +64,12 @@ std::set<std::wstring> WriterSidsOf(const FileSecurityInfo& security);
 // The same for the file at `path`. False if its DACL cannot be read (a missing file included).
 bool WriterSids(const std::wstring& path, std::set<std::wstring>& sids);
 
-// Owner and DACL of the file at `path` (opened for READ_CONTROL only). False unless `info.valid`
-// (a missing file included); on a volume without ACLs `info.aclsSupported` is false.
+// Owner and DACL of the file or folder at `path` (opened for READ_CONTROL only). False unless
+// `info.valid` (a missing file included); on a volume without ACLs `info.aclsSupported` is false.
 bool ReadFileSecurityOf(const std::wstring& path, FileSecurityInfo& info);
+
+// The same for a file or folder the caller has opened (with READ_CONTROL).
+bool ReadFileSecurityOfHandle(HANDLE h, FileSecurityInfo& info);
 
 // SYSTEM and Administrators: the accounts a file the Service relies on may always be writable by.
 const std::set<std::wstring>& TrustedAdminSids();

@@ -626,9 +626,14 @@ bool ReadFileSecurityOf(const std::wstring& path, FileSecurityInfo& info) {
     ScopedHandle h = MakeScopedHandle(CreateFileW(
         path.c_str(), READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));   // a folder opens too
     if (!h) return false;
     ReadFileSecurity(h.get(), info);
+    return info.valid;
+}
+
+bool ReadFileSecurityOfHandle(HANDLE h, FileSecurityInfo& info) {
+    ReadFileSecurity(h, info);
     return info.valid;
 }
 
