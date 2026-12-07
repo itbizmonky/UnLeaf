@@ -194,6 +194,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/manager")
         src/manager/log_engine.cpp
         src/manager/strings.cpp
         src/manager/menu_bar.cpp
+        src/service/process_list.cpp    # 実行中の数・候補のプロセスの一覧 (Service と同じ軽い一覧)
+        src/engine/engine_logic.cpp     # 軽い一覧の読み取り (ParseBasicProcessList)
     )
 
     set(MANAGER_HEADERS

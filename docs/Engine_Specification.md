@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
 > **対象バージョン**: v1.1.9 (C++ Native)
-> **最終更新**: 2026-12-05
+> **最終更新**: 2026-12-07
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -2411,6 +2411,7 @@ InitialScan()
 - **内容の確かめ** (`engine_logic::ParseBasicProcessList`): 項目 (x64 で 48 バイト) と名前が返された長さの中にあるか、次の項目への距離が 48 以上で 8 の倍数か、名前の長さが偶数で最大長以下か、PID・親 PID が 32 ビットに収まるかを確かめる。合わなければ一覧を使わない。配置は SDK (10.0.26100 以降) の `SYSTEM_BASICPROCESS_INFORMATION` と一致することをビルド時に確かめる (古い SDK では確かめを飛ばす)。状態の分類は `engine_logic::ClassifyBasicListStatus`
 - **ログ**: スキャンが使う一覧を、Service の実行中に 1 回だけ、その一覧で実際に取れた最初の回に出す。軽い一覧で取れたら INFO `[SCAN] Process list: basic`。軽い一覧が使えないと決まった後に Toolhelp で取れたら INFO `[SCAN] Process list: toolhelp (basic list not available, status=0x...)` (内容が合わなかったときは `(basic list did not fit its layout)`)。内容が合わなかったときは、そのとき 1 回だけ ALERT `[SCAN] Process list: the basic list did not fit its layout - using Toolhelp` も出す (その回に Toolhelp で取れたかどうかによらない)。その回だけ Toolhelp に戻った場合は DEBUG `[SCAN] Process list: toolhelp for this scan (basic list status=0x...)`。どちらも取れなかった回は、方式の INFO と DEBUG を出さない (以前のスナップショットの失敗と同じ。上の ALERT だけは出る)。ログの行を作るメモリーの確保に失敗しても、取れた一覧はそのまま使う。「使えない」の判断とその理由は 1 つの原子変数に一緒に入れ、最初に判断した呼び出しのものだけを残す
 - **呼び出し元の変わらない点**: 一覧の作り方だけを替え、判断と順番は変えない。一覧が取れなければ (両方の失敗)、以前のスナップショットの失敗と同じく何もしないで戻る。`ScanRunningProcessesForMissedTargets` の 2 パスの走査は一覧の順番に依存する (今の走査にもある性質) ので、Toolhelp と同じ順番であることを前提にしている。性能トレースの目印 (`kScanSnapshot`) の位置は変えない (`InitialScan` は表の作成の後、ほかは一覧の取得の直後)
+- **Manager からの利用**: Manager も、対象の実行中の数と追加欄の候補に同じ `ProcessLister` を使う。`SystemBasicProcessQuery()` で ntdll の問い合わせ (ない場合は nullptr) を受け取り、Manager の中に 1 つ持つ。`ListForScan()`・生成順・ログは使わない (名前と PID だけを使う)。Service の動きは変わらない
 
 **再利用された親の PID**:
 
@@ -3364,6 +3365,10 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### 未リリース
+
+**Manager も軽いプロセスの一覧を使う (Manager)**
+
+- `process_list.h` に `SystemBasicProcessQuery()` を足した (Service の `ListProcesses()` が使っていた ntdll の問い合わせを、Manager の `ProcessLister` にも渡せるように)。Service の動きは変わらない。Manager は対象の実行中の数 (見えている間、5 秒ごと) と追加欄の候補を、Toolhelp の一覧の代わりにこれで取る (§「プロセスの一覧の取得」)
 
 **続けて送る要求の 2 件目が失敗しないようにする (Engine・IPC)**
 

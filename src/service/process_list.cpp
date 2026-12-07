@@ -208,8 +208,12 @@ ProcessListMethod ListForScan(ProcessLister& lister, std::vector<ListedProcess>&
     return method;
 }
 
+BasicProcessQueryFn SystemBasicProcessQuery() {
+    return NtQuerySystemInformationOrNull() ? &QueryBasicProcessInformation : nullptr;
+}
+
 ProcessListMethod ListProcesses(std::vector<ListedProcess>& out) {
-    static ProcessLister lister(NtQuerySystemInformationOrNull() ? &QueryBasicProcessInformation : nullptr);
+    static ProcessLister lister(SystemBasicProcessQuery());
     static std::atomic<bool> logged{false};
 
     ProcessListDetail d;

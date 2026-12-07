@@ -76,6 +76,10 @@ private:
     std::atomic<ULONG> sizeHint_{kInitialBufferBytes};   // the buffer size of the last success
 };
 
+// The query of the basic list through ntdll's NtQuerySystemInformation; nullptr when ntdll does not
+// export it. For a ProcessLister of this PC (the Service's ListProcesses, the Manager's running counts).
+BasicProcessQueryFn SystemBasicProcessQuery();
+
 // The Toolhelp list alone (the method before the basic list). False, with `out` empty, on failure.
 bool ListProcessesWithToolhelp(std::vector<ListedProcess>& out);
 
