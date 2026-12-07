@@ -401,6 +401,39 @@ bool IsTrustedOwner(const FileSecurityInfo& sec, const std::vector<std::wstring>
            std::find(sids.begin(), sids.end(), sec.ownerSid) != sids.end();
 }
 
+std::wstring RefusalReason(const ParseResult& parsed, const FileSecurityInfo& security,
+                           const FileSecurityInfo* program, bool aclOk,
+                           const std::vector<std::wstring>& trustedSids) {
+    if (!parsed.ok) {
+        return parsed.reason + (parsed.line ? L" at line " + std::to_wstring(parsed.line) : std::wstring());
+    }
+    if (parsed.format == Format::Current) {
+        if (!aclOk) {
+            return L"current-format records are not used on a volume without ACLs";
+        }
+        if (!IsTrusted(security, trustedSids)) {
+            return L"the owner or permissions are not those UnLeaf sets "
+                   L"(owner and full control only for SYSTEM and Administrators)";
+        }
+        return L"";
+    }
+    // A legacy file carries no permissions of UnLeaf's own to check. What is checked: it is
+    // not a file that an ordinary user created in its place, and nobody can write it who
+    // could not also write the Service program in the same folder (it is no weaker a link
+    // than the program that reads it). Volumes without ACLs have neither owner nor DACL.
+    if (aclOk) {
+        if (!IsTrustedOwner(security, trustedSids)) {
+            return L"the owner is not SYSTEM or Administrators";
+        }
+        const std::set<std::wstring> trusted(trustedSids.begin(), trustedSids.end());
+        std::wstring why;
+        if (!NoWeakerThanProgram(security, program, trusted, &why)) {
+            return why;
+        }
+    }
+    return L"";
+}
+
 } // namespace manifest
 
 // ====================================================================
@@ -607,40 +640,20 @@ void RegistryPolicyManager::LoadManifest() {
     }
 
     const manifest::ParseResult parsed = manifest::Parse(bytes);
-    if (!parsed.ok) {
-        LogManifestUnusable(parsed.reason + (parsed.line ? L" at line " + std::to_wstring(parsed.line)
-                                                         : std::wstring()));
+    // A legacy file is compared with the Service program in the same folder
+    FileSecurityInfo program;
+    bool haveProgram = false;
+    if (parsed.ok && parsed.format == manifest::Format::Legacy && aclOk) {
+        haveProgram = ReadFileSecurityOf(baseDir_ + L"\\UnLeaf_Service.exe", program);
+    }
+    const std::wstring refusal = manifest::RefusalReason(parsed, security,
+                                                         haveProgram ? &program : nullptr,
+                                                         aclOk, trustedSids_);
+    if (!refusal.empty()) {
+        LogManifestUnusable(refusal);
         return;
     }
-    if (parsed.format == manifest::Format::Current) {
-        if (!aclOk) {
-            LogManifestUnusable(L"current-format records are not used on a volume without ACLs");
-            return;
-        }
-        if (!manifest::IsTrusted(security, trustedSids_)) {
-            LogManifestUnusable(L"the owner or permissions are not those UnLeaf sets "
-                                L"(owner and full control only for SYSTEM and Administrators)");
-            return;
-        }
-    } else {
-        // A legacy file carries no permissions of UnLeaf's own to check. What is checked: it is
-        // not a file that an ordinary user created in its place, and nobody can write it who
-        // could not also write the Service program in the same folder (it is no weaker a link
-        // than the program that reads it). Volumes without ACLs have neither owner nor DACL.
-        if (aclOk) {
-            if (!manifest::IsTrustedOwner(security, trustedSids_)) {
-                LogManifestUnusable(L"the owner is not SYSTEM or Administrators");
-                return;
-            }
-            const std::set<std::wstring> trusted(trustedSids_.begin(), trustedSids_.end());
-            FileSecurityInfo program;
-            const bool haveProgram = ReadFileSecurityOf(baseDir_ + L"\\UnLeaf_Service.exe", program);
-            std::wstring why;
-            if (!NoWeakerThanProgram(security, haveProgram ? &program : nullptr, trusted, &why)) {
-                LogManifestUnusable(why);
-                return;
-            }
-        }
+    if (parsed.format == manifest::Format::Legacy) {
         loadedLegacy_ = true;
     }
 

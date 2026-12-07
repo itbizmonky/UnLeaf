@@ -138,6 +138,14 @@ bool IsTrusted(const FileSecurityInfo& security, const std::vector<std::wstring>
 // True if the file's owner is one of `sids` (a file replaced by an ordinary user is not).
 bool IsTrustedOwner(const FileSecurityInfo& security, const std::vector<std::wstring>& sids);
 
+// Why the Service does not use a manifest with this parsed content and these permissions; empty
+// when it uses it. `aclOk`: the volume keeps ACLs (or that is not known). `program`: owner and
+// DACL of UnLeaf_Service.exe in the same folder, needed only for a legacy file (nullptr when it
+// could not be read). The same decision the Service makes when it loads the manifest.
+std::wstring RefusalReason(const ParseResult& parsed, const FileSecurityInfo& security,
+                           const FileSecurityInfo* program, bool aclOk,
+                           const std::vector<std::wstring>& trustedSids);
+
 } // namespace manifest
 
 // Lock-free pending removal node (Treiber stack)
