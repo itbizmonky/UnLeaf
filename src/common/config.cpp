@@ -623,6 +623,18 @@ void UnLeafConfig::ApplySettings(ParsedSettings&& settings) {
     managerTheme_       = std::move(settings.managerTheme);
 }
 
+bool UnLeafConfig::ReadTargetsOf(const std::wstring& iniPath, std::vector<TargetProcess>& out) {
+    out.clear();
+    std::string content;
+    DWORD err = ERROR_SUCCESS;
+    if (ReadWithRetry(iniPath, 3, content, err) != ReadFileResult::Ok) return false;
+    if (IsUnsupportedEncoding(content)) return false;
+    ParsedSettings parsed;
+    if (!ParseIniInto(content, parsed)) return false;
+    out = std::move(parsed.targets);
+    return true;
+}
+
 bool UnLeafConfig::ParseIni(const std::string& content) {
     ParsedSettings parsed;
     if (!ParseIniInto(content, parsed)) {

@@ -106,6 +106,10 @@ public:
     std::wstring GetManagerTheme() const;
     void SetManagerTheme(const std::wstring& code);
 
+    // Targets of the INI file at `iniPath`, read and parsed as Load() does, without changing
+    // this object. False when it cannot be read or is not UTF-8 INI text.
+    static bool ReadTargetsOf(const std::wstring& iniPath, std::vector<TargetProcess>& out);
+
     // Getters
     const std::vector<TargetProcess>& GetTargets() const { return targets_; }
     const std::wstring& GetConfigPath() const { return configPath_; }
