@@ -128,6 +128,7 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **EnginePolicy** | `src/engine/engine_policy.h` | エンジン動作パラメータ構造体。EngineCore が `policy_` メンバとして保持し、engine_logic 関数へ参照渡しする |
 | **ProcessMonitor** | `process_monitor.h/cpp` | ETW セッション管理。プロセス起動・スレッド生成イベントの受信。起動時に孤児セッションを自動掃除 (§12.11) |
 | **IPCServer** | `ipc_server.h/cpp` | Named Pipe サーバー。Manager との通信、認可処理 |
+| **pipe_io** | `pipe_io.h/cpp` | IPCServer のパイプの作成と、期限・停止つきの接続・読み込み・書き込みの待ち (打ち切りでは取り消しの完了を待つ)。§8.3 |
 | **UnLeafConfig** | `config.h/cpp` | INI 設定ファイルの読み書き、変更検知 |
 | **file_utils** | `file_utils.h/cpp` | 書きかけを見せないファイル保存 (`WriteFileAtomically`) と、書き込み中を検出する読み取り (`ReadWholeFile`)。§9.6 |
 | **RegistryPolicyManager** | `registry_manager.h/cpp` | レジストリポリシーの適用・クリーンアップ・マニフェスト永続化 |
@@ -1007,12 +1008,13 @@ if (pEvent->EventHeader.EventDescriptor.Opcode == EVENT_TRACE_TYPE_LOST_EVENT) {
 | 項目 | 値 |
 |------|-----|
 | パイプ名 | `\\.\pipe\UnLeafServicePipe` |
-| アクセスモード | `PIPE_ACCESS_DUPLEX \| FILE_FLAG_OVERLAPPED` |
+| アクセスモード | `PIPE_ACCESS_DUPLEX \| FILE_FLAG_OVERLAPPED`。このプロセスがインスタンスを 1 つも持っていないときに作る最初のインスタンスだけ、`FILE_FLAG_FIRST_PIPE_INSTANCE` を付ける (§8.3) |
 | パイプモード | `PIPE_TYPE_MESSAGE \| PIPE_READMODE_MESSAGE` |
 | インスタンス数 | `PIPE_UNLIMITED_INSTANCES` を指定。実際には、接続待ちの間は 1 つ、要求の処理中だけ最大 2 つ (処理中 1 + 次の待ち受け 1。§8.3) |
 | バッファサイズ | 65,536 バイト (入出力各) |
 | セキュリティ | DACL: SYSTEM + Administrators のみ |
-| I/O タイムアウト | 5,000 ms (クライアントごと) |
+| I/O タイムアウト | 5,000 ms (`kIoTimeoutMs`。要求の読み込みと応答の書き込みの 1 回ごと。期限切れと停止では I/O を取り消し、その完了を待ってから戻る) |
+| クライアントの接続 | Manager は識別の水準 (`SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION`) でつなぐ。Service はクライアントの資格で何もしない (§8.2) |
 
 ### 8.2 認可モデル
 
@@ -1028,20 +1030,31 @@ if (pEvent->EventHeader.EventDescriptor.Opcode == EVENT_TRACE_TYPE_LOST_EVENT) {
        ├── PUBLIC  → 認可スキップ → ProcessCommand()
        │
        ├── ADMIN   → ImpersonateNamedPipeClient()
-       │              OpenThreadToken()
+       │              OpenThreadToken(OpenAsSelf = TRUE)
        │              IsTokenAdmin() → true → ProcessCommand()
        │                             → false → RESP_ERROR_ACCESS_DENIED
        │
        └── SYSTEM_ONLY → ImpersonateNamedPipeClient()
-                         OpenThreadToken()
+                         OpenThreadToken(OpenAsSelf = TRUE)
                          IsTokenSystem() || IsTokenAdmin()
                            → true → ProcessCommand()
                            → false → RESP_ERROR_ACCESS_DENIED
 ```
 
+スレッドのトークンは、このプロセス (LocalSystem) の資格で開く (`OpenAsSelf = TRUE`)。クライアントが識別の水準しか許していなくても、グループの所属 (`CheckTokenMembership`) は確かめられる。番号 10 (旧 `CMD_SET_LOG_ENABLED`) を含む未知のコマンドは `SYSTEM_ONLY` として扱う。
+
 ### 8.3 サーバーループとコマンド処理
 
-サーバーループは Overlapped I/O を使用して停止シグナルとの同時待機を実現する:
+サーバーループは Overlapped I/O を使用して停止シグナルとの同時待機を実現する。待ちの部品は `pipe_io.h/.cpp` (`unleaf::pipe_io`) にまとめる:
+
+| 関数 | 動作 |
+|------|------|
+| `CreatePipeInstance(name, first, sa, bufferSize)` → `HANDLE` | 上の §8.1 の引数でインスタンスを作る。`first` なら `FILE_FLAG_FIRST_PIPE_INSTANCE` を付ける。失敗は `INVALID_HANDLE_VALUE` で、理由は呼び出し側が `GetLastError` で取る (名前がすでにあれば `ERROR_ACCESS_DENIED`) |
+| `ConnectPipe(pipe, timeoutMs, stopEvent)` | 接続を待つ。呼ぶ前につながっていた (`ERROR_PIPE_CONNECTED`) ものも完了 |
+| `ReadPipe(pipe, buffer, size, timeoutMs, stopEvent)` | 1 回の読み込みで、ちょうど `size` バイトを読む。大きいメッセージは失敗 |
+| `WritePipe(pipe, buffer, size, timeoutMs, stopEvent)` | 1 回の書き込み (1 メッセージ) で `size` バイトを書く |
+
+`ConnectPipe`・`ReadPipe`・`WritePipe` の結果は `Done` / `Timeout` / `Stopped` / `Failed`。I/O の完了 (`overlapped.hEvent`) と停止のイベントを `WaitForMultipleObjects` で待ち、完了でなければ `CancelIoEx(pipe, &overlapped)` の後に `GetOverlappedResult(..., TRUE)` で完了を待ってから戻る (戻った時点で I/O は残らない。取り消しの間に完了したものは `Done`)。
 
 ```
 ServerLoop()
@@ -1054,29 +1067,30 @@ ServerLoop()
   ├── while (!stopRequested_)
   │   │
   │   ├── pipeHandle = next (あれば。next は空に戻す)
-  │   │   無ければ CreateNamedPipeW(PIPE_NAME, DUPLEX | OVERLAPPED, MESSAGE)
-  │   │   DACL = SYSTEM + Admins only
+  │   │   無ければ CreatePipeInstance(first = true)   ← 名前を 1 つも持っていないときだけ
   │   │   失敗 → consecutiveFailures++
+  │   │          ERROR_ACCESS_DENIED (ほかのプロセスが同じ名前を持っている) → ALERT (続いている間は 1 回)
+  │   │          10 回連続失敗で LOG_ERROR (エラーコード付き)
   │   │          backoff = 1000 * 2^min(failures-1, 4) ms (1・2・4・8・16 秒、5 回目以降は 16 秒)
-  │   │          10 回連続失敗で LOG_ERROR
+  │   │          後退は stopEvent_ を待つ (停止ならすぐ抜ける) → continue
+  │   │   ALERT の後に作れたら INFO "the pipe is available again"
   │   │
-  │   ├── ConnectNamedPipe(pipeHandle, &overlapped)
-  │   │   ERROR_IO_PENDING → WaitForMultipleObjects:
-  │   │     [0] overlapped.hEvent → クライアント接続
-  │   │     [1] stopEvent_        → サービス停止
-  │   │   ERROR_PIPE_CONNECTED (作り置きに先につながっていた) → 接続として扱う
+  │   ├── ConnectPipe(pipeHandle, INFINITE, stopEvent_)
+  │   │   Stopped → CloseHandle → break
+  │   │   Done 以外 → CloseHandle → continue
   │   │
-  │   │   WAIT_OBJECT_0 + 1 (stopEvent) → CancelIo → break
-  │   │   WAIT_OBJECT_0 (接続) ↓
-  │   │
-  │   ├── next = CreateNamedPipeW(同じ引数・同じ DACL)   ← 処理の前に次を作る
-  │   │   失敗しても続ける (次の回は上の作成と後退に戻る)
+  │   ├── next = CreatePipeInstance(first = false)   ← 処理の前に次を作る
+  │   │   失敗しても続ける
   │   │
   │   ├── HandleClient(pipeHandle)
+  │   ├── next が無ければ、もう一度 CreatePipeInstance(first = false)
+  │   │   (処理したインスタンスが名前を持っている間に。作れなければ次の回は first = true から)
   │   └── CloseHandle(pipeHandle)
   │
   └── next があれば CloseHandle(next)
 ```
+
+インスタンスをフラグなしで作るのは、このプロセスが別のインスタンスを持っている間 (作り置き) だけである。名前を 1 つも持っていないときは、必ず `FILE_FLAG_FIRST_PIPE_INSTANCE` で作る。
 
 次の待ち受けを処理の前に作るのは、1 要求 1 接続のクライアント (Manager は 3 秒ごとに `CMD_GET_STATS` → `CMD_HEALTH_CHECK` を続けて送る) の 2 件目が、処理中のインスタンスを閉じて次を作るまでの間に当たって失敗しない (`ERROR_FILE_NOT_FOUND`・`ERROR_PIPE_BUSY`) ようにするため。処理は今までどおり 1 つのスレッドで 1 件ずつで、処理中に来た接続は、前の要求の処理が終わってから受ける。Service の停止時は作り置きも閉じるので、そこにつないで待っているクライアントは `ERROR_BROKEN_PIPE` で戻る。
 
@@ -1085,9 +1099,9 @@ ServerLoop()
 ```
 HandleClient(pipeHandle)
   │
-  ├── ReadFile (Overlapped, 5s timeout)
-  │   WFMO: overlapped.hEvent + stopEvent_
+  ├── ReadPipe(header, 5s, stopEvent_)
   │   → IPCMessage { command, dataLength } を読み取り
+  │   Done 以外 → return
   │
   ├── AuthorizeClient(pipeHandle, command)
   │   UNAUTHORIZED → SendResponse(RESP_ERROR_ACCESS_DENIED)
@@ -1095,7 +1109,7 @@ HandleClient(pipeHandle)
   │
   ├── Data 読み取り (dataLength > 0 の場合)
   │   サイズ検証: >= UNLEAF_MAX_IPC_DATA_SIZE → RESP_ERROR_INVALID_INPUT
-  │   ReadFile (Overlapped, 5s timeout)
+  │   ReadPipe(data, 5s, stopEvent_)   Done 以外 → return
   │
   ├── ProcessCommand(command, data)
   │   ├── 入力バリデーション (ADD_TARGET, REMOVE_TARGET, SET_INTERVAL)
@@ -1103,10 +1117,11 @@ HandleClient(pipeHandle)
   │   └── デフォルトハンドラ (GET_STATUS, STOP_SERVICE, GET_LOGS, etc.)
   │
   └── SendResponse(pipe, RESP_SUCCESS, responseData)
-      WriteFile(header) → WriteFile(data) → FlushFileBuffers
+      WritePipe(header, 5s, stopEvent_) → WritePipe(data, 5s, stopEvent_) (data が空でなければ)
 ```
 
-失敗時の復旧: `CreateNamedPipeW` が連続失敗した場合、指数バックオフ (1 秒から倍に増やし、5 回目以降は 16 秒) で再試行する。
+- 応答の書き込みは、相手が読まなければ 5 秒で打ち切り、Service の停止ではすぐに打ち切る (IPC のスレッドと `IPCServer::Stop` の join が待たされない)。`FlushFileBuffers` はしない: 書いた応答は、サーバー側がインスタンスを閉じた後もクライアントが読める。
+- 失敗時の復旧: `CreateNamedPipeW` が連続失敗した場合、指数バックオフ (1 秒から倍に増やし、5 回目以降は 16 秒) で再試行する。後退の待ちは停止のイベントで打ち切る。
 
 ### 8.4 メッセージフォーマット
 
@@ -1377,20 +1392,13 @@ WriteFileAtomically(path, bytes, createOnly)
   - ない (消された): 書く (以前と同じ)。ただし、メモリ上の設定が、弱いために使わなかったファイル (Manager が表示したもの) から来ているときは書かない (その内容から INI を作らない)。
   - 読めて、Service のプログラムより弱くなく (§9.6.5)、中身がこのプロセスが最後に読んだか書いたバイト列と同じ (`lastContentHash_`、FNV-1a 64 bit。改ざんの検出ではなく変化の検出)。
   - それ以外は書かずに `false` を返す。中身が違えば `reloadPending_` を立て、次の確認で読み直させる (ALERT「changed after it was read」)。弱ければ保存を止める (`Untrusted`)。読めなければ失敗 (ERROR)。
-  - 記録するバイト列: 読み込みの成功 (`Ok`)、新規作成、移行で書いた INI、全体の保存の成功、行の書き換え (§9.6.4) の成功。更新時刻が同じまま中身が変わっても気づく (以前の変化の検知は更新時刻だけだった)。
+  - 記録するバイト列: 読み込みの成功 (`Ok`)、新規作成、移行で書いた INI、全体の保存の成功。更新時刻が同じまま中身が変わっても気づく (以前の変化の検知は更新時刻だけだった)。
   - Manager の呼び出し元は、保存の失敗をすでに扱う (対象の変更を元に戻してエラーを表示する、ログの設定はライブログに出す、ウィンドウの位置は捨てる)。
 - `Initialize()`: ファイルがあれば、`Retry` の間だけ最長 2 秒 (100ms × 20 回) 読み直す。読めなければ保存を止めて `false` を返す (Service は起動しない)。見出しが壊れている場合や UTF-8 として正しくない行がある場合は、設定を反映して `true` を返す (従来どおり起動する) が、保存は止める。ファイルがなければ §9.5 の移行を試し、旧 JSON もなければ初期設定を作成のみ (`createOnly`) で作る。
 
-#### 9.6.4 `PersistLogEnabled` (`CMD_SET_LOG_ENABLED`)
+#### 9.6.4 Service が INI を書く場合
 
-Service が INI を書くのは、新規作成と JSON の移行 (どちらも作成のみ) と、この 1 行の書き換えだけである。Service がメモリ上の設定で INI の全体を保存すると、Manager が直前に保存した変更 (対象の追加など、Service がまだ再読み込みしていないもの) を上書きしてしまうため。
-
-- ミューテックスを取ったまま、ディスク上の INI を読み、`[Logging]` の `LogEnabled` の行だけを書き換えて、`WriteFileAtomically` で保存する。
-- 行の探し方は、パーサーと同じ規則にする (BOM を除く、前後の空白を除く、`;`・`#` のコメント、セクション名とキー名は大文字小文字を区別しない)。`[Logging]` が複数あっても、`LogEnabled` の行はすべて書き換える。
-- 値だけを置き換え、ほかの行と改行コードはバイト単位でそのまま残す。キーがなければ最初の `[Logging]` の直後に、セクションもなければ末尾に追加する。
-- 内容が変わらなければ書かない (Manager が先に同じ値を保存している通常の場合)。
-- INI が読めない (ファイルがない場合、UTF-16 などで保存されている場合を含む)、見出しが壊れている、または UTF-8 として正しくない行がある場合は、書き換えずに `{"error": "..."}` を返す (保存を止める条件と同じ)。読んだ INI が Service のプログラムより弱い場合 (§9.6.5) も書き換えない (ALERT。未リリース)。書き換えた INI も §9.6.5 の判定を通す。
-- メモリ上の設定には触れない (次の再読み込みで反映される)。IPC スレッドとエンジンスレッドの競合を新たに作らないため。
+Service が INI を書くのは、新規作成と JSON の移行 (どちらも作成のみ) だけである。Service がメモリ上の設定で INI の全体を保存すると、Manager が直前に保存した変更 (対象の追加など、Service がまだ再読み込みしていないもの) を上書きしてしまうため。`LogEnabled` の行だけを書き換える `PersistLogEnabled` (`CMD_SET_LOG_ENABLED` の処理) は、Manager がこのコマンドを送らなくなったので削除した (未リリース。ファイルへの記録は INI の `LogEnabled` だけで決まる。§11.3)。
 
 #### 9.6.5 設定ファイルの信頼 (未リリース)
 
@@ -1412,9 +1420,8 @@ Service は LocalSystem で動き、設定に従ってレジストリ (IFEO・Po
 |------|-----------|-----------|
 | 読み込み (`LoadFromDisk`) | 内容を読んだのと同じハンドルの所有者と DACL | Service: 読めないファイルと同じ (`Failed`。起動時は `Initialize` が `false` で起動しない。再読み込みでは前の設定を保つ。`reloadPending_` で、権限を直せば同じ更新時刻でも読み直す。フォルダーの監視に `FILE_NOTIFY_CHANGE_SECURITY` を加え、権限だけを直しても変更の通知が来る (§9.2))。Manager: 内容は反映して表示するが、保存を止める (`SaveBlock::Untrusted`)。読み直しを繰り返さない (再描画を避ける)。`Save()` が今のファイルを判定し直し、直っていれば保存を再開する |
 | 全体の保存 (`Save`) | 置き換える前に読んだ今のファイル | 書かない (ALERT) |
-| 行の書き換え (`PersistLogEnabled`) | 読んだ INI | 書かない (ALERT。IPC の応答は保存できなかった場合と同じ) |
 | 旧 JSON の移行 (`MigrateFromJson`) | 旧 JSON | 移行しない (`Initialize` は `false`。JSON は残す。ERROR) |
-| INI を置き換える前 (保存・行の書き換え・移行・新規作成) | 一時ファイル (所有者を Administrators にしたあと) | 置き換えない。一時ファイルを消し、元の INI を残す (ALERT。保存は失敗) |
+| INI を置き換える前 (保存・移行・新規作成) | 一時ファイル (所有者を Administrators にしたあと) | 置き換えない。一時ファイルを消し、元の INI を残す (ALERT。保存は失敗) |
 
 - ログ: 読み込みで不可のとき、ファイルの名前、書ける人の SID と「Service のプログラムを書き換えられない」こと、直し方 (権限を確かめる) を ERROR で 1 回出す。可に戻れば INFO。
 - 新規作成 (`CreateDefaultFile`) では元の内容がないので、読む側の判定はしない (置き換える前の判定はする)。
@@ -1690,7 +1697,7 @@ Manager プロセスは 100 write ごとに `CheckStaleHandle()` を呼び出す
 ### 11.3 動的制御
 
 - **ログレベル変更**: INI の `LogLevel` 値を変更 → 設定リロードで即時反映
-- **ログ有効/無効**: INI の `LogEnabled` またはIPCの `CMD_SET_LOG_ENABLED` で切替。IPC を受けた Service は、ロガーへ即時反映したうえで、INI の `LogEnabled` の行だけを書き換える (`UnLeafConfig::PersistLogEnabled`、§9.6.4)。INI の全体は書かない
+- **ログ有効/無効**: INI の `LogEnabled` で切替 (設定リロードで反映)。IPC で切り替えるコマンド (`CMD_SET_LOG_ENABLED`) は削除した (§9.6.4)
 - **`enabled_`**: `std::atomic<bool>` で保護。acquire/release セマンティクスで安全にアクセス
 
 ### 11.4 出力フォーマット
@@ -2633,11 +2640,11 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | 名前 | 用途 | 取得箇所 |
 |------|------|---------|
 | `Global\UnLeafLogRotation` | ログローテーション排他 | `LightweightLogger::CheckRotation()` (Service のみ) |
-| `Global\UnLeafConfigSave` | UnLeaf.ini の書き込み排他 (Manager と Service) | `UnLeafConfig::Save()`、`UnLeafConfig::PersistLogEnabled()` |
+| `Global\UnLeafConfigSave` | UnLeaf.ini の書き込み排他 (Manager と Service) | `UnLeafConfig::Save()` |
 
 `Global\UnLeafLogRotation`: INFINITE 待機。`WAIT_ABANDONED` (前回保持プロセスが異常終了) の場合も取得とみなしてローテーションを継続する。Mutex ハンドルは `Initialize()` で `CreateMutexW` により確保し、`Shutdown()` で `CloseHandle`。
 
-`Global\UnLeafConfigSave`: 保存のたびに `CreateMutexExW` で作成または開き、最長 2 秒待つ。DACL を明示し、SYSTEM と Administrators にだけアクセスを許す (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`)。ハンドルは待機と解放に必要な権限 (`SYNCHRONIZE | MUTEX_MODIFY_STATE`) だけを求める。`WAIT_ABANDONED` は取得とみなす (前の保持者の書き込みはアトミックなので、ファイルは壊れていない)。作れない・開けない・時間内に取れない場合は保存を失敗にする。作成のみの書き込み (新規作成、JSON の移行) はこのミューテックスを使わない (既存のファイルを置き換えないため)。`cs_` を保持したまま待つのは `Save()` だけで、`PersistLogEnabled()` は `cs_` を放してから待つ。
+`Global\UnLeafConfigSave`: 保存のたびに `CreateMutexExW` で作成または開き、最長 2 秒待つ。DACL を明示し、SYSTEM と Administrators にだけアクセスを許す (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`)。ハンドルは待機と解放に必要な権限 (`SYNCHRONIZE | MUTEX_MODIFY_STATE`) だけを求める。`WAIT_ABANDONED` は取得とみなす (前の保持者の書き込みはアトミックなので、ファイルは壊れていない)。作れない・開けない・時間内に取れない場合は保存を失敗にする。作成のみの書き込み (新規作成、JSON の移行) はこのミューテックスを使わない (既存のファイルを置き換えないため)。`Save()` は `cs_` を保持したまま待つ。
 
 ### 14.3 ロック順序 (プロセス内)
 
@@ -2908,7 +2915,7 @@ AuthorizeClient(pipeHandle, cmd)
   ├── ImpersonateNamedPipeClient(pipeHandle)
   │   失敗 → return ERROR_IMPERSONATION
   │
-  ├── OpenThreadToken(GetCurrentThread(), TOKEN_QUERY)
+  ├── OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, OpenAsSelf = TRUE)
   │   失敗 → RevertToSelf() → return ERROR_TOKEN
   │
   ├── ADMIN:
@@ -3189,7 +3196,7 @@ IsValidTargetEntry(entry)  ← パス
 | `CMD_GET_LOGS` | 7 | PUBLIC |
 | `CMD_GET_STATS` | 8 | PUBLIC |
 | `CMD_HEALTH_CHECK` | 9 | PUBLIC |
-| `CMD_SET_LOG_ENABLED` | 10 | ADMIN |
+| (予約) | 10 | 旧 `CMD_SET_LOG_ENABLED`。削除した (番号は使い回さない)。届いたら未知のコマンド (SYSTEM_ONLY) |
 
 #### IPCResponse (types.h)
 
@@ -3235,7 +3242,7 @@ IsValidTargetEntry(entry)  ← パス
 | GET_LOGS | 7 | PUBLIC | LogRequest (8 bytes) | LogResponseHeader + data |
 | GET_STATS | 8 | PUBLIC | なし | uint32_t (追跡プロセス数) |
 | HEALTH_CHECK | 9 | PUBLIC | なし | JSON (詳細ヘルス情報) |
-| SET_LOG_ENABLED | 10 | ADMIN | 1 byte (0/1) | `{"success": true}`。INI の `LogEnabled` の行を保存できなかった場合は `{"error": "Failed to save log setting to config file"}` (ロガーへの反映は行われる。§9.6.4) |
+| (予約) | 10 | — | — | 旧 SET_LOG_ENABLED。削除した。未知のコマンドとして扱う |
 
 ### ログ取得プロトコル
 
@@ -3369,6 +3376,13 @@ IsValidTargetEntry(entry)  ← パス
 **Manager も軽いプロセスの一覧を使う (Manager)**
 
 - `process_list.h` に `SystemBasicProcessQuery()` を足した (Service の `ListProcesses()` が使っていた ntdll の問い合わせを、Manager の `ProcessLister` にも渡せるように)。Service の動きは変わらない。Manager は対象の実行中の数 (見えている間、5 秒ごと) と追加欄の候補を、Toolhelp の一覧の代わりにこれで取る (§「プロセスの一覧の取得」)
+
+**IPC のパイプの扱いを強化 (Engine・IPC)**
+
+- **インスタンスの作り方**: このプロセスがインスタンスを 1 つも持っていないときは、`FILE_FLAG_FIRST_PIPE_INSTANCE` を付けて作る。拒否されたら (ほかのプロセスが同じ名前を持っている) ALERT を出して後退でやり直し、フラグなしでは作らない。処理したインスタンスを閉じる前に作り置きが無ければ、もう一度作る (§8.1、§8.3)
+- **待ちの打ち切り**: 接続・読み込み・書き込みの待ちを `pipe_io` にまとめた。期限切れと停止では I/O を取り消し、その完了を待ってからイベントを閉じて戻る。応答の書き込みを `OVERLAPPED` 付きにし、5 秒の期限と停止での打ち切りを付けた。`FlushFileBuffers` は使わない。作成の失敗の後退は停止のイベントの待ちにした (§8.3)
+- **トークンの開き方**: 認可でスレッドのトークンを Service の資格で開く (`OpenAsSelf = TRUE`)。Manager は識別の水準でつなぐ (§8.1、§8.2)
+- コマンドの番号 (10 を除く) と形式、応答の形式、DACL、権限の区分、1 つのスレッドで 1 件ずつの処理は変えていない
 
 **続けて送る要求の 2 件目が失敗しないようにする (Engine・IPC)**
 
@@ -3522,7 +3536,7 @@ IsValidTargetEntry(entry)  ← パス
 - **保存をアトミックに**: `UnLeafConfig::Save()` はファイルを切り詰めてから書いていたため、Service が 0 バイトや書きかけの内容を読み、全ポリシーを外すことがあった。同じフォルダの一時ファイルに書いてから、ハンドル経由のリネームで置き換える方式に変えた (`file_utils.h/cpp` 新設)。DACL は置き換えの前と同じものを付ける。保存の失敗も検出して返す。Manager と Service の保存は `Global\UnLeafConfigSave` で順番にする (§9.6.2, §14.2)
 - **書き込み中のファイルを読まない**: 読み込みは書き込み共有を許さずに開き、他のプロセスが書き込み中なら前の設定のまま再試行する。読めない場合も前の設定を保ち、ポリシーの再適用をしない (§9.3, §9.6.3)
 - **読めない・壊れた設定ファイルを上書きしない**: 読めない場合 (UTF-16 などで保存された場合を含む)、`[` で始まり `]` で終わらない見出しがある場合、コメント以外の行が UTF-8 として正しくない場合は、保存を止める。後の 2 つの場合も、設定は従来どおり読めた分を反映する。読めるようになれば、更新時刻が変わらない直し方でも保存は自動で再開する (§9.1, §9.6.3)
-- **`CMD_SET_LOG_ENABLED` で INI 全体を保存しない**: Service がメモリ上の設定で INI 全体を保存し、Manager が直前に保存した変更を上書きすることがあった。`LogEnabled` の行だけを書き換える方式に変えた。保存できなかった場合はエラーを返す (§9.6.4, 付録 B)
+- **`CMD_SET_LOG_ENABLED` の削除**: Service がこのコマンドでメモリ上の設定で INI 全体を保存し、Manager が直前に保存した変更を上書きすることがあった。Manager はこのコマンドを送らなくなった (ファイルへの記録は INI の `LogEnabled` だけで決める) ので、Service の処理を削除した。番号 10 は予約として残し、届いたら未知のコマンドとして扱う (§9.6.4, 付録 B)
 - **変更監視の失敗で制御ループが止まらないように**: `FindNextChangeNotification` の失敗で閉じたハンドルが待機配列に残る問題と、起動時に監視を作れない場合に `stopEvent_` が配列に 2 回入る問題で、制御ループが終了していた。一度もシグナルしない `configPlaceholderEvent_` で代替する。監視条件にファイル名の変更を加えた (§9.2, §12.1, §12.3)
 - **JSON マイグレーション**: 旧 JSON を JSON ライブラリ (nlohmann/json) で解析するようにした。途切れた JSON や想定外の形の要素を含む JSON は移行せず、Service を起動しない (以前は読めた要素だけを移行し、残りを黙って捨てていた)。INI に書いて読み戻せない名前を含む場合も移行しない。旧 `UnLeaf.json` は移行の成否にかかわらず削除しなくなった (§9.5)
 
