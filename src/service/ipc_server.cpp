@@ -1,6 +1,7 @@
 // UnLeaf - IPC Server Implementation
 
 #include "ipc_server.h"
+#include "pipe_io.h"
 #include "engine_core.h"
 #include "../common/logger.h"
 #include "../common/win_string_utils.h"
@@ -84,39 +85,46 @@ void IPCServer::ServerLoop() {
     LOG_INFO(L"IPC: Security descriptor initialized (SYSTEM + Admins only)");
 
     int consecutiveFailures = 0;
-
-    // One pipe instance (overlapped I/O, the DACL above)
-    auto createInstance = [&pipeSecurity]() {
-        return CreateNamedPipeW(
-            PIPE_NAME,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            static_cast<DWORD>(UNLEAF_MAX_IPC_DATA_SIZE),   // Output buffer size
-            static_cast<DWORD>(UNLEAF_MAX_IPC_DATA_SIZE),   // Input buffer size
-            0,      // Default timeout
-            pipeSecurity.GetSecurityAttributes()
-        );
+    bool createAlerted = false;   // an ALERT for the failing first instance was logged
+    const DWORD bufferSize = static_cast<DWORD>(UNLEAF_MAX_IPC_DATA_SIZE);
+    auto createInstance = [&pipeSecurity, bufferSize](bool first) {
+        return pipe_io::CreatePipeInstance(PIPE_NAME, first, pipeSecurity.GetSecurityAttributes(),
+                                           bufferSize);
     };
 
-    // The instance made ready for the next client while one is being served. A client that
-    // sends two requests back to back (one connection each) finds it at once; without it, the
-    // second connection fails while this loop closes the served instance and makes a new one.
+    // The instance made ready for the next client while one is being served. While it exists the
+    // name is held by this process, and a client that sends two requests back to back (one
+    // connection each) finds it at once.
     HANDLE next = INVALID_HANDLE_VALUE;
 
     while (!stopRequested_.load()) {
         HANDLE pipeHandle = next;
         next = INVALID_HANDLE_VALUE;
-        if (pipeHandle == INVALID_HANDLE_VALUE) pipeHandle = createInstance();
-
         if (pipeHandle == INVALID_HANDLE_VALUE) {
-            consecutiveFailures++;
-            if (consecutiveFailures == 10) {
-                LOG_ERROR(L"IPC: CreateNamedPipe failed 10 consecutive times");
+            // No instance is held here: the first one must not find the name already in use
+            // (FILE_FLAG_FIRST_PIPE_INSTANCE). It is never made without the flag.
+            pipeHandle = createInstance(/*first=*/true);
+            if (pipeHandle == INVALID_HANDLE_VALUE) {
+                const DWORD err = GetLastError();
+                consecutiveFailures++;
+                if (err == ERROR_ACCESS_DENIED && !createAlerted) {
+                    LOG_ALERT(L"IPC: the pipe name is already in use by another process - retrying");
+                    createAlerted = true;
+                }
+                if (consecutiveFailures == 10) {
+                    LOG_ERROR(L"IPC: CreateNamedPipe failed 10 consecutive times (error " +
+                              std::to_wstring(err) + L")");
+                }
+                const DWORD backoff = static_cast<DWORD>(
+                    std::min(1000 * (1 << std::min(consecutiveFailures - 1, 4)), 30000));
+                // The back-off ends early when the service stops
+                if (WaitForSingleObject(stopEvent_, backoff) == WAIT_OBJECT_0) break;
+                continue;
             }
-            DWORD backoff = std::min(1000 * (1 << std::min(consecutiveFailures - 1, 4)), 30000);
-            Sleep(backoff);
-            continue;
+            if (createAlerted) {
+                LOG_INFO(L"IPC: the pipe is available again");
+                createAlerted = false;
+            }
         }
 
         consecutiveFailures = 0;
@@ -127,53 +135,27 @@ void IPCServer::ServerLoop() {
             break;
         }
 
-        // Wait for client connection (with stop check using overlapped I/O)
-        OVERLAPPED overlapped = {};
-        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!overlapped.hEvent) {
+        // Wait for a client (or the stop event: the wait is cancelled and finished first)
+        const pipe_io::IoResult connected = pipe_io::ConnectPipe(pipeHandle, INFINITE, stopEvent_);
+        if (connected == pipe_io::IoResult::Stopped) {
             CloseHandle(pipeHandle);
+            break;
+        }
+        if (connected != pipe_io::IoResult::Done) {
+            CloseHandle(pipeHandle);   // e.g. the client went away before it was served
             continue;
         }
-
-        BOOL connected = ConnectNamedPipe(pipeHandle, &overlapped);
-        DWORD lastError = GetLastError();
-
-        if (!connected && lastError == ERROR_IO_PENDING) {
-            // Wait for connection or stop event
-            HANDLE waitHandles[] = { overlapped.hEvent, stopEvent_ };
-            DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-
-            if (waitResult == WAIT_OBJECT_0 + 1) {
-                // Stop requested
-                CancelIo(pipeHandle);
-                CloseHandle(overlapped.hEvent);
-                CloseHandle(pipeHandle);
-                break;
-            }
-
-            // Check if connection succeeded
-            DWORD bytesTransferred;
-            if (!GetOverlappedResult(pipeHandle, &overlapped, &bytesTransferred, FALSE)) {
-                CloseHandle(overlapped.hEvent);
-                CloseHandle(pipeHandle);
-                continue;
-            }
-        }
-        else if (!connected && lastError != ERROR_PIPE_CONNECTED) {
-            CloseHandle(overlapped.hEvent);
-            CloseHandle(pipeHandle);
-            continue;
-        }
-
-        CloseHandle(overlapped.hEvent);
 
         // Make the next instance before serving this client (at most two instances: this one
-        // and the waiting one). If it cannot be made, the next round makes one as before.
-        next = createInstance();
+        // and the waiting one)
+        next = createInstance(/*first=*/false);
 
         // Handle client in this thread (simple approach)
-        // For high-concurrency, use thread pool
         HandleClient(pipeHandle);
+
+        // Still no next instance: try once more while this one keeps the name. If it cannot be
+        // made, the next round makes the first instance again.
+        if (next == INVALID_HANDLE_VALUE) next = createInstance(/*first=*/false);
         CloseHandle(pipeHandle);
     }
 
@@ -183,36 +165,12 @@ void IPCServer::ServerLoop() {
 }
 
 void IPCServer::HandleClient(HANDLE pipeHandle) {
-    // Read message header (Overlapped I/O with 5-second timeout)
+    // Read message header (5-second limit; the wait ends with nothing pending)
     IPCMessage header;
-    DWORD bytesRead = 0;
-
-    OVERLAPPED ov = {};
-    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ov.hEvent) return;
-
-    BOOL ok = ReadFile(pipeHandle, &header, sizeof(header), nullptr, &ov);
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        HANDLE waits[] = { ov.hEvent, stopEvent_ };
-        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
-        if (wr != WAIT_OBJECT_0) {
-            CancelIo(pipeHandle);
-            CloseHandle(ov.hEvent);
-            return;
-        }
-        if (!GetOverlappedResult(pipeHandle, &ov, &bytesRead, FALSE)) {
-            CloseHandle(ov.hEvent);
-            return;
-        }
-    } else if (ok) {
-        GetOverlappedResult(pipeHandle, &ov, &bytesRead, FALSE);
-    } else {
-        CloseHandle(ov.hEvent);
+    if (pipe_io::ReadPipe(pipeHandle, &header, sizeof(header), kIoTimeoutMs, stopEvent_) !=
+        pipe_io::IoResult::Done) {
         return;
     }
-    CloseHandle(ov.hEvent);
-
-    if (bytesRead != sizeof(header)) return;
 
     // Authorization check before processing command
     AuthResult auth = AuthorizeClient(pipeHandle, header.command);
@@ -234,32 +192,10 @@ void IPCServer::HandleClient(HANDLE pipeHandle) {
             return;
         }
         data.resize(header.dataLength);
-
-        OVERLAPPED ov2 = {};
-        ov2.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ov2.hEvent) return;
-
-        ok = ReadFile(pipeHandle, &data[0], header.dataLength, nullptr, &ov2);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            HANDLE waits[] = { ov2.hEvent, stopEvent_ };
-            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
-            if (wr != WAIT_OBJECT_0) {
-                CancelIo(pipeHandle);
-                CloseHandle(ov2.hEvent);
-                return;
-            }
-            if (!GetOverlappedResult(pipeHandle, &ov2, &bytesRead, FALSE) ||
-                bytesRead != header.dataLength) {
-                CloseHandle(ov2.hEvent);
-                return;
-            }
-        } else if (ok) {
-            GetOverlappedResult(pipeHandle, &ov2, &bytesRead, FALSE);
-        } else {
-            CloseHandle(ov2.hEvent);
+        if (pipe_io::ReadPipe(pipeHandle, &data[0], header.dataLength, kIoTimeoutMs, stopEvent_) !=
+            pipe_io::IoResult::Done) {
             return;
         }
-        CloseHandle(ov2.hEvent);
     }
 
     // Process command
@@ -304,9 +240,10 @@ AuthResult IPCServer::AuthorizeClient(HANDLE pipeHandle, IPCCommand cmd) {
         return AuthResult::ERROR_IMPERSONATION;
     }
 
-    // Get the thread token (impersonated)
+    // Get the thread token (impersonated). Opened with this process's rights (OpenAsSelf): the
+    // client may allow only the identification level, which is enough to read its groups.
     HANDLE hToken = nullptr;
-    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &hToken)) {
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hToken)) {
         RevertToSelf();
         return AuthResult::ERROR_TOKEN;
     }
@@ -604,22 +541,18 @@ bool IPCServer::SendResponse(HANDLE pipe, IPCResponse response, const std::strin
     header.response = response;
     header.dataLength = static_cast<uint32_t>(data.size());
 
-    DWORD bytesWritten = 0;
-
-    // Write header
-    if (!WriteFile(pipe, &header, sizeof(header), &bytesWritten, nullptr)) {
+    // Two messages (the header, then the data), each within the time limit. A client that does
+    // not read is left after the limit (or at once when the service stops). No flush: the client
+    // reads what was written even after this side closes the instance.
+    if (pipe_io::WritePipe(pipe, &header, sizeof(header), kIoTimeoutMs, stopEvent_) !=
+        pipe_io::IoResult::Done) {
         return false;
     }
-
-    // Write data
-    if (!data.empty()) {
-        if (!WriteFile(pipe, data.c_str(),
-                       static_cast<DWORD>(data.size()), &bytesWritten, nullptr)) {
-            return false;
-        }
+    if (!data.empty() &&
+        pipe_io::WritePipe(pipe, data.data(), static_cast<DWORD>(data.size()), kIoTimeoutMs, stopEvent_) !=
+        pipe_io::IoResult::Done) {
+        return false;
     }
-
-    FlushFileBuffers(pipe);
     return true;
 }
 

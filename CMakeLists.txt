@@ -113,6 +113,7 @@ set(SERVICE_SOURCES
     src/engine/engine_logic.cpp
     src/service/process_monitor.cpp
     src/service/ipc_server.cpp
+    src/service/pipe_io.cpp           # IPC のパイプの待ち (期限と打ち切り)
     src/service/thread_throttle.cpp   # スレッド単位の電力の抑制の解除 (そのプロセスのスレッドだけをたどる)
     src/service/process_list.cpp      # スキャンのプロセスの一覧 (軽い一覧、使えなければ Toolhelp)
 )
@@ -292,10 +293,12 @@ if(UNLEAF_BUILD_TESTS)
         tests/test_process_monitor.cpp
         tests/test_thread_throttle.cpp
         tests/test_process_list.cpp
+        tests/test_pipe_io.cpp
         src/engine/engine_logic.cpp
         src/service/process_monitor.cpp
         src/service/thread_throttle.cpp
         src/service/process_list.cpp
+        src/service/pipe_io.cpp
         ${COMMON_SOURCES}
         ${COMMON_HEADERS}
     )

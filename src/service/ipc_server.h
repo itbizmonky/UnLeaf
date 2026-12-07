@@ -71,6 +71,9 @@ private:
     AuthResult AuthorizeClient(HANDLE pipeHandle, IPCCommand cmd);
     static CommandPermission GetCommandPermission(IPCCommand cmd);
 
+    // The time limit of one read or write of a request or a response
+    static constexpr DWORD kIoTimeoutMs = 5000;
+
     std::atomic<bool> running_;
     std::atomic<bool> stopRequested_;
     std::thread serverThread_;
