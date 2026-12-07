@@ -107,6 +107,11 @@ public:
     std::wstring GetManagerLanguage() const;
     void SetManagerLanguage(const std::wstring& code);
 
+    // Manager color theme ([Manager] Theme=standard/windows), stored as a lower-case code like
+    // the language. Empty string = not set (the Manager uses its standard colors).
+    std::wstring GetManagerTheme() const;
+    void SetManagerTheme(const std::wstring& code);
+
     // Getters
     const std::vector<TargetProcess>& GetTargets() const { return targets_; }
     const std::wstring& GetConfigPath() const { return configPath_; }
@@ -119,6 +124,10 @@ public:
     bool RemoveTarget(const std::wstring& name);
     bool IsTargetEnabled(const std::wstring& name) const;
     bool SetTargetEnabled(const std::wstring& name, bool enabled);
+    // Swaps the target at `index` with its neighbour `delta` places away (the Manager's up/down,
+    // delta = -1 or +1). The order is only the order of the list: matching does not depend on it.
+    // False (nothing changed) if either position is outside the list.
+    bool MoveTarget(size_t index, int delta);
     // Replaces the whole target list (used to roll back an in-memory change after a failed save)
     void SetTargets(const std::vector<TargetProcess>& targets);
 
@@ -149,6 +158,7 @@ private:
         ManagerWindowState managerWindowState;
         LogColumnOrder     logColumnOrder;
         std::wstring       managerLanguage;
+        std::wstring       managerTheme;
     };
 
     enum class MigrationResult { NoLegacyFile, Migrated, IniAppeared, Failed };
@@ -222,6 +232,7 @@ private:
     ManagerWindowState managerWindowState_;
     LogColumnOrder     logColumnOrder_;
     std::wstring       managerLanguage_;  // [Manager] Language=ja/en ("" = not set)
+    std::wstring       managerTheme_;     // [Manager] Theme=standard/windows ("" = not set)
 
     mutable CriticalSection cs_;
     uint64_t lastModTime_;

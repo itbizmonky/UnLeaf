@@ -222,6 +222,32 @@ TEST_F(ConfigParserTest, RoundTrip) {
     EXPECT_FALSE(targets[1].enabled);
 }
 
+TEST_F(ConfigParserTest, ManagerThemeIsReadIgnoringCaseAndWrittenBack) {
+    EXPECT_TRUE(callParseIni("[Manager]\nTHEME=Windows\n\n[Targets]\nnotepad.exe=1\n"));
+    EXPECT_EQ(config().GetManagerTheme(), L"windows");
+    const std::string ini = callSerializeIni();
+    EXPECT_NE(ini.find("Theme=windows\n"), std::string::npos);
+    EXPECT_TRUE(callParseIni(ini));
+    EXPECT_EQ(config().GetManagerTheme(), L"windows");
+}
+
+TEST_F(ConfigParserTest, ManagerThemeNextToLanguage) {
+    config().SetManagerLanguage(L"en");
+    config().SetManagerTheme(L"standard");
+    const std::string ini = callSerializeIni();
+    EXPECT_NE(ini.find("Language=en\n"), std::string::npos);
+    EXPECT_NE(ini.find("Theme=standard\n"), std::string::npos);
+    EXPECT_TRUE(callParseIni(ini));
+    EXPECT_EQ(config().GetManagerLanguage(), L"en");
+    EXPECT_EQ(config().GetManagerTheme(), L"standard");
+}
+
+TEST_F(ConfigParserTest, ManagerThemeUnsetWritesNothing) {
+    EXPECT_TRUE(callParseIni("[Targets]\nnotepad.exe=1\n"));
+    EXPECT_TRUE(config().GetManagerTheme().empty());
+    EXPECT_EQ(callSerializeIni().find("Theme="), std::string::npos);
+}
+
 // ============================================================
 // ConfigTargetTest - target management via public API
 // (inherits ConfigParserTest for SetUp cleanup via friend access)
@@ -297,6 +323,46 @@ TEST_F(ConfigTargetTest, SetTargetsRestoresList) {
     config().SetTargets(before);
     ASSERT_EQ(config().GetTargets().size(), 1u);
     EXPECT_EQ(config().GetTargets()[0].name, L"notepad.exe");
+}
+
+TEST_F(ConfigTargetTest, MoveTargetSwapsWithTheNeighbour) {
+    config().AddTarget(L"a.exe");
+    config().AddTarget(L"b.exe");
+    config().AddTarget(L"c.exe");
+    config().SetTargetEnabled(L"c.exe", false);
+    EXPECT_TRUE(config().MoveTarget(2, -1));          // c up
+    ASSERT_EQ(config().GetTargets().size(), 3u);
+    EXPECT_EQ(config().GetTargets()[1].name, L"c.exe");
+    EXPECT_FALSE(config().GetTargets()[1].enabled);   // the flag moves with its entry
+    EXPECT_EQ(config().GetTargets()[2].name, L"b.exe");
+    EXPECT_TRUE(config().MoveTarget(0, 1));           // a down
+    EXPECT_EQ(config().GetTargets()[0].name, L"c.exe");
+    EXPECT_EQ(config().GetTargets()[1].name, L"a.exe");
+}
+
+TEST_F(ConfigTargetTest, MoveTargetAtTheEndsChangesNothing) {
+    config().AddTarget(L"a.exe");
+    config().AddTarget(L"b.exe");
+    const auto before = config().GetTargets();
+    EXPECT_FALSE(config().MoveTarget(0, -1));
+    EXPECT_FALSE(config().MoveTarget(1, 1));
+    EXPECT_FALSE(config().MoveTarget(2, -1));          // outside the list
+    EXPECT_FALSE(config().MoveTarget(0, 0));
+    ASSERT_EQ(config().GetTargets().size(), before.size());
+    EXPECT_EQ(config().GetTargets()[0].name, L"a.exe");
+    EXPECT_EQ(config().GetTargets()[1].name, L"b.exe");
+}
+
+TEST_F(ConfigTargetTest, MovedOrderIsWrittenToTheFileContent) {
+    config().AddTarget(L"a.exe");
+    config().AddTarget(L"b.exe");
+    ASSERT_TRUE(config().MoveTarget(1, -1));
+    const std::string ini = callSerializeIni();
+    const size_t posB = ini.find("b.exe=");
+    const size_t posA = ini.find("a.exe=");
+    ASSERT_NE(posB, std::string::npos);
+    ASSERT_NE(posA, std::string::npos);
+    EXPECT_LT(posB, posA);
 }
 
 // --- Malformed section header detection / LogEnabled patching (pure functions) ---

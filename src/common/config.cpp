@@ -785,6 +785,7 @@ void UnLeafConfig::ApplySettings(ParsedSettings&& settings) {
     managerWindowState_ = settings.managerWindowState;
     logColumnOrder_     = settings.logColumnOrder;
     managerLanguage_    = std::move(settings.managerLanguage);
+    managerTheme_       = std::move(settings.managerTheme);
 }
 
 bool UnLeafConfig::ParseIni(const std::string& content) {
@@ -930,8 +931,8 @@ bool UnLeafConfig::ParseIniInto(const std::string& contentIn, ParsedSettings& ou
                     else if (key == "LogColumnOrder1")  out.logColumnOrder.order[1]      = std::stoi(value);
                     else if (key == "LogColumnOrder2")  out.logColumnOrder.order[2]      = std::stoi(value);
                     else {
-                        // "Language" is matched case-insensitively on both key and value
-                        // (this is the one [Manager] setting realistically hand-edited).
+                        // "Language" and "Theme" are matched case-insensitively on both key and
+                        // value (the [Manager] settings realistically hand-edited).
                         // WindowX/Maximized/LogColumnOrderN above stay case-sensitive,
                         // unchanged from their existing behavior.
                         std::string lowerKeyMgr = key;
@@ -942,6 +943,11 @@ bool UnLeafConfig::ParseIniInto(const std::string& contentIn, ParsedSettings& ou
                             std::transform(lowerValueMgr.begin(), lowerValueMgr.end(), lowerValueMgr.begin(),
                                           [](unsigned char c) { return static_cast<char>(::tolower(c)); });
                             out.managerLanguage = unleaf::Utf8ToWide(lowerValueMgr.c_str());
+                        } else if (lowerKeyMgr == "theme") {
+                            std::string lowerValueMgr = value;
+                            std::transform(lowerValueMgr.begin(), lowerValueMgr.end(), lowerValueMgr.begin(),
+                                          [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+                            out.managerTheme = unleaf::Utf8ToWide(lowerValueMgr.c_str());
                         }
                     }
                 } catch (...) { /* 破損値は無視 */ }
@@ -994,7 +1000,7 @@ std::string UnLeafConfig::SerializeIni() const {
     const bool hasColOrder  = (logColumnOrder_.order[0] >= 0 ||
                                logColumnOrder_.order[1] >= 0 ||
                                logColumnOrder_.order[2] >= 0);
-    if (managerWindowState_.valid || hasColOrder || !managerLanguage_.empty()) {
+    if (managerWindowState_.valid || hasColOrder || !managerLanguage_.empty() || !managerTheme_.empty()) {
         oss << "[Manager]\n";
         bool wroteWindowOrColumns = false;
         if (managerWindowState_.valid) {
@@ -1015,6 +1021,12 @@ std::string UnLeafConfig::SerializeIni() const {
             if (wroteWindowOrColumns) oss << "\n";
             oss << "; UI language: ja / en (Manager only; falls back to OS locale if unset)\n";
             oss << "Language=" << unleaf::WideToUtf8(managerLanguage_.c_str()) << "\n";
+            wroteWindowOrColumns = true;
+        }
+        if (!managerTheme_.empty()) {
+            if (wroteWindowOrColumns) oss << "\n";
+            oss << "; Colors: standard / windows (Manager only; standard if unset)\n";
+            oss << "Theme=" << unleaf::WideToUtf8(managerTheme_.c_str()) << "\n";
         }
         oss << "\n";
     }
@@ -1182,6 +1194,15 @@ bool UnLeafConfig::SetTargetEnabled(const std::wstring& name, bool enabled) {
     return false;
 }
 
+bool UnLeafConfig::MoveTarget(size_t index, int delta) {
+    CSLockGuard lock(cs_);
+    if (index >= targets_.size() || delta == 0) return false;
+    const long long to = static_cast<long long>(index) + delta;
+    if (to < 0 || to >= static_cast<long long>(targets_.size())) return false;
+    std::swap(targets_[index], targets_[static_cast<size_t>(to)]);
+    return true;
+}
+
 void UnLeafConfig::SetTargets(const std::vector<TargetProcess>& targets) {
     CSLockGuard lock(cs_);
     targets_ = targets;
@@ -1283,6 +1304,16 @@ std::wstring UnLeafConfig::GetManagerLanguage() const {
 void UnLeafConfig::SetManagerLanguage(const std::wstring& code) {
     CSLockGuard lock(cs_);
     managerLanguage_ = code;
+}
+
+std::wstring UnLeafConfig::GetManagerTheme() const {
+    CSLockGuard lock(cs_);
+    return managerTheme_;
+}
+
+void UnLeafConfig::SetManagerTheme(const std::wstring& code) {
+    CSLockGuard lock(cs_);
+    managerTheme_ = code;
 }
 
 } // namespace unleaf
