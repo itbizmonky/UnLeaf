@@ -4,6 +4,61 @@ All notable changes to UnLeaf will be documented in this file.
 
 ---
 
+## [2.0.0] - 2026-12-09
+
+A major update of both the engine and the Manager. Settings (`UnLeaf.ini`) and the target list carry over as they are. See **Upgrading** below before you update.
+
+### Changed — engine speed and load
+Measured on the same PC, alternating with v1.1.9:
+- **EcoQoS is removed much sooner**: median time from EcoQoS being set to UnLeaf removing it 1.1 s → 26 ms; a single launched target is caught in 28 ms (was about 2 s); 30 targets launched at once are all handled in about 0.2 s (was 1.1–1.5 s)
+- **Lighter per launch**: CPU spent per launched process 49–55 ms → 0–2 ms (only the threads of the enforced process are walked, and scans use a lighter process list)
+- **Less memory**: working set about 11.8 MB → 8.2 MB. Idle CPU stays about 0.1% of one logical CPU
+- **ETW events arrive about 1 second sooner** with low-latency session settings
+- **Thread-level EcoQoS is now removed**: a long-standing bug (since v1.0.0) used the wrong information class, so EcoQoS set on individual threads was never cleared. Fixed, and threads are also checked by the safety net
+- **Re-checks when a target lowers its priority**: a process that lowers a priority is checked for EcoQoS at once and re-checked shortly after, which catches EcoQoS that applications set on themselves
+
+### Fixed — child processes and tracking
+- Children started before their parent was tracked, or by a parent that exits right after starting them, were missed until the periodic scan (or never, if they were not targets themselves). They are now tracked
+- A reused process ID could make an unrelated process look like a child of a target. Parents created after their child are no longer treated as its parent
+- Reloading the settings (even just saving the Manager's window position) could stop tracking processes that were still targets. Tracking now keeps the reason a process was tracked
+- A target registered through a link to a differently named file is now tracked when that file is started on its own
+- Real paths of 257 to 260 characters are now resolved
+- Requests over the per-pass limit during mass launches, and deferred checks that could not be queued, are now handled instead of being dropped
+
+### Fixed — registry
+- **Registry policies are written only for the targets you configure**. Earlier versions also wrote them for the names of the targets' child processes (build tools, browsers, installers and so on). Values already written are restored on stop, on unregistration, or at the first settings sync
+- **UnLeaf restores only what it wrote**: the manifest now records which values UnLeaf changed and their previous values, so values set by other tools are kept. The manifest moves to a new format (converted automatically, also after an abnormal end)
+
+### Fixed — reliability
+- The Service could stop when a log line with a very long name or path was written
+- ETW recovery: the consumer and session are reclaimed before a restart, ETW is retried from the degraded mode and switched back once events arrive, and event loss alone no longer drops the low-latency settings
+- Enforcement errors are reported with the real error codes, and fired verification timers are released
+- `CMD_GET_STATUS` reports the running version
+- Back-to-back IPC requests no longer fail while the pipe is being re-created
+- A replaced file keeps its exact DACL
+
+### Security
+- Hardened the handling of the settings file, the IPC pipe and the install folder. The Service uses the settings file (and the registry manifest) only when they are protected like the Service program itself; otherwise it keeps the previous settings and logs an error
+- Target names are validated when added (common ASCII symbols are accepted)
+- Settings are saved atomically, and a settings file that cannot be read is never overwritten
+- The Manager checks the permissions of the install folder when it starts as administrator and before "Register & Run". **We recommend putting UnLeaf in a folder only administrators can change (for example `C:\UnLeaf`)**. When the folder is in a place other accounts can change, the Manager shows a short note in the live log (UnLeaf keeps working)
+
+### Changed — Manager
+- **New design**: target list with a switch on each row, the number of running instances, suggestions while typing and reordering; status band, footer, drawn title bar and menus; refined fonts and spacing; color theme: UnLeaf standard, or follow Windows (light or dark)
+- **Live log in plain sentences** in the selected language (Japanese or English), with an ON/OFF switch and a line with the number of removals each minute. Copy and Export still give the original log lines, and `UnLeaf.log` is unchanged. With `LogLevel=DEBUG` the lines are shown as written
+- Lines written by the Manager itself are no longer shown twice
+- Starts faster (window visible in about 77 ms) and uses less CPU while idle (about 0.1%)
+- The color theme and the target order are saved in `UnLeaf.ini` (`[Manager]`)
+- Registration and unregistration are based on the folder of the registered Service, and unregistration keeps the registration when the registry could not be fully restored
+
+### Removed
+- The Job Object mechanism, which never worked (assignment always failed with access denied). Behavior is unchanged
+- The unused IPC command `CMD_SET_LOG_ENABLED` (10). The number stays reserved
+
+### Upgrading
+- **From v1.1.x**: close the Manager, stop the service (`sc stop UnLeafService` in an administrator command prompt), overwrite `UnLeaf_Service.exe` and `UnLeaf_Manager.exe`, then start the service again (`sc start UnLeafService`). No re-registration is needed. The registry manifest is converted to the new format automatically
+- **Going back to v1.1.x**: press "Unregister" in the v2.0.0 Manager first. v1.1.x cannot read the new manifest format
+
 ## [1.1.9] - 2026-10-01
 
 ### Fixed

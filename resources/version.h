@@ -6,9 +6,9 @@
 // Keep UNLEAF_VER_MAJOR/MINOR/PATCH in sync with src/common/types.h's
 // VERSION constant on every version bump.
 
-#define UNLEAF_VER_MAJOR 1
-#define UNLEAF_VER_MINOR 1
-#define UNLEAF_VER_PATCH 9
+#define UNLEAF_VER_MAJOR 2
+#define UNLEAF_VER_MINOR 0
+#define UNLEAF_VER_PATCH 0
 #define UNLEAF_VER_BUILD 0
 
 #define UNLEAF_FILEVERSION UNLEAF_VER_MAJOR,UNLEAF_VER_MINOR,UNLEAF_VER_PATCH,UNLEAF_VER_BUILD

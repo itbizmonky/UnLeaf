@@ -19,9 +19,9 @@ Traditional tools in the PC tuning space (like Process Lasso) rely on an outdate
 **UnLeaf is fundamentally different.**
 It uses a fully **event-driven architecture** integrated directly with the Windows Kernel via **ETW (Event Tracing for Windows)**.
 
-* **0.00% CPU while idle:** The engine wakes up for just a few milliseconds when a process is created or destroyed, then returns to a complete sleep (0% CPU).
-* **Extreme memory efficiency:** Built directly on modern C++ and Win32 APIs, it consumes only **~15MB** of memory with zero memory leaks — verified through prolonged stress testing.
-* **Millisecond assassin:** Detects child process spawns at the OS level the instant they occur, and strips EcoQoS with no lag.
+* **Near-zero CPU while idle:** The engine wakes up for just a few milliseconds when a process is created or destroyed, then goes back to sleep (measured: about 0.1% of one logical CPU, about 0.01% of the whole PC).
+* **Extreme memory efficiency:** Built directly on modern C++ and Win32 APIs, it consumes only **~8MB** of memory with zero memory leaks — verified through prolonged stress testing.
+* **Millisecond assassin:** Detects child process spawns at the OS level the instant they occur, and strips EcoQoS at once (median of about 26 ms from EcoQoS being set to its removal).
 
 ---
 
@@ -57,8 +57,8 @@ It uses a fully **event-driven architecture** integrated directly with the Windo
 |------|-------------|
 | OS | Windows 10 (1709 or later) / Windows 11 |
 | Privileges | Administrator |
-| Memory | ~2 MB |
-| Disk | ~1.2 MB |
+| Memory | ~8 MB |
+| Disk | ~2.2 MB |
 
 > **Note**: On Windows 11, `NtSetInformationProcess` (NT API) is used preferentially. On Windows 10, equivalent control is achieved via `SetProcessInformation` (Win32 API). The OS version is detected automatically at startup.
 
@@ -69,10 +69,21 @@ It uses a fully **event-driven architecture** integrated directly with the Windo
 No source build required. Get started immediately with the intuitive UI.
 
 1. Go to the Releases page.
-2. Download the latest `UnLeaf_v1.x.x.zip` and extract it to any folder.
+2. Download the latest `UnLeaf_v2.x.x.zip` and extract it to a folder only administrators can change (for example `C:\UnLeaf`).
 3. Run `UnLeaf_Manager.exe` (a UAC prompt will appear on first launch for service registration).
-4. Add the apps you want to optimize (e.g., discord.exe) to the list and press "Start Service".
+4. Add the apps you want to optimize (e.g., discord.exe) to the list and press "Register & Run".
 5. You can close the Manager — the invisible engine will continue protecting your PC indefinitely.
+
+> **Note**: If you put UnLeaf in a folder other accounts can change (for example under your user folder), the Manager shows a short note about the location in its live log. UnLeaf works the same, but a location like the example above is safer.
+
+### Upgrading from v1.1.x
+
+1. Close the Manager.
+2. Stop the service: run `sc stop UnLeafService` in an administrator command prompt.
+3. Overwrite `UnLeaf_Service.exe` and `UnLeaf_Manager.exe` with the new files.
+4. Start the service: `sc start UnLeafService` (no re-registration is needed; the registry records are converted to the new format automatically).
+
+> **Going back to an older version**: press "Unregister" in the v2.0.0 Manager first. Older versions cannot read the new format of the registry records.
 
 > **Note**: ⚠️ Security warning during installation<br>UnLeaf is a free, independently developed tool and does not have an expensive code signing certificate (digital signature). As a result, Windows Defender SmartScreen (the blue "Windows protected your PC" screen) may appear when downloading or running it for the first time.<br>This is a standard warning for unrecognized files. The safety of this software is guaranteed by the publicly available source code. If the warning appears, click "More info" and then "Run anyway" to proceed.
 
@@ -83,7 +94,7 @@ No source build required. Get started immediately with the intuitive UI.
 ### Recommended: Uninstall via Manager UI (Complete)
 
 1. Launch `UnLeaf_Manager.exe` as Administrator
-2. Click "Unregister Service"
+2. Click "Unregister"
 3. Delete the UnLeaf folder
 
 > Unregistering via the Manager UI guarantees a complete registry cleanup.
@@ -100,7 +111,9 @@ UnLeaf writes to **only 2 registry locations**. No other registry keys are touch
 | 1 | `HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling\<FullExePath>` | DWORD `1` | Persistent EcoQoS exclusion |
 | 2 | `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<ExeName>\PerfOptions\CpuPriorityClass` | DWORD `3` | CPU priority High |
 
-> **Guarantee**: All entries are automatically deleted when the service is stopped or unregistered.
+UnLeaf writes only for the programs you configure as targets, by name and path (not for the names of the child processes they start).
+
+> **Guarantee**: All entries are automatically deleted when the service is stopped or unregistered. UnLeaf records which values it changed and their previous values, so values set by other tools are restored, not deleted.
 
 ### Registry Lifecycle
 
@@ -129,7 +142,7 @@ UnLeaf writes to **only 2 registry locations**. No other registry keys are touch
 A power-saving API introduced in Windows 10 (1709) as Power Throttling. The OS reduces a process's CPU frequency and scheduling priority to lower power consumption. In Windows 11, it appears visually in Task Manager as "Efficiency Mode" (leaf icon).
 
 ### Will CPU usage increase?
-**No.** UnLeaf is event-driven and sleeps completely via `WaitForMultipleObjects(INFINITE)` when there are no events to handle. Idle CPU usage is 0%.
+**No.** UnLeaf is event-driven and sleeps via `WaitForMultipleObjects(INFINITE)` when there are no events to handle. Idle CPU usage is about 0.1% of one logical CPU (about 0.01% of the whole PC), which Task Manager shows as almost 0%.
 
 ### Are there any security risks?
 The following security measures are implemented:
@@ -137,6 +150,8 @@ The following security measures are implemented:
 - **Input validation**: Path traversal checks and length limits on process names
 - **Protection list**: System-critical processes (csrss.exe, lsass.exe, svchost.exe, etc.) are excluded from targeting
 - **Privilege separation**: Each command has a privilege level of PUBLIC / ADMIN / SYSTEM_ONLY
+- **Protected settings**: The service uses the settings file and the registry records only when they are protected like the service program. Saves are atomic, and a settings file that cannot be read is never overwritten
+- **Install folder check**: The Manager, run as administrator, checks the permissions of the install folder when it starts and before registering the service
 
 ### Does it work on Windows 10?
 **Yes.** On Windows 10 (1709 or later), Power Throttling is controlled via `SetProcessInformation`. On Windows 11, `NtSetInformationProcess` is preferred with `SetProcessInformation` as a fallback. The OS version is detected automatically at startup — no user configuration required.
@@ -157,12 +172,7 @@ LogEnabled=1
 CrashDump=0
 
 [Manager]
-; Window position and size (auto-saved by Manager UI)
-WindowX=100
-WindowY=100
-WindowWidth=800
-WindowHeight=600
-Maximized=0
+; Window position, language, color theme and target order (saved by the Manager)
 
 [Targets]
 chrome.exe=1
@@ -259,7 +269,7 @@ Additionally, registry policy (`PowerThrottling` + `Image File Execution Options
 
 - **Timer callback = enqueue only**: Blocking operations, `delete`, and `RemoveTrackedProcess` are prohibited inside callbacks
 - **RemoveTrackedProcess = control thread only**: OS thread pool access is exclusively via `pendingRemovalPids_`
-- **Stop() = 9-step barrier order**: ETW stop → thread join → Timer Queue teardown → Wait handle release → Job Object release → registry cleanup
+- **Stop() = 8-step order**: ETW stop → thread join → Timer Queue teardown → Wait handle release → registry cleanup
 - **UAF prevention**: `shared_ptr<TrackedProcess>` reference counting prevents early destruction of process context while a callback is executing
 
 ---
@@ -288,7 +298,7 @@ UnLeaf is designed as a 24/7/365 resident service following these principles:
 - **Fixed resources**: Thread count, handle count, and memory usage are constant after startup — repeated process additions and removals do not increase resource consumption
 - **RAII + explicit release**: All timer contexts and wait callback contexts have managed lifetimes and are reliably released on process exit or timer recreation
 - **Blocking release**: `UnregisterWaitEx(INVALID_HANDLE_VALUE)` and `DeleteTimerQueueTimer(INVALID_HANDLE_VALUE)` guarantee callback completion before context is released
-- **IPC timeout**: Client `ReadFile` is implemented with Overlapped I/O + 5-second timeout — a frozen client cannot block the server thread
+- **IPC timeout**: Connect, read and write use Overlapped I/O with a deadline (5 seconds) — a stuck client cannot block the server thread, and a stop request also ends the wait
 
 ---
 
@@ -337,17 +347,27 @@ UnLeaf/
 ├── src/
 │   ├── common/                  # Shared utilities (logger, config, registry management)
 │   ├── engine/                  # Engine decision logic (Win32-independent, pure C++)
-│   │   ├── engine_logic.*       # Phase transitions & EcoQoS enforcement (5 functions)
+│   │   ├── engine_logic.*       # Phase transitions, EcoQoS decisions, tracking decisions (pure functions)
 │   │   └── engine_policy.h      # Timing constants (EnginePolicy struct)
 │   ├── service/                 # Core engine (ETW monitoring, service control)
 │   └── manager/                 # Manager UI (closed-source, not built by OSS CMake)
-│       ├── log_engine.h/cpp     # LogEngine / LogQueue (virtual ListView log infrastructure)
-└── tests/                       # Unit tests (104 cases / all PASS)
+└── tests/                       # Unit tests (Google Test)
 ```
 
 ---
 
 ## Changelog
+
+### v2.0.0 (2026-12-09)
+
+**A major update of the engine and the Manager** (settings and the target list carry over; see "Upgrading from v1.1.x" under Installation)
+- **EcoQoS removed much sooner**: median time from EcoQoS being set to its removal 1.1 s → about 26 ms; 30 targets launched at once handled in about 0.2 s; CPU per launch 49–55 ms → 2 ms or less; memory about 11.8 MB → 8.2 MB
+- **Thread-level EcoQoS is removed too**: fixed a bug (since v1.0.0) that left EcoQoS on individual threads. A target lowering its priority is also checked at once
+- **Child processes are no longer missed**: children started before their parent was tracked, children of a parent that exits right away, mix-ups from reused process IDs, and tracking lost on settings reloads
+- **Registry**: written only for the targets you configure (earlier versions also wrote for the names of child processes). UnLeaf restores only the values it changed and keeps values set by other tools
+- **Reliability and security**: fixed a Service stop on log lines with long names, improved ETW recovery, and hardened the handling of the settings file, the IPC pipe and the install folder
+- **Redesigned Manager**: new design (a switch on each row, running count, suggestions, reordering, color themes), a live log in plain sentences in the selected language, faster start (about 77 ms) and less idle load
+- To go back to an older version, press "Unregister" in the v2.0.0 Manager first
 
 ### v1.1.9 (2026-10-01)
 
