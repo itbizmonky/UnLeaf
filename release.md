@@ -107,7 +107,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 **Build Note:**
 - Windows Native C++ / Compiled with MSVC
-- SHA-256: (リリースの ZIP の作成後に記入)
+- SHA-256: (50F0F71B893C2712D0FD74E108F03FF255DE8BA1D97AB7EAC80B19BA98DB38F3)
 
 ---
 
