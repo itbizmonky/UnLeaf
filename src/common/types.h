@@ -88,8 +88,6 @@ constexpr DWORD UNLEAF_TARGET_PRIORITY = HIGH_PRIORITY_CLASS;
 // Minimum acceptable priority (anything below this triggers re-optimization)
 constexpr DWORD UNLEAF_MIN_PRIORITY = NORMAL_PRIORITY_CLASS;
 
-constexpr size_t MAX_TRACKED_PROCESSES = 256;
-
 // Consecutive enforcement failures after which a [GIVE_UP] DEBUG line is logged
 // (enforcement itself continues on the regular schedule)
 constexpr uint8_t MAX_RETRY_COUNT = 5;
