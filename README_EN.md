@@ -366,7 +366,7 @@ UnLeaf/
 - **Child processes are no longer missed**: children started before their parent was tracked, children of a parent that exits right away, mix-ups from reused process IDs, and tracking lost on settings reloads
 - **Registry**: written only for the targets you configure (earlier versions also wrote for the names of child processes). UnLeaf restores only the values it changed and keeps values set by other tools
 - **Reliability and security**: fixed a Service stop on log lines with long names, improved ETW recovery, and hardened the handling of the settings file, the IPC pipe and the install folder
-- **Redesigned Manager**: new design (a switch on each row, running count, suggestions, reordering, color themes), a live log in plain sentences in the selected language, faster start (about 77 ms) and less idle load
+- **Redesigned Manager**: new design (a switch on each row, running count, suggestions, reordering, color themes), a live log in plain sentences in the selected language, faster start (about 77 ms) and less idle load, and a Help menu (links to the how-to, the official download page and GitHub, and an About dialog that shows the Manager and Service versions)
 - To go back to an older version, press "Unregister" in the v2.0.0 Manager first
 
 ### v1.1.9 (2026-10-01)

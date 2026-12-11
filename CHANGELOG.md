@@ -47,6 +47,7 @@ Measured on the same PC, alternating with v1.1.9:
 - **New design**: target list with a switch on each row, the number of running instances, suggestions while typing and reordering; status band, footer, drawn title bar and menus; refined fonts and spacing; color theme: UnLeaf standard, or follow Windows (light or dark)
 - **Live log in plain sentences** in the selected language (Japanese or English), with an ON/OFF switch and a line with the number of removals each minute. Copy and Export still give the original log lines, and `UnLeaf.log` is unchanged. With `LogLevel=DEBUG` the lines are shown as written
 - Lines written by the Manager itself are no longer shown twice
+- **Help menu**: links to the illustrated how-to, the official download page and GitHub (opened in your browser without administrator rights), and an About dialog showing the Manager and Service versions (with a warning when they differ), the license and the official download sources
 - Starts faster (window visible in about 77 ms) and uses less CPU while idle (about 0.1%)
 - The color theme and the target order are saved in `UnLeaf.ini` (`[Manager]`)
 - Registration and unregistration are based on the folder of the registered Service, and unregistration keeps the registration when the registry could not be fully restored

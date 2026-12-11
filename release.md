@@ -49,6 +49,7 @@ v1.0.0 から、個々のスレッドに付いた EcoQoS が外れていなか�
 - 新しいデザイン: 行ごとのスイッチ、実行中の数、入力中の候補、並べ替え、状態の帯、配色 (UnLeaf 標準 / Windows に合わせる)。
 - ライブログは、選んだ言語 (日本語 / 英語) の平易な文で表示します。ON/OFF のスイッチと、1 分ごとの回数の行があります。コピーと書き出しは元のログの行のままで、`UnLeaf.log` も変わりません。
 - 起動が速くなり (窓が見えるまで約 77 ms)、待機時の負荷も下がりました。
+- ヘルプのメニューを追加しました: 画像つきの使い方・公式配布ページ・GitHub へのリンク (管理者の権限ではなく、いつものブラウザーで開きます) と、バージョン情報 (Manager とサービスの版、ライセンス、正規の配布元。2 つの版が違えば警告します)。
 
 ---
 
@@ -107,18 +108,15 @@ ctest --test-dir build -C Release --output-on-failure
 
 **Build Note:**
 - Windows Native C++ / Compiled with MSVC
-- SHA-256: (50F0F71B893C2712D0FD74E108F03FF255DE8BA1D97AB7EAC80B19BA98DB38F3)
+- SHA-256: (2931713D6801EB87E6E212CA6C5FD9F2820289D5D841D688B106C529CB710E43)
 
 ---
 
 ### UnLeaf promotional photos
 <img width="1376" height="768" alt="Gemini_Generated_Image_wg9r5cwg9r5cwg9r" src="https://github.com/user-attachments/assets/a7c0f3eb-866c-43f8-b421-36df078e5fb9" />
 
-### Comparison of UnLeaf before and after use
-![unleaf_before_after](https://github.com/user-attachments/assets/3d35e6d2-548d-4bc7-8678-946ec2a2c05a)
-
 ### UnLeaf Manager UI
-<img width="546" height="439" alt="スクリーンショット 2026-10-01 085243" src="https://github.com/user-attachments/assets/4b7034fd-105e-4bda-a233-e9037ae21e17" />
-
-### EcoQoS before and after images
-<img width="1024" height="559" alt="EcoQoS before and after images" src="https://github.com/user-attachments/assets/02ae2b76-6eb1-4eca-83fc-aff15763ef15" />
+**Dark Color**
+<img width="560" height="446" alt="2026-12-09-123759-dark" src="https://github.com/user-attachments/assets/2a3b7f91-69ff-46b4-92b6-a7b88ec0550d" />
+**Light Color**
+<img width="560" height="446" alt="2026-12-09-123759-light" src="https://github.com/user-attachments/assets/17cf1e7f-a837-4f99-8bdd-7686c1462327" />
