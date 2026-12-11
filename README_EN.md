@@ -172,9 +172,10 @@ LogEnabled=1
 CrashDump=0
 
 [Manager]
-; Window position, language, color theme and target order (saved by the Manager)
+; Window position, language and color theme (saved by the Manager)
 
 [Targets]
+; Target processes (=1 enabled, =0 disabled). The line order is the order of the Manager's list
 chrome.exe=1
 ```
 

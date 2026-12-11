@@ -172,9 +172,10 @@ LogEnabled=1
 CrashDump=0
 
 [Manager]
-; ウィンドウの位置・言語・配色・対象の並び (Manager が自動で保存します)
+; ウィンドウの位置・言語・配色 (Manager が自動で保存します)
 
 [Targets]
+; 対象のプロセス (=1 は有効、=0 は無効)。行の順が Manager の一覧の並び順です
 chrome.exe=1
 ```
 

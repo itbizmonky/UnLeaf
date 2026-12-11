@@ -49,7 +49,7 @@ Measured on the same PC, alternating with v1.1.9:
 - Lines written by the Manager itself are no longer shown twice
 - **Help menu**: links to the illustrated how-to, the official download page and GitHub (opened in your browser without administrator rights), and an About dialog showing the Manager and Service versions (with a warning when they differ), the license and the official download sources
 - Starts faster (window visible in about 77 ms) and uses less CPU while idle (about 0.1%)
-- The color theme and the target order are saved in `UnLeaf.ini` (`[Manager]`)
+- The color theme is saved in `UnLeaf.ini` (`[Manager]`), and the target order as the order of the lines in `[Targets]`
 - Registration and unregistration are based on the folder of the registered Service, and unregistration keeps the registration when the registry could not be fully restored
 
 ### Removed

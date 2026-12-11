@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
 > **対象バージョン**: v2.0.0 (C++ Native)
-> **最終更新**: 2026-12-09
+> **最終更新**: 2026-12-11
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -36,6 +36,8 @@
   - [B. IPC コマンド一覧](#b-ipc-コマンド一覧)
   - [C. レジストリキー一覧](#c-レジストリキー一覧)
   - [D. クリティカルプロセス保護リスト](#d-クリティカルプロセス保護リスト)
+  - [E. 将来予定 (v2.0.0 より後)](#e-将来予定-v200-より後)
+  - [F. 変更履歴 (Changelog)](#f-変更履歴-changelog)
 
 ---
 
@@ -2862,7 +2864,6 @@ RestartETW()
 |--------|------|------|
 | `NORMAL` | ETW 正常 | ETW イベント駆動 + Safety Net |
 | `DEGRADED_ETW` | ETW 障害 | 20s ごとのフォールバックスキャン (プロセスの一覧、§12.10)。10 分ごとに ETW の再起動を試み、受信を確認したら `NORMAL` に戻る (アクセス拒否では試みない。§15.3) |
-| `DEGRADED_CONFIG` | 設定読み込み失敗 | 限定機能 (未使用) |
 
 ### 15.5 エラーログ抑制
 
@@ -2987,7 +2988,7 @@ IsValidTargetEntry(entry)  ← パス
 
 | 定数名 | 型 | 値 |
 |--------|-----|-----|
-| `VERSION` | `const wchar_t*` | `L"1.1.5"` |
+| `VERSION` | `const wchar_t*` | `L"2.0.0"` |
 | `SERVICE_NAME` | `const wchar_t*` | `L"UnLeafService"` |
 | `SERVICE_DISPLAY_NAME` | `const wchar_t*` | `L"UnLeaf Service"` |
 | `SERVICE_DESCRIPTION` | `const wchar_t*` | `L"Optimization Engine (Native C++ Edition)"` |
@@ -3138,7 +3139,7 @@ IsValidTargetEntry(entry)  ← パス
 | `IFEO_CPU_PRIORITY_HIGH` | 3 |
 | `POLICY_MANIFEST_FILENAME` | `L"UnLeaf_policies.ini"` |
 
-### A.9 enum 値
+### A.10 enum 値
 
 #### ProcessPhase (engine_core.h)
 
@@ -3176,7 +3177,6 @@ IsValidTargetEntry(entry)  ← パス
 |----|------|
 | `NORMAL` | ETW + Safety Net (フル機能) |
 | `DEGRADED_ETW` | プロセスの一覧のフォールバックスキャン |
-| `DEGRADED_CONFIG` | 設定読み込み失敗 |
 
 #### LogLevel (types.h)
 
