@@ -1,5 +1,5 @@
 #pragma once
-// UnLeaf - Registry Policy Manager (v6: ownership records)
+// UnLeaf - Registry Policy Manager (ownership records)
 // Design Contract: DC-1~DC-6, REQ-1~REQ-8 compliant.
 // Lock order: code under policyCs_ never takes manifestCs_ (SaveManifest takes policyCs_ briefly
 // for its snapshot while holding manifestCs_, never the other way round).

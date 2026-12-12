@@ -246,7 +246,7 @@ The process-exit callback `OnProcessExit` runs on the OS thread pool and cannot 
 
 ### EcoQoS Policy: 5-Layer Defense
 
-`PulseEnforceV6()` disables EcoQoS across 5 layers:
+`PulseEnforce()` disables EcoQoS across 5 layers:
 
 | Layer | API | Description |
 |-------|-----|-------------|

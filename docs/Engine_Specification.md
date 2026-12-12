@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
 > **対象バージョン**: v2.0.0 (C++ Native)
-> **最終更新**: 2026-12-11
+> **最終更新**: 2026-12-12
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -17,7 +17,7 @@
   - [4. EngineCore 基本設計](#4-enginecore-基本設計)
     - [4.5 EnginePolicy 構造体](#45-enginepolicy-構造体)
   - [5. 3フェーズ適応制御](#5-3フェーズ適応制御)
-  - [6. EcoQoS 無効化 (PulseEnforceV6)](#6-ecoqos-無効化-pulseenforcev6)
+  - [6. EcoQoS 無効化 (PulseEnforce)](#6-ecoqos-無効化-pulseenforce)
   - [7. ProcessMonitor (ETW)](#7-processmonitor-etw)
   - [8. IPCServer](#8-ipcserver)
   - [9. 設定管理 (UnLeafConfig)](#9-設定管理-unleafconfig)
@@ -185,7 +185,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
                                               │
                                      ┌────────┴────────┐
                                      ▼                  ▼
-                              PulseEnforceV6()   Phase Transition
+                              PulseEnforce()     Phase Transition
                                      │
                               ┌──────┴──────┐
                               ▼              ▼
@@ -229,7 +229,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   ┌─────────────────────┐
   │ ApplyOptimization() │   1. OpenProcess (0x1200)
   │                     │   2. Registry Policy 適用 (初回のみ)
-  │                     │   3. PulseEnforceV6 (5層防御)
+  │                     │   3. PulseEnforce (5層防御)
   │                     │   4. RegisterWaitForSingleObject
   │                     │   5. TrackedProcess 登録
   └──────────┬──────────┘
@@ -304,7 +304,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
   └──────────┬──────────┘
              ▼ (violation)
   ┌─────────────────────┐
-  │ PulseEnforceV6()    │   5層防御で即座に解除
+  │ PulseEnforce()      │   5層防御で即座に解除
   │ violationCount++    │
   └──────────┬──────────┘
              │
@@ -609,7 +609,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 #### AGGRESSIVE フェーズ
 
 - **トリガー**: プロセス検出時、または STABLE で violation 検知時 (< 3 回)
-- **動作**: PulseEnforceV6 実行後、Timer Queue による遅延検証を実施。違反の後 (下の遷移条件) は次の 3 段階
+- **動作**: PulseEnforce 実行後、Timer Queue による遅延検証を実施。違反の後 (下の遷移条件) は次の 3 段階
   - Step 1: 200ms 後に `IsEcoQoSEnabled` チェック
   - Step 2: Step 1 完了から 800ms 後にチェック (起動から累計 ~1,000ms)
   - Step 3: Step 2 完了から 2,000ms 後にチェック (起動から累計 ~3,000ms、最終検証)
@@ -623,7 +623,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **新しく追跡したプロセスの最初の強制の後** (`TrackedProcess::firstTrackingVerify`): 強制から 200ms・950ms・1,950ms・2,950ms・3,950ms・4,950ms の 6 段階 (`FIRST_TRACKING_VERIFY_AT_MS`。`engine_logic::FirstTrackingVerifyDelayMs`)。低遅延の ETW の設定 (§7.1) では、最初の強制がプロセスの起動の直後になる。以前の設定では起動の約 1〜2 秒後だったので、その後の 3 段階が起動から約 5 秒までを覆っていた。その時間を約 1 秒おきの確認で覆う (AGGRESSIVE の間は ETW Thread Start では確かめないので、起動の少し後に付けられた EcoQoS は次の確認で外す)。各時刻を整数秒の 50ms 前にしているのは、強制そのものの時間とタイマーの遅れを吸収するため。違反でやり直すときは、上の 3 段階に戻る (定常運転中の再強制の後に AGGRESSIVE を長くしない)。ただし、この 6 段階の途中で違反したときは、3 段階の後も、6 段階の時刻 (最初の強制から数える。`TrackedProcess::firstVerifyStartTime`) のうち残っているもので確かめ続ける。確認が終わるのは「最後の違反の 3 秒後」と「最初の強制の 4,950ms 後」の遅いほうで、途中で違反しても、起動から約 5 秒までの確認は短くならない。次の確認までの時間は `engine_logic::NextDeferredVerifyDelayMs` が決める (0 なら STABLE へ)。以前の設定に戻ったあと (§15.3) に追跡を始めたプロセスは、最初の強制が以前と同じく起動の約 1〜2 秒後なので、最初から上の 3 段階にする (`ProcessMonitor::UsesLegacySession`。6 段階で AGGRESSIVE を長くすると、ETW Thread Start での確認がその分遅れる)
 - **遷移条件**:
   - 全ステップ clean → **STABLE**
-  - 検証中に EcoQoS ON → `violationCount++`, PulseEnforceV6 再実行, 検証シーケンスリセット (step 1 から再開)
+  - 検証中に EcoQoS ON → `violationCount++`, PulseEnforce 再実行, 検証シーケンスリセット (step 1 から再開)
   - `violationCount >= 3` → **PERSISTENT** (全タイマーキャンセル後、persistent タイマー開始)
 - AGGRESSIVE の間も、優先度の低下では確認する (ETW Thread Start は見ない)。EcoQoS が ON なら、遅延検証での違反と同じに扱う (下の「優先度の低下での確認」)
 - 1 段の判断 (EcoQoS が外れていれば次の段か STABLE、付いていれば違反として段 1 からのやり直しか PERSISTENT) は `engine_logic::StepAggressiveVerification` が決める。要求の照合と段 0 は `EngineCore` に残る (v2.0.0。挙動は以前と同じ)
@@ -646,7 +646,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **トリガー**: `violationCount >= VIOLATION_THRESHOLD (3)`
 - **動作**:
   - `CreateTimerQueueTimer` による 5 秒周期の recurring タイマー
-  - 毎回 `IsEcoQoSEnabled` → ON なら `PulseEnforceV6`
+  - 毎回 `IsEcoQoSEnabled` → ON なら `PulseEnforce`
   - ETW Thread Start でも即時ブースト (1s rate limit: `lastEtwEnforceTime`)。リミット内に届いたイベントは、リミットが明ける時刻に 1 回だけ確かめ直す
   - 優先度の低下でも確認する (レートリミットなし。下の「優先度の低下での確認」)
 - **遷移条件**:
@@ -664,11 +664,11 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 - **理由**: EcoQoS の付け外しそのものを知らせるイベントはない。EcoQoS を付けるアプリは、同時にスレッドの優先度を下げる (実測、Build 26300、2026-12: 実際の使用 40 分のプロセス単位の付与 13 回すべてが、同じ 50ms のうちに優先度の低下を伴った。試験の付与 12 回すべてに id 7 が届いた)。その優先度の変更 (Kernel-Process の `CpuBasePriorityChange`、id 7。§7.2) を合図に、プロセス単位とスレッド単位の EcoQoS を確かめる。これまでは、スレッドの生成 (STABLE・PERSISTENT) や遅延検証・周期の確認・Safety Net まで、付けられた EcoQoS に気づかなかった。優先度の低下を伴わない EcoQoS は、今までどおりそれらの確認で外す。
 - **受け付け** (`OnPriorityChange`、ETW のスレッド): 優先度が下がったものだけ (`engine_logic::IsPriorityLowered`)。PID 0・4 と追跡していない PID は捨てる。フェーズによらず `ETW_PRIORITY_CHANGE` (NON-CRITICAL。PID とスレッド ID を持つ) をキューに積む。同じ (PID, スレッド ID) の要求は 1 件にまとめる (§4.3.1)。
 - **プロセス単位**: キャッシュ (§6.2.1) は、この要求がキューに入った後に読んだものだけ使う (`IsThreadEventCoveredByCheck(req.queueSeq, ecoQosCacheQueueSeq)`。それより前のキャッシュは、優先度が下がる前の状態のことがある)。レートリミットはない (確認は安く、強制は ON を見つけたときだけ。外せなかったときは、下の「失敗の後の保留」の時間を置いて、まだ ON ならやり直す)。ON のときの処理はフェーズで変わる (`EnforceOnPriorityChange`):
-  - STABLE: ETW Thread Start で見つけた違反と同じ (`HandleStableViolation`。PulseEnforceV6、`violationCount++`、AGGRESSIVE の段 1 か PERSISTENT)。ログは `[VIOLATION] … via priority change -> AGGRESSIVE` / `[PERSISTENT] … via priority change`。
-  - AGGRESSIVE: 遅延検証で見つけた違反と同じ (`violationCount++`、PulseEnforceV6、`NextPhaseOnViolation`、タイマーを取り消して段 1 からやり直すか PERSISTENT)。ログは `[ETW_BOOST] … priority change EcoQoS=ON`。
-  - PERSISTENT: 5 秒の周期の確認で見つけたときと同じ (PulseEnforceV6、`lastViolationTime = now`)。
-  - 強制 (PulseEnforceV6 の Step 5) はそのプロセスの全スレッドのスレッド単位の EcoQoS も外すので、そのときスレッド単位の確認はしない。
-  - **失敗の後の保留**: 強制でプロセス単位の EcoQoS を外せなかったとき (アクセスの拒否など。`PulseEnforceV6` が false) は、その時刻を記録し (`TrackedProcess::prioEnforceFailTime`)、そのプロセスの優先度の低下での強制 (イベントと確かめ直し) を 1 秒 (`kPriorityEnforceRetryHoldMs`) 控える (`engine_logic::IsPriorityEnforceHeld`)。外せない同じ EcoQoS に、イベントや確かめ直しのたびに全スレッドをたどり直さないため。控えている間も、そのスレッドの確認 (スレッド単位) と、フェーズのほかの確認 (遅延検証、5 秒の周期、Safety Net、スレッドの生成) は続く。どの経路の強制 (遅延検証、5 秒の周期、Safety Net、スレッドの生成、優先度の低下) でも、外せたら記録を消す (強制の前に読んだ状態のキャッシュも、強制の後は使わない)。控えた強制は、確かめ直しの 1 回りの強制の上限に数えない。ON を見つけて控えた確認は、キューにあるスレッドの生成の要求を確認済みにしない (`threadEventCheckSeq`・`lastEtwEnforceTime` を進めない。それらの要求は、今までどおりの強制やレートリミットの確かめ直しに進む)。数は `prioEnforceFailed_`・`prioEnforceHeld_`。
+  - STABLE: ETW Thread Start で見つけた違反と同じ (`HandleStableViolation`。PulseEnforce、`violationCount++`、AGGRESSIVE の段 1 か PERSISTENT)。ログは `[VIOLATION] … via priority change -> AGGRESSIVE` / `[PERSISTENT] … via priority change`。
+  - AGGRESSIVE: 遅延検証で見つけた違反と同じ (`violationCount++`、PulseEnforce、`NextPhaseOnViolation`、タイマーを取り消して段 1 からやり直すか PERSISTENT)。ログは `[ETW_BOOST] … priority change EcoQoS=ON`。
+  - PERSISTENT: 5 秒の周期の確認で見つけたときと同じ (PulseEnforce、`lastViolationTime = now`)。
+  - 強制 (PulseEnforce の Step 5) はそのプロセスの全スレッドのスレッド単位の EcoQoS も外すので、そのときスレッド単位の確認はしない。
+  - **失敗の後の保留**: 強制でプロセス単位の EcoQoS を外せなかったとき (アクセスの拒否など。`PulseEnforce` が false) は、その時刻を記録し (`TrackedProcess::prioEnforceFailTime`)、そのプロセスの優先度の低下での強制 (イベントと確かめ直し) を 1 秒 (`kPriorityEnforceRetryHoldMs`) 控える (`engine_logic::IsPriorityEnforceHeld`)。外せない同じ EcoQoS に、イベントや確かめ直しのたびに全スレッドをたどり直さないため。控えている間も、そのスレッドの確認 (スレッド単位) と、フェーズのほかの確認 (遅延検証、5 秒の周期、Safety Net、スレッドの生成) は続く。どの経路の強制 (遅延検証、5 秒の周期、Safety Net、スレッドの生成、優先度の低下) でも、外せたら記録を消す (強制の前に読んだ状態のキャッシュも、強制の後は使わない)。控えた強制は、確かめ直しの 1 回りの強制の上限に数えない。ON を見つけて控えた確認は、キューにあるスレッドの生成の要求を確認済みにしない (`threadEventCheckSeq`・`lastEtwEnforceTime` を進めない。それらの要求は、今までどおりの強制やレートリミットの確かめ直しに進む)。数は `prioEnforceFailed_`・`prioEnforceHeld_`。
 - **スレッド単位**: プロセス単位が OFF なら、そのスレッドだけを確かめ、ON なら外す (`ClearThreadThrottlingIfOn`。§6.2.2)。優先度は変えない (アプリが下げた優先度は戻さない。ユーザーの決定)。
 - **確かめ直し**: EcoQoS は優先度の少し後に付くことがあり、片方の単位を外した直後にもう片方が付くこともある。そこで、見つけたかどうかによらず、その (PID, スレッド ID) を確かめ直しの一覧 (`priorityRechecks_`、制御スレッドだけが触る) に入れる (`engine_logic::MergePriorityRecheck`。同じ組は期限を延ばす。最大 1,024 件で、あふれたら期限の最も近いものを捨てる。捨てた数は `prioRecheckDropped_`)。期限は最後の低下から 1.2 秒 (`kPriorityRecheckWindowMs`)。
   - **回り方**: 200ms (`kPriorityRecheckTickMs`) ごとに 1 回り、一覧の全件を確かめる (`ProcessPriorityRechecks`)。専用のタイマーやハンドルは使わず、制御ループの WFMO の待ち時間 (`engine_logic::PriorityRecheckWaitMs`) で起きる (§12.3)。プロセス単位は、1 回りにつき PID ごとに 1 回、キャッシュを捨てて読み直す。そのプロセスを強制した回りでは、スレッド単位は確かめない。1 回りの強制は 8 プロセスまで (`kPriorityRecheckMaxEnforcePerTick`)。超えたら残りは次の回り (待ち 0。キューの要求を先に処理する) に回す。追跡が外れた PID の項目は確かめずに消す。
@@ -690,18 +690,18 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 ---
 
-## 6. EcoQoS 無効化 (PulseEnforceV6)
+## 6. EcoQoS 無効化 (PulseEnforce)
 
 ### 6.1 5層防御構造
 
-PulseEnforceV6 は「ゼロトラスト」原則に基づく。現在の EcoQoS 状態を前提とせず、常に OFF を強制する。
+PulseEnforce は「ゼロトラスト」原則に基づく。現在の EcoQoS 状態を前提とせず、常に OFF を強制する。
 
-> **Note**: コード内コメントでは「Layer 1 = レジストリポリシー」と記載されているが、レジストリポリシーは `ApplyOptimization()` で初回のみ適用されるため、PulseEnforceV6 関数内の処理は Step 1-5 として記載する。
+> **Note**: コード内コメントでは「Layer 1 = レジストリポリシー」と記載されているが、レジストリポリシーは `ApplyOptimization()` で初回のみ適用されるため、PulseEnforce 関数内の処理は Step 1-5 として記載する。
 
 ```
 図4: EcoQoS 解除 5層防御フロー
 
-  PulseEnforceV6(hProcess, pid, isIntensive)
+  PulseEnforce(hProcess, pid, isIntensive)
   │
   │  Step 1: Background Mode Exit (無条件)
   │  ├── SetPriorityClass(hProcess, PROCESS_MODE_BACKGROUND_END)
@@ -764,20 +764,9 @@ PulseEnforceV6 は「ゼロトラスト」原則に基づく。現在の EcoQoS 
   │  └── !ecoQoSSuccess → HandleEnforceError(hProcess, pid, GetLastError())
 ```
 
-### 6.1.1 PulseEnforce (レガシーフォールバック)
-
-`PulseEnforce()` は PulseEnforceV6 の簡易版であり、NtSetInformationProcess を使用しない:
-
-- Step 1: Background mode exit
-- Step 2: SetProcessInformation (ControlMask = 0x5 固定、バージョン分岐なし)
-- Step 3: SetPriorityClass(HIGH_PRIORITY_CLASS)
-- Step 4: DisableThreadThrottling(pid, **aggressive=false** ← 保守的モード)
-
-現在のコードでは PulseEnforceV6 がすべてのパスで使用されているため、PulseEnforce はデッドコードとなっている。
-
 ### 6.2 IsEcoQoSEnabled
 
-EcoQoS の現在状態を照会する。PulseEnforceV6 の **前** に呼び出して violation を判定する。
+EcoQoS の現在状態を照会する。PulseEnforce の **前** に呼び出して violation を判定する。
 
 ```
 IsEcoQoSEnabled(hProcess)
@@ -1434,7 +1423,7 @@ Service は LocalSystem で動き、設定に従ってレジストリ (IFEO・Po
 
 ---
 
-## 10. RegistryPolicyManager (v6)
+## 10. RegistryPolicyManager
 
 ### 10.1 設計概要
 
@@ -1805,7 +1794,7 @@ ON のときは、Service が `[PERF]` で始まる INFO の行を書く (ログ
 | 行 | いつ | 内容 |
 |---|---|---|
 | `track` | 新しいプロセスの ETW_PROCESS_START を処理するたび | ETW のイベントの時刻、配信の遅れ (受信 − 発生)、待ち行列の時間、`ApplyOptimization` の各段 (open・path・registry・enforce (うちスレッド処理と件数)・wait・map・defer) の時間、プロセス単位の EcoQoS を外した時刻、完了の時刻 |
-| `enf` | `ApplyOptimization` の外の `PulseEnforceV6` のたび | 要求の種類、時刻、プロセス単位の EcoQoS を外した時刻 (スレッド処理の前)、所要時間、スレッド処理の時間と件数 |
+| `enf` | `ApplyOptimization` の外の `PulseEnforce` のたび | 要求の種類、時刻、プロセス単位の EcoQoS を外した時刻 (スレッド処理の前)、所要時間、スレッド処理の時間と件数 |
 | `verify` | 遅延検証のたび、とレートリミット内のイベントの確かめ直しのたび | 段 (遅延検証は 1 から。確かめ直しは 0)、時刻、EcoQoS の状態 (状態を読んだ直後、強制の前に書く) |
 | `scan` | `InitialScan` (`full`)・`ScanRunningProcessesForMissedTargets` (`backstop`)・`InitialScanForDegradedMode` (`degraded`) のたび | 一覧の取得と表の作成、準備、子孫の探索の合計 (探索で索引を作る場合は、その構築の時間も)、ルートの数、全体、プロセス数 |
 | `cpu`・`etw ids`・`deliver` | 60 秒ごと (制御スレッド) | コンシューマー・制御スレッド・プロセスの CPU 時間 (累計。コンシューマーは動いているスレッドの分で、ETW の再開で新しいスレッドになると 0 から数え直す。始まったコンシューマーの数も出す。動いていないときは -1)、Kernel-Process のイベントの ID ごとの件数、ProcessStart・ThreadStart の配信の遅れのヒストグラム (その 60 秒の分)、lost |
@@ -1954,7 +1943,7 @@ ApplyOptimization(pid, name, isChild, parentPid)
   │   │       └── COMMITTED state 遷移 (policyCs_ — ZERO I/O)
   │   └── LOG_DEBUG "[REGISTRY] Name-only policy applied" / "Path-based fallback policy applied"
   │
-  ├── PulseEnforceV6(hProcess, pid, isIntensive=true)
+  ├── PulseEnforce(hProcess, pid, isIntensive=true)
   │   → 5層防御で即座に EcoQoS 解除
   │
   ├── TrackedProcess 構造体の構築
@@ -2089,7 +2078,7 @@ HandleSafetyNetCheck()
       └── DispatchEnforcementRequest(SAFETY_NET)
           ├── IsEcoQoSEnabled → OFF → no action
           └── IsEcoQoSEnabled → ON (STABLE のみ)
-              ├── PulseEnforceV6
+              ├── PulseEnforce
               ├── violationCount++
               ├── violationCount < 3 → AGGRESSIVE
               └── violationCount >= 3 → PERSISTENT
@@ -2686,7 +2675,7 @@ lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の�
 | `ntApiFailCount_` | `atomic<uint32_t>` | NT API 失敗数 |
 | `policyApplyCount_` | `atomic<uint32_t>` | ポリシー適用数 |
 | `etwThreadDeduped_` | `atomic<uint32_t>` | ETW Thread 重複排除数 |
-| `enforceCount_` | `atomic<uint32_t>` | PulseEnforceV6 総呼び出し数 |
+| `enforceCount_` | `atomic<uint32_t>` | PulseEnforce 総呼び出し数 |
 | `enforceSuccessCount_` | `atomic<uint32_t>` | 成功数 |
 | `enforceFailCount_` | `atomic<uint32_t>` | 失敗数 |
 | `enforceLatencySumUs_` | `atomic<uint64_t>` | レイテンシ合計 (μs) |
@@ -2705,7 +2694,7 @@ lifecycleMtx_ → stopMtx_ (ProcessMonitor の Start() / Stop()。stopMtx_ の�
 
 ### 15.1 HandleEnforceError
 
-HandleEnforceError は PulseEnforceV6 (と `PulseEnforce`) が `SetProcessInformation` に失敗した際に呼ばれ、エラーを数えて記録する。エラーコードは、失敗した呼び出しの直後に取る (`SetProcessThrottleOff()`、`src/common/process_throttle.h`)。以前は、`SetPriorityClass` とスレッドの走査のあとに `GetLastError()` を読んでいたため、走査の最後に設定される `ERROR_NO_MORE_FILES` (18) が渡り、エラー別のカウンターは常に 0 だった。
+HandleEnforceError は PulseEnforce が `SetProcessInformation` に失敗した際に呼ばれ、エラーを数えて記録する。エラーコードは、失敗した呼び出しの直後に取る (`SetProcessThrottleOff()`、`src/common/process_throttle.h`)。以前は、`SetPriorityClass` とスレッドの走査のあとに `GetLastError()` を読んでいたため、走査の最後に設定される `ERROR_NO_MORE_FILES` (18) が渡り、エラー別のカウンターは常に 0 だった。
 
 ```
 HandleEnforceError(hProcess, pid, error)
@@ -3375,6 +3364,12 @@ IsValidTargetEntry(entry)  ← パス
 ## F. 変更履歴 (Changelog)
 
 ### v2.0.0 (2026-12-09)
+
+**関数の名前から設計の世代の番号を外した (2026-12-12、動作は変わらない。公開中の v2.0.0 の ZIP には含まない)**
+
+- 5 層の解除の関数の名前の末尾にあった「V6」を外し、`PulseEnforce()` にした。この番号は製品の版ではなく、公開前の開発中の設計の世代の番号で、改修のたびに上げると書き換えばかりが増えるため、番号を外した (§6)
+- 同じ名前と引数だった旧 `PulseEnforce()` (呼び出し元 0 件のデッドコード、旧 §6.1.1) を削除した
+- `RegistryPolicyManager` の見出しとコードのコメントにあった同じ世代の番号も外した (§10)
 
 **フォルダーの権限の読み取りと、判定の共用 (Engine・Manager)**
 

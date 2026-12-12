@@ -130,7 +130,7 @@ struct HealthInfo {
     uint32_t persistentEnforceSkipped;
 
     // Enforcement telemetry
-    uint32_t totalEnforcements;      // Total PulseEnforceV6 calls
+    uint32_t totalEnforcements;      // Total PulseEnforce calls
     uint32_t enforceSuccessCount;    // Successful enforcements
     uint32_t enforceFailCount;       // Failed enforcements
     uint32_t enforceLatencyAvgUs;    // Average latency (microseconds)
@@ -445,11 +445,8 @@ private:
     // exited is kept in exitedParents_ for its children's late start events
     void RemoveTrackedProcess(DWORD pid, bool keepIfExited = false);
 
-    // Stateless pulse enforcement (Set-only, no Get)
+    // Pulse enforcement (five layers, NtSetInformationProcess first on Windows 11)
     bool PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive);
-
-    // Enhanced pulse enforcement with NtSetInformationProcess
-    bool PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive);
 
     // Apply registry policy for a target process
     bool ApplyRegistryPolicy(const std::wstring& exePath, const std::wstring& exeName);

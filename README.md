@@ -246,7 +246,7 @@ Timer callback (`DeferredVerifyTimerCallback`, `PersistentEnforceTimerCallback`)
 
 ### EcoQoS ポリシー: 5 層防御
 
-`PulseEnforceV6()` は以下の 5 層で EcoQoS を無効化します。
+`PulseEnforce()` は以下の 5 層で EcoQoS を無効化します。
 
 | 層 | API | 説明 |
 |----|-----|------|

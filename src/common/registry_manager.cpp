@@ -1,4 +1,4 @@
-// UnLeaf - Registry Policy Manager Implementation (v6)
+// UnLeaf - Registry Policy Manager Implementation
 // Ownership records: UnLeaf records what it is about to change (and what was there) in the
 // manifest before it touches the registry, restores only values it still owns, and drops a
 // record only after the registry change has been flushed.

@@ -1179,7 +1179,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                     // Violation detected
                     tp.violationCount++;
                     totalViolations_.fetch_add(1);
-                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                    if (PulseEnforce(tp.processHandle.get(), req.pid, true)) {
                         tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
                     }
                     tp.ecoQosCached = false;  // the state read before this enforcement is stale
@@ -1234,7 +1234,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 if (ecoQoSOn) {
                     // EcoQoS re-enabled -> enforce and mark violation
-                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                    if (PulseEnforce(tp.processHandle.get(), req.pid, true)) {
                         tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
                     }
                     tp.ecoQosCached = false;  // the state read before this enforcement is stale
@@ -1271,7 +1271,7 @@ void EngineCore::DispatchEnforcementRequest(const EnforcementRequest& req) {
                 bool ecoQoSOn = IsEcoQoSEnabled(tp.processHandle.get());
                 if (ecoQoSOn && tp.phase == ProcessPhase::STABLE) {
                     // Violation detected via safety net
-                    if (PulseEnforceV6(tp.processHandle.get(), req.pid, true)) {
+                    if (PulseEnforce(tp.processHandle.get(), req.pid, true)) {
                         tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
                     }
                     tp.ecoQosCached = false;  // the state read before this enforcement is stale
@@ -1908,7 +1908,7 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
             LOG_DEBUG(logBuf);
         }
         if (ecoQoSOn) {
-            if (PulseEnforceV6(tp.processHandle.get(), pid, true)) {
+            if (PulseEnforce(tp.processHandle.get(), pid, true)) {
                 tp.prioEnforceFailTime = 0;   // cleared: a priority change may enforce again at once
             }
             tp.ecoQosCached = false;  // Invalidate cache after enforcement
@@ -1924,7 +1924,7 @@ void EngineCore::CheckOnThreadEvent(TrackedProcess& tp, DWORD pid, ULONGLONG now
 bool EngineCore::HandleStableViolation(TrackedProcess& tp, DWORD pid, ULONGLONG now, const wchar_t* via,
                                        std::vector<HANDLE>& timersToDelete,
                                        std::vector<DeferredVerifyContext*>& ctxToDelete) {
-    const bool cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
+    const bool cleared = PulseEnforce(tp.processHandle.get(), pid, true);
     if (cleared) tp.prioEnforceFailTime = 0;   // a priority change may enforce again at once
     tp.ecoQosCached = false;  // Invalidate cache after enforcement
     tp.violationCount++;
@@ -1983,7 +1983,7 @@ bool EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLON
             }
             tp.violationCount++;
             totalViolations_.fetch_add(1);
-            cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
+            cleared = PulseEnforce(tp.processHandle.get(), pid, true);
             tp.ecoQosCached = false;
             tp.phase = engine_logic::NextPhaseOnViolation(tp.violationCount, policy_);
             CancelProcessTimers(tp, timersToDelete, ctxToDelete);
@@ -2008,7 +2008,7 @@ bool EngineCore::EnforceOnPriorityChange(TrackedProcess& tp, DWORD pid, ULONGLON
             _snwprintf_s(logBuf, _TRUNCATE, L"[ETW_BOOST] %s (PID:%lu) %s EcoQoS=ON",
                        tp.name.c_str(), pid, via);
             LOG_DEBUG(logBuf);
-            cleared = PulseEnforceV6(tp.processHandle.get(), pid, true);
+            cleared = PulseEnforce(tp.processHandle.get(), pid, true);
             tp.ecoQosCached = false;
             tp.lastViolationTime = now;
             break;
@@ -2814,9 +2814,9 @@ void EngineCore::PerformPeriodicMaintenance(ULONGLONG now) {
     PERF_ONLY(perf::Periodic(now, processMonitor_.GetLostEventCount());)
 }
 
-// === v6.0 Enhanced Pulse Enforcement with NtSetInformationProcess ===
+// === Pulse Enforcement with NtSetInformationProcess ===
 
-bool EngineCore::PulseEnforceV6(HANDLE hProcess, DWORD pid, bool isIntensive) {
+bool EngineCore::PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive) {
     // Multi-layer defense strategy:
     // Layer 1: Registry policy (configured targets only, not their children - handled in ApplyOptimization)
     // Layer 2: NtSetInformationProcess (low-level, more resistant to OS override) - Win11 only
@@ -3024,42 +3024,10 @@ bool EngineCore::ApplyRegistryPolicy(const std::wstring& exePath, const std::wst
     return success;
 }
 
-// === Stateless Pulse Enforcement (fallback) ===
-
-bool EngineCore::PulseEnforce(HANDLE hProcess, DWORD pid, bool isIntensive) {
-    // Zero-Trust: Never check current state - always force desired state
-
-    // Step 1: Exit background mode (unconditional)
-    SetPriorityClass(hProcess, PROCESS_MODE_BACKGROUND_END);
-
-    // Step 2: Force EcoQoS OFF (no Get, only Set). The error code is taken right after the
-    // call, before Steps 3-4 overwrite the last error.
-    const ThrottleResult eco = SetProcessThrottleOff(hProcess,
-        UNLEAF_THROTTLE_EXECUTION_SPEED | UNLEAF_THROTTLE_IGNORE_TIMER);
-
-    // Step 3: Set HIGH priority (unconditional - critical for OS resistance)
-    // Even if SetProcessInformation fails (e.g. Chrome sandbox),
-    // setting HIGH_PRIORITY_CLASS prevents OS from reapplying EcoQoS
-    SetPriorityClass(hProcess, UNLEAF_TARGET_PRIORITY);
-
-    // Step 4: Thread throttling (INTENSIVE phase only - more expensive operation)
-    if (isIntensive) {
-        DisableThreadThrottling(pid, false);
-    }
-
-    // Handle errors after priority has been set
-    if (!eco.ok) {
-        HandleEnforceError(hProcess, pid, eco.error);
-        return false;
-    }
-
-    return true;
-}
-
 // Thread-level throttling off and priority boost for the threads of `pid` (A5). The threads come from
 // the process's own list (NtGetNextThread), not from a PC-wide snapshot, which cost ~30 ms per call
-// with ~6,000 threads on the PC; the snapshot is kept as the fallback. Every caller (PulseEnforceV6,
-// PulseEnforce) holds a handle to the process, so its pid cannot be reused meanwhile.
+// with ~6,000 threads on the PC; the snapshot is kept as the fallback. The caller (PulseEnforce) holds
+// a handle to the process, so its pid cannot be reused meanwhile.
 int EngineCore::DisableThreadThrottling(DWORD pid, bool aggressive) {
     const ThreadWalkResult r = DisableThreadThrottlingForProcess(pid, aggressive);
     if (r.method == ThreadWalkMethod::Toolhelp) {
@@ -3659,7 +3627,7 @@ bool EngineCore::ApplyOptimizationWithHandle(DWORD pid, const std::wstring& name
     }
     PERF_ONLY(perf::Mark(perf::kRegistry);)
 
-    bool success = PulseEnforceV6(scopedHandle.get(), pid, true);
+    bool success = PulseEnforce(scopedHandle.get(), pid, true);
     PERF_ONLY(perf::Mark(perf::kEnforce);)
 
     // Log the optimization with path
