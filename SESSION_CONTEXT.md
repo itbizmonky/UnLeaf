@@ -60,7 +60,7 @@
 | 改修の合間の修正 (2026-11-30) | `25b3683`: 名前やパスを固定長のバッファに書くログ出力 (`swprintf_s`) が、長い名前やパスで Service を強制終了させていた (`0xC0000409`)。`_snwprintf_s(_TRUNCATE)` に統一し、統計の PERSISTENT の一覧は `engine_logic::FormatPersistentList` で長さを抑えて作る。`975aa08`: 置き換えたファイルの DACL から、Windows のバージョンによって自動継承のフラグが落ちていた (① 以降、main の CI がこのテストで失敗していた)。保護のない DACL は明示的な ACE だけを名前で付けて OS に継承を計算させ、元と一致した場合だけ使う。一致しなければ元の ACE をそのまま書く。どちらも Gate1・Gate2 を 2 往復ずつで PASS。CI は `975aa08` で成功に戻った |
 | ビルド (Service / Manager / Tests) | ✅ 警告ゼロ Release (2026-12-07、B8 の公開分と非公開の Manager。トレースの構成 `UNLEAF_PERF_TRACE=ON` もビルド可) |
 | ユニットテスト | ✅ 694 件中 失敗 0 (SKIP 24 件は管理者が要るもの。管理者の権限でも別に実行し、すべて成功) (2026-12-07、B8。内部の構成で、Manager のテストを含む)。その前は 658 件中 失敗 0 (2026-12-07、C7) |
-| 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ Service と Manager は B8 の版 (2026-12-08 の実機の総合確認で動作中。控えは配備フォルダーの `*.bak-b8`)。その前は C7 の版 (`*.bak-c7`) |
+| 実機配備 (`C:\tools\自作アプリ\UnLeaf`) | ✅ Manager は公開中の v2.0.0 の ZIP と同じ (SHA-256 が一致、2026-12-12 10:26 のビルド)。Service は 2026-12-11 19:02 のビルドで、ZIP の Service とは別のビルド (動作の確認は 2026-12-08 の実機の総合確認、B8 の版で行った)。古い版の控えは `old\*.bak-b8` だけ (`*.bak-c7` は削除済み、2026-12-12) |
 | 配布ページ / 導線 | ✅ neomusha.com の配布ページ (`https://www.neomusha.com/posts/unleaf/`) は v1.1.9 反映済み (neomusha-blog `a1f72d6` / `febc107`)。2026-11-26 に GitHub の Website 欄を同 URL に設定し、README.md / README_EN.md 冒頭にリンクを追加 (`b509ff3`)。neomusha.com 運用セッションからの依頼 (被リンク確保が目的) で対応済み・報告済み |
 | Incident #2/#3 + 2026-08〜09 クラッシュ | ✅ 根本原因確定・v1.1.8 で修正リリース済み (`InitialScan` の親 PID 循環 → 無限再帰)。循環が実機で再発していないため、実機での実証は未了。詳細は §8 |
 | ETW 停止 (`DEGRADED_ETW`) — 孤児 ETW セッション | ✅ 根本原因確定・v1.1.8 で恒久対策リリース済み (`CleanupOrphanedSessions`)。次に孤児が発生した際の実機での自動解消は未確認。詳細は §8 |
