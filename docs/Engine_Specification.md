@@ -55,9 +55,9 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 |------|-------------|
 | OS がバックグラウンドプロセスに EcoQoS を自動適用する | ETW イベント駆動でリアルタイム検知・即時解除 |
 | スレッド生成時に EcoQoS が再適用される | ETW Thread Start イベントで即座に再解除 |
-| SetProcessInformation だけでは OS に上書きされる | 5層防御 (NT API + Win32 API + Priority + Thread + Registry) |
+| SetProcessInformation だけでは OS に上書きされる | 5 層の解除 (バックグラウンドモード解除 + NT API または Win32 API + 優先度 + スレッド単位。対象にはレジストリのポリシーも §6.1) |
 | 監視ポーリングによる CPU 負荷 | イベント駆動アーキテクチャで待機時 CPU 使用率 ≈ 0% |
-| プロセス起動検知の遅延 | ETW コールバックにより ~1ms で検知 |
+| プロセス起動検知の遅延 | 低遅延の ETW セッションで、起動の通知が中央値 約 20〜30ms で届く (§7.1) |
 
 ### 1.3 動作環境
 
@@ -216,7 +216,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
 
   ┌─────────────────────┐
   │ ETW: Process Start  │   Microsoft-Windows-Kernel-Process
-  │ (Event ID: 1)       │   ~1ms で検知
+  │ (Event ID: 1)       │   通知は中央値 約 20〜30ms (§7.1)
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
@@ -228,10 +228,11 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
              ▼ (EngineControlLoop で非同期処理)
   ┌─────────────────────┐
   │ ApplyOptimization() │   1. OpenProcess (0x1200)
-  │                     │   2. Registry Policy 適用 (初回のみ)
+  │                     │   2. Registry Policy 適用 (設定した対象のみ。子は除く)
   │                     │   3. PulseEnforce (5層防御)
-  │                     │   4. RegisterWaitForSingleObject
-  │                     │   5. TrackedProcess 登録
+  │                     │   4. TrackedProcess 作成
+  │                     │   5. RegisterWaitForSingleObject (SYNCHRONIZE の別ハンドル)
+  │                     │   6. 追跡の表に登録 (上限のとき追い出し。§4)
   └──────────┬──────────┘
              ▼
   ┌─────────────────────┐
@@ -380,8 +381,8 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
                                                                   └─────────┘
 ```
 
-- **Initialize()**: 設定読み込み、ハンドル生成、NT API 解決、Windows バージョン検出
-- **Start()**: ETW 開始、初期スキャン、Safety Net タイマー設定、EngineControlThread 起動
+- **Initialize()**: 設定読み込み、ハンドル生成、NT API 解決、Windows バージョン検出、RegistryPolicyManager の初期化
+- **Start()**: スレッド単位の EcoQoS を読めるかの確認 (`CanQueryThreadThrottling`)、ETW 開始 (失敗なら DEGRADED_ETW)、設定の対象のレジストリポリシーの先行適用 (`ApplyProactivePolicies`)、初期スキャン、Safety Net タイマー設定、EngineControlThread 起動
 - **Stop()**: 8 ステップの順序付きシャットダウン (§12.8 参照)
 
 EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance()` でアクセスする。
@@ -403,7 +404,9 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │  };
   │
   │  while (!stopRequested_) {
-  │    DWORD result = WaitForMultipleObjects(5, handles, FALSE, INFINITE)
+  │    // 優先度の低下の確かめ直しがあるときだけ、待ち時間を付ける (§5.2)。なければ INFINITE
+  │    waitMs = PriorityRecheckWaitMs(...)
+  │    DWORD result = WaitForMultipleObjects(5, handles, FALSE, waitMs)
   │    │
   │    ├── WAIT_STOP (0)          → break (ループ終了)
   │    ├── WAIT_CONFIG_CHANGE (1) → configChangePending_ = true
@@ -411,7 +414,11 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │    ├── WAIT_SAFETY_NET (2)    → HandleSafetyNetCheck()
   │    ├── WAIT_ENFORCEMENT (3)   → ProcessEnforcementQueue()
   │    │                            hWakeupEvent_ が立っていれば ProcessPendingRemovals() も (0 待ち)
-  │    └── WAIT_PROCESS_EXIT (4)  → ProcessPendingRemovals()
+  │    ├── WAIT_PROCESS_EXIT (4)  → ProcessPendingRemovals()
+  │    └── WAIT_TIMEOUT           → (確かめ直しの回りが来た。次の行で処理)
+  │
+  │    // どの起床でも: 優先度の低下の確かめ直し (§5.2)
+  │    ProcessPriorityRechecks()
   │
   │    // Debounced config reload
   │    if (configChangePending_ && debounce elapsed)
@@ -422,7 +429,7 @@ EngineCore は **Singleton** パターンで実装され、`EngineCore::Instance
   │  }
 ```
 
-WaitForMultipleObjects は `INFINITE` タイムアウトで呼ばれる。CPU を消費するポーリングは一切行わない。待機中のスレッドは OS スケジューラによって休眠状態となる。
+WaitForMultipleObjects のタイムアウトは、優先度の低下の確かめ直しの一覧が空のときは `INFINITE` で、待機中のスレッドは OS スケジューラによって休眠状態となる (CPU を消費するポーリングは行わない)。一覧に項目があるときだけ、次の回り (200ms 後) までの時間で呼ばれる (`engine_logic::PriorityRecheckWaitMs`。期限は最後の低下から 1.2 秒なので、終われば INFINITE に戻る)。専用のタイマーやハンドルは使わない。
 
 ### 4.3 キュー設計
 
@@ -504,13 +511,12 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 | 消費者 | EngineControlThread (`ProcessPendingRemovals`、最大 256 件/tick) |
 | 通知 | `hWakeupEvent_` (Auto-Reset Event) |
 | 上限 | `MAX_PENDING_REMOVALS` = 4,096 |
-| 上限制御 | `pendingQueueSize_` CAS ベース上限ガード (MAX=512)。超過時は `pendingOverflowFlag_` をセットしノードを delete |
-| overflow 回復 | `pendingOverflowFlag_` → `HandleSafetyNetCheck` が `ConsumePendingOverflowFlag()` を検出し即座に VerifyAndRepair を発火 (≤10 秒) |
-| DrainPendingRemovals | RAII NodeGuard でスコープ末尾に `fetch_sub + delete` を不可分保証。re-enqueue ループ廃止 (線形増加の主因を排除) |
 
 `OnProcessExit` は `RegisterWaitForSingleObject` のコールバックとして OS スレッドプール上で呼ばれる。直接 `RemoveTrackedProcess()` を呼ぶとロック競合が発生するため、PID をキューに入れて EngineControlThread に処理を委譲する。
 `ProcessPendingRemovals()` は最大 `MAX_DRAIN_PER_TICK` (256) 件/tick でドレインし、残留時は `hWakeupEvent_` を再シグナルして次 tick に継続する。backlog > 8,192 で `LOG_ALERT` を出力する。
 終了と追い出しは同じキューを通る。終了したプロセスだけを、削除と同じ `trackedCs_` の保持の中で終了した親の記録 (`exitedParents_`) に残す (§4.3.1。v2.0.0)。
+
+**別のキューとの区別**: `RegistryPolicyManager` にも「保留の削除」のキューがあるが、上の `pendingRemovalPids_` とは別物である (レジストリのポリシーの削除を後回しにする、lock-free の Treiber stack。`EnqueuePendingRemoval`・`DrainPendingRemovals`)。上限は `MAX_PENDING_QUEUE_SIZE` (512。CAS で件数を見張り、超えたら要求を捨てて `pendingOverflowFlag_` を立てる)。Safety Net が `ConsumePendingOverflowFlag()` でそれを見つけたら、`VerifyAndRepair()` をすぐ行う (最長 10 秒)。`DrainPendingRemovals` は取り出した全ノードを RAII (`NodeGuard`) で件数を減らして削除するが、削除の処理をするのは 1 回に 128 件まで (超えた分は処理せずに捨てる)。処理を入れ直さない。捨てた分や失敗した分は、30 分周期の `VerifyAndRepair` が拾う。
 
 ### 4.4 タイミング定数
 
@@ -696,7 +702,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 
 PulseEnforce は「ゼロトラスト」原則に基づく。現在の EcoQoS 状態を前提とせず、常に OFF を強制する。
 
-> **Note**: コード内コメントでは「Layer 1 = レジストリポリシー」と記載されているが、レジストリポリシーは `ApplyOptimization()` で初回のみ適用されるため、PulseEnforce 関数内の処理は Step 1-5 として記載する。
+> **Note**: コード内コメントでは「Layer 1 = レジストリポリシー」と記載されているが、レジストリポリシーは `ApplyOptimizationWithHandle()` で、設定した対象に追跡の始めに適用する (子には適用しない。§10.5) ため、PulseEnforce 関数内の処理は Step 1-5 として記載する。
 
 ```
 図4: EcoQoS 解除 5層防御フロー
@@ -826,7 +832,7 @@ CanQueryThreadThrottling()
 | NtSetInformationProcess | 使用 (Layer 2) | 不使用 |
 | IGNORE_TIMER フラグ (0x4) | ControlMask に含む | 含まない (エラー回避) |
 | SetProcessInformation | フォールバック (Layer 3) | プライマリ |
-| NtQueryInformationProcess | IsEcoQoSEnabled で優先使用 | フォールバックのみ |
+| NtQueryInformationProcess | IsEcoQoSEnabled で優先使用 (取れなければ GetProcessInformation) | 同じ (OS では分けない。`NtSetInformationProcess` が解決できたときだけ) |
 
 バージョン検出は `Initialize()` 時に `RtlGetVersion` で行う。`winVersion_.isWindows11OrLater` で Build 22000 以上を判定する。
 
@@ -1168,6 +1174,19 @@ LogEnabled=1
 ; Crash minidump writer: 1=enabled, 0=disabled (default)
 CrashDump=0
 
+[Manager]
+; Manager だけが使う (ウィンドウの位置・ログの列の順・言語・配色)。保存したものだけが書かれる
+WindowX=100
+WindowY=100
+WindowWidth=900
+WindowHeight=600
+Maximized=0
+LogColumnOrder0=0
+LogColumnOrder1=1
+LogColumnOrder2=2
+Language=ja
+Theme=standard
+
 [Targets]
 chrome.exe=1
 firefox.exe=1
@@ -1181,10 +1200,14 @@ game.exe=0
 | `[Logging]` | `LogLevel` | ERROR / ALERT / INFO / DEBUG | ログ出力レベル |
 | `[Logging]` | `LogEnabled` | 0 / 1 | ログ出力の有効/無効 |
 | `[Logging]` | `CrashDump` | 0 / 1 | 未処理例外発生時の MiniDump 書き出し (既定=0、無効)。有効化すると `<install dir>\crash\UnLeaf_Service_YYYYMMDD_HHMMSS.sss.dmp` に出力 (§11.6 参照) |
+| `[Manager]` | `WindowX`・`WindowY`・`WindowWidth`・`WindowHeight`・`Maximized` | 整数 / 0 / 1 | Manager のウィンドウの位置・大きさ・最大化。Service は読み飛ばす |
+| `[Manager]` | `LogColumnOrder0`〜`2` | 整数 | ライブログの列の並び |
+| `[Manager]` | `Language` | `ja` / `en` | Manager の表示言語 (なければ OS のロケール) |
+| `[Manager]` | `Theme` | `standard` / `windows` | Manager の配色 (なければ standard) |
 | `[Targets]` | `<process_name>` | 0 / 1 | ターゲットプロセス (0=無効, 1=有効) |
 
 - BOM 付き UTF-8 に対応 (先頭 3 バイトの自動ストリップ)
-- 不明なセクションは警告ログ出力後にスキップ
+- 不明なセクションは警告ログ出力後にスキップ (`[Logging]`・`[Manager]`・`[Targets]` が既知)
 - 不正な対象 (`IsValidTargetEntry()` 不合格。名前とパスの規則は §17.3) はスキップ。キーが UTF-8 として正しくない対象 (Shift_JIS のパスなど) は、置換文字に変えて適用せず、スキップする
 - クリティカルプロセス名は `IsCriticalProcess()` でブロック
 - ファイルサイズ上限: 1 MB (超えた場合は読めないファイルとして扱う。§9.6.3)
@@ -1679,7 +1702,7 @@ Move 失敗時は `CREATE_ALWAYS` を使用しない。`fileHandle_` を `INVALI
 
 #### Manager のログ収束 (CheckStaleHandle)
 
-Manager プロセスは 100 write ごとに `CheckStaleHandle()` を呼び出す。`GetFileInformationByHandle` で現在のハンドルと `logPath_` のファイル ID (ボリュームシリアル + インデックス) を比較し、不一致 (Service がローテーションして rename した状態) を検知すると `CloseHandle` + `OPEN_ALWAYS` で新しい `UnLeaf.log` に収束する。
+Manager プロセス (ローテーションを行わない側) は、Service がローテーションの直後に立てるイベント `Global\UnLeafLogRotated` を見たときはすぐに、見なかったとしても 100 write ごとに (控え。イベントの取りこぼしに備える)、`CheckStaleHandle()` を呼び出す。`GetFileInformationByHandle` で現在のハンドルと `logPath_` のファイル ID (ボリュームシリアル + インデックス) を比較し、不一致 (Service がローテーションして rename した状態) を検知すると `CloseHandle` + `OPEN_ALWAYS` で新しい `UnLeaf.log` に収束する。
 
 ### 11.3 動的制御
 
@@ -1813,7 +1836,7 @@ Initialize(baseDir)
   ├── 5. ログレベル・有効/無効設定の反映
   ├── 6. RefreshTargetSet() (ターゲット名セット構築)
   ├── 7. timerQueue_ = CreateTimerQueue()
-  ├── 8. configChangeHandle_ = FindFirstChangeNotificationW(baseDir, LAST_WRITE | FILE_NAME)
+  ├── 8. configChangeHandle_ = FindFirstChangeNotificationW(baseDir, LAST_WRITE | FILE_NAME | SECURITY)
   │      (失敗しても続行。ALERT を出し、待機配列では configPlaceholderEvent_ で代替)
   ├── 9. safetyNetTimer_ = CreateWaitableTimerW(Auto-Reset)
   ├── 10. enforcementRequestEvent_ = CreateEventW(Auto-Reset)
@@ -1834,7 +1857,8 @@ Start()
   ├── 1. running_ = true, stopRequested_ = false
   ├── 2. カウンタ初期化 (totalViolations_, 各時刻, startTime_)
   ├── 3. ResetEvent(stopEvent_)
-  ├── 4. processMonitor_.Start(processCallback, threadCallback)
+  ├── 3a. スレッド単位の EcoQoS を読めるかの確認 (CanQueryThreadThrottling)。確かめ直しの状態の初期化
+  ├── 4. processMonitor_.Start(processCallback, threadCallback, priorityCallback)
   │      内部で孤児 ETW セッションの掃除を実施 (§12.11)
   │      成功 → NORMAL モード
   │      失敗 → DEGRADED_ETW モード
@@ -1941,6 +1965,7 @@ ApplyOptimization(pid, name, isChild, parentPid)
   ├── TrackedProcess 構造体の構築
   │   ├── phase = AGGRESSIVE
   │   ├── violationCount = 0
+  │   ├── firstTrackingVerify = 低遅延の ETW のときだけ true (最初の遅延検証を 6 段階にする。§5.2)
   │   ├── processHandle = ScopedHandle(hProcess)
   │   ├── lineage = ExtendLineage(ancestors, {名前, resolvedPath}) (系譜。§9.4。以後は、Safety Net が
   │   │   パスを解決したときに本人の (名前, パス) を足した集合へ差し替えるだけ)
@@ -1954,8 +1979,8 @@ ApplyOptimization(pid, name, isChild, parentPid)
   │       失敗 → ハンドル無効化で検知 (Safety Net でカバー)
   │
   ├── trackedProcesses_ 上限チェック (MAX_TRACKED_PROCESSES = 2,000)
-  │   ├── size >= MAX+32 (forceEvict): SelectEvictionCandidates() で全超過分を一括選出
-  │   └── evictionCounter & 0xF == 0 (定期): SelectEvictionCandidate() で1件選出
+  │   └── size >= MAX (挿入のたび): SelectEvictionCandidates() で超過分 (+1。1 回に最大 16 件) を選出
+  │       (優先 1: ハンドルが無効なもの、優先 2: 最も古い phaseStartTime)
   │       退避候補 → trackedCs_ 解放後に pendingRemovalPids_ へ push
   │       (trackedCs_ 保持中は erase 禁止 — RemoveTrackedProcess() に全委任)
   │
@@ -2032,6 +2057,10 @@ HandleSafetyNetCheck()
   │   └── STABLE フェーズのプロセス PID を収集
   │       (AGGRESSIVE は遅延検証中、PERSISTENT はタイマー稼働中なのでスキップ)
   │
+  ├── レジストリのポリシーの確認 (追跡中のプロセスがなくても行う。設定から外した対象の解除の再試行も兼ねる)
+  │   ├── ConsumePendingOverflowFlag() → 立っていれば VerifyAndRepair() をすぐ実行 (§4.3.2 の末尾)
+  │   └── 30 分ごと: VerifyAndRepair()  (verifyRunning_ で重ならない)
+  │
   ├── RescueThreadThrottling()  (スレッド単位の救済。§5.2)
   │   ├── スレッドの状態を読めない環境 → 何もしない
   │   └── CSLockGuard(trackedCs_)
@@ -2074,6 +2103,16 @@ HandleSafetyNetCheck()
               ├── violationCount++
               ├── violationCount < 3 → AGGRESSIVE
               └── violationCount >= 3 → PERSISTENT
+
+  └── 取りこぼした対象の走査 (§9.14-E。上の return で終わらなかったときだけ。追跡中のプロセスがなければ動かない)
+      ├── 動かす条件: CRITICAL の要求を捨てた数が前回から変わった (ETW の取りこぼしの疑い)、または
+      │   前回の走査から 30 秒 (`SAFETY_SCAN_BACKSTOP_MS`。ETW が黙って落とす場合の控え)
+      └── ScanRunningProcessesForMissedTargets(MAX_SAFETY_SCAN_PER_TICK = 64)
+          ├── プロセスの一覧 (§12.10) を PID の順に、前回の続き (`lastScannedPid_`) から 64 件ずつ見る
+          │   (終わりまで見たら次は先頭から。追跡済みも 64 件の数に入る)
+          └── 追跡していない各プロセスを TryApplyIfMissedTarget(pid, 名前, 親の PID)
+              名前の対象、またはパス指定の対象のファイル名なら ApplyOptimizationFromScan
+              (取り込んだ数は safetyRecoveredCount_)
 ```
 
 **重要**: Safety Net は `HandleSafetyNetCheck()` から直接 `ProcessEnforcementQueue()` を呼ぶため、`pidsToCheck` か `policyRetries` があれば、キューを経由した後すぐに処理される。WFMO の次回 wakeup を待つ必要がない。どちらもなく上の `return` で終わるとき (AGGRESSIVE の対象だけが残るときなど) は、その場ではキューを処理せず、`RecoverLostDeferredRequests()` が積み直したときの `enforcementRequestEvent_` による次の起床で、制御ループがキューの処理を始める。どちらの場合も、積み直した要求は CRITICAL のキューの末尾に入るので、個々の要求がいつ処理されるかは、キューの順序と 1 回に取り出す件数の上限で決まる (§4.3)。
@@ -2279,6 +2318,8 @@ DispatchEnforcementRequest(ETW_PRIORITY_CHANGE) [EngineControlLoop 上で実行�
 ```
 PerformPeriodicMaintenance(now)
   │
+  ├── 期限切れの終了した親の記録を外す (`exitedParents_.Prune`。ハンドルは trackedCs_ の外で閉じる。§4.3.1)
+  │
   ├── ETW ヘルスチェック (30s ごと)
   │   ├── operationMode_ == NORMAL && etwState_ != VERIFYING_RECOVERY
   │   │   && !processMonitor_.IsHealthy()
@@ -2299,6 +2340,9 @@ PerformPeriodicMaintenance(now)
   │   │                              LastStartStatus() == ERROR_ACCESS_DENIED)
   │   └── 真 → LOG "Retrying from DEGRADED_ETW" → RestartETW()
   │           (モードは DEGRADED_ETW のまま。受信の確認で NORMAL)
+  │
+  ├── 周期の全スキャン (NORMAL モードのとき 20s ごと。`PERIODIC_FULL_SCAN_INTERVAL`)
+  │   └── InitialScan()  (ETW が落としたり止まったりしている間に起動した対象を、最長 20 秒で拾う。§12.10)
   │
   ├── DEGRADED_ETW フォールバックスキャン (20s ごと)
   │   └── InitialScanForDegradedMode()
@@ -2457,7 +2501,7 @@ CleanupOrphanedSessions(selfSessionName)
 | 権限要件 | `QueryAllTracesW` / `ControlTraceW` は管理者または LocalSystem 権限が必要。`UnLeaf_Service.exe` は常に LocalSystem で動作するため本番では機能する。権限が無い場合 (`RunAsConsole` を一般ユーザーで実行時等) は `QueryAllTracesW` が 0 件を返すだけで失敗にならず、処理全体が no-op に縮退する (`--debug` 起動での実機確認済み: 既存の `StartTraceW failed (status=5)` 以外に新たな失敗は発生しない) |
 | 安全性 | 停止対象は名前が `UnLeafProcessMonitor_` で始まり自分自身と異なるセッションのみ。プロセスやハンドルは操作しない。ラボ検証 (2026-09-27、管理者権限): `UnLeafProcessMonitor_LABTEST_A`/`_B` を作成 → `A` を自分自身として cleanup 実行 → `B` のみ停止・`A` と実機の `UnLeafProcessMonitor_<実PID>` は無変更を確認 |
 | ログ | 1 件以上停止した場合のみ `LOG_INFO(L"[ETW] Cleaned up N orphaned session(s) from a previous instance")`。0 件時は無出力 (毎起動時のログ増加を避けるため) |
-| 検証 | Release ビルド警告ゼロ・151/151 PASS。実機では 2026-09-27 に手動 (`logman stop` + `Restart-Service`) で同一事象の解消を確認済みだが、本関数による自動解消の実機確認はまだ (次回、孤児が発生する状況で確認予定) |
+| 検証 | 導入時 (2026-09-27) は Release ビルド警告ゼロ・151/151 PASS (今は全テストが `tests/` にある)。実機では 2026-09-27 に手動 (`logman stop` + `Restart-Service`) で同一事象の解消を確認済みだが、本関数による自動解消の実機確認はまだ (次回、孤児が発生する状況で確認予定) |
 
 ---
 
@@ -2561,6 +2605,12 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `CheckEtwReception` | `EtwReception(const EtwReceptionInput&, uint64_t, uint64_t) noexcept` | 低遅延のセッションの受信の確認 (控え 2。§15.3) |
 | `UpdateEtwLostTrend` | `EtwLossStep(EtwLostTrend&, bool, const EtwSessionLoss&, uint32_t) noexcept` | リアルタイムのバッファの損失が続いているか (控え 4 の `FallBack`) と、イベントの取りこぼしの始まり・止まり (`LossBegan`・`LossEnded`。記録だけ)。`FallBack` が優先。§15.3 |
 | `IsTargetByPath` | `bool(const wstring&, const set<wstring>&, const set<wstring>&)` | フルパス一致 → ファイル名一致の順で対象を判定 |
+| `IsCurrentDeferredRequest` | `bool(bool hasContext, uint32_t contextSeq, uint32_t requestSeq) noexcept` | 遅延検証の要求が今のタイマーのものか (取り消し・作り直しで古くなった要求は、タイマーにもフェーズにも触れずに捨てる。§13.2) |
+| `DecideRegistryPolicy` | `RegistryPolicyDecision(lowerName, path, nameTargets, policyPaths)` | 検出したプロセスにレジストリのポリシーを書くか: `Apply`・`ApplyIfMissing`・`None` (§10.5) |
+| `BuildPolicyPaths` | `map<wstring, wstring>(const vector<RegisteredPath>&, resolveRealPath)` | レジストリに書くパス → exe 名の対応 (登録パスと、ファイル名が同じ実体のパス。§10.5) |
+| `FormatStatusJson` | `string(const string& version)` | `CMD_GET_STATUS` の応答 JSON の組み立て (§8、付録 B) |
+| `ShouldRetryEtwFromDegraded` | `bool(nowMs, baseMs, intervalMs, permanentFailure) noexcept` | DEGRADED_ETW から ETW をもう一度試すか (10 分ごと。アクセス拒否は試さない。§15.3) |
+| `DecideEtwRecoveryStep` | `EtwRecoveryStep(const EtwRecoveryInput&) noexcept` | 再起動の後の復帰の確認 (VERIFYING_RECOVERY) の次の動き (§15.3) |
 | `FormatPersistentList` | `wstring(const vector<pair<wstring, uint32_t>>&, size_t)` | 60 秒ごとの統計の PERSISTENT の一覧 (`PERSISTENT: name(pid), ...`)。結果は必ず最大の長さ以内 (呼び出し側は 511 文字)。後に項目が続く間は `...` の 3 文字を残して足すので、打ち切ったときは必ず `...` で終わる (最大の長さが接頭辞と `...` の 15 文字より小さい場合だけ、最大の長さで切り詰める)。DEBUG のログを出す設定のときだけ呼ぶ |
 | `ClassifyBasicListStatus` | `BasicListStatus(int32_t)` | 軽いプロセスの一覧の問い合わせの状態の意味 (成功・領域を広げる・この実行中は使えない・その回だけ戻る。§12.10) |
 | `ParseBasicProcessList` | `bool(const uint8_t*, size_t, vector<ListedProcess>&)` | 軽いプロセスの一覧の内容を確かめて取り出す (順番を保つ。合わなければ false で空。§12.10) |
@@ -2595,7 +2645,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `IsPriorityEnforceHeld` | `bool(uint64_t, uint64_t, uint64_t) noexcept` | 優先度の低下での強制を控えるか (前回の失敗から保留の時間の中。失敗がなければ偽。§5.2) |
 | `NextRescueBatch` | `vector<uint32_t>(const vector<uint32_t>&, uint32_t, size_t)` | 昇順の PID から、前回の最後の PID の次から指定の数を選ぶ (末尾で先頭に戻る。§12.6) |
 
-全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (120 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (2 テストケース) に分離されている。
+全関数は **Win32 API ゼロ** の純粋 C++ 実装であり、`tests/test_engine_logic.cpp` (209 テストケース) でカバーされている。`EnginePolicy` 構造体のテストは `tests/test_engine_policy.cpp` (3 テストケース) に分離されている。
 
 ---
 
@@ -2608,6 +2658,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `trackedCs_` | EngineCore | `trackedProcesses_`, `waitContexts_`, `errorLogSuppression_`。`targetGeneration_` (atomic) は、設定の読み込みがこの下で進め、コールバックがこの下で追跡中の親と組で読む (§4.3.1)。追跡中のプロセスの系譜 (`lineage`。不変の共有の集合) は、この下で写しを取る (`IsTrackedParent`・`GetTrackedPath`。§9.4) |
 | `queueCs_` | EngineCore | `criticalQueue_`, `nonCriticalQueue_`, `pendingStarts_` (`trackedCs_` と同時に持たない。§12.7)。`removedParents_` はロックなし (制御スレッドだけ) |
 | `pendingRemovalCs_` | EngineCore | `pendingRemovalPids_` |
+| `policySetCs_` | EngineCore | `policyCacheMap_` と LRU の一覧 (重複の適用を省く。§13.4) |
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
 | `handlerCs_` | IPCServer | `handlers_` |
 | `cs_` | UnLeafConfig | `targets_`, `configPath_`, `logLevel_` 等 |
@@ -2707,6 +2758,7 @@ HandleEnforceError(hProcess, pid, error)
   ├── エラーログ抑制チェック
   │   キー: (pid, error)
   │   errorLogSuppression_ map で 60s 以内の重複ログを抑制
+  │   (新しく入れるとき、件数が SUPPRESSION_MAX_SIZE の半分 (1,000) を超えたら古い順に外す。§13.4)
   │   → shouldLog = true/false
   │
   ├── プロセスが終了済み → processHandle.reset() → return
@@ -2724,7 +2776,7 @@ HandleEnforceError(hProcess, pid, error)
 
 ### 15.1.1 ReopenProcessHandle
 
-ハンドルが無効化された場合の自動回復メカニズム:
+ハンドルを開き直して、終了の待ちも登録し直す関数。**v1.1.5 から呼び出し元がない (使っていない)**。ハンドルを失った追跡中のプロセスは、強制の要求がすべて飛ばされるので、この関数は自動回復の経路ではない (§15.1)。将来使うときのために残してあり、呼ぶ前に `UnregisterWaitEx` と `waitProcessHandle` の順序を確かめること (コードのコメント)。手順:
 
 ```
 ReopenProcessHandle(pid)
@@ -3362,6 +3414,10 @@ IsValidTargetEntry(entry)  ← パス
 - 5 層の解除の関数の名前の末尾にあった「V6」を外し、`PulseEnforce()` にした。この番号は製品の版ではなく、公開前の開発中の設計の世代の番号で、改修のたびに上げると書き換えばかりが増えるため、番号を外した (§6)
 - 同じ名前と引数だった旧 `PulseEnforce()` (呼び出し元 0 件のデッドコード、旧 §6.1.1) を削除した
 - `RegistryPolicyManager` の見出しとコードのコメントにあった同じ世代の番号も外した (§10)
+
+**設計書をコードと読み合わせた (2026-12-12。動作の変更なし)**
+
+- 古くなっていた記述を直した。ログのガードは `RotationMutexGuard` (`rotating_` のフラグはない)、`pendingRemovalPids_` の表に混ざっていた `RegistryPolicyManager` の lock-free の保留キューを別に書いた、制御ループの待ち時間 (確かめ直しがあるときだけ有限)、Safety Net のレジストリの確認と取りこぼしの走査、周期の全スキャン、追い出しの規則 (挿入のたび、最大 16 件)、INI の `[Manager]` セクション、`ReopenProcessHandle` は呼び出し元がないこと、`engine_logic` の関数の一覧の欠け、ロックの一覧の `policySetCs_`、ETW の検知の遅れの記述 (約 1ms → 中央値 約 20〜30ms)
 
 **フォルダーの権限の読み取りと、判定の共用 (Engine・Manager)**
 
