@@ -118,6 +118,6 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### UnLeaf Manager UI
 **Dark Color**
-<img width="560" height="446" alt="2026-12-09-123759-dark" src="https://github.com/user-attachments/assets/2a3b7f91-69ff-46b4-92b6-a7b88ec0550d" />
+<img width="560" height="446" alt="UnLeaf Manager (dark)" src="https://pub-b819119e85ec4307b813cdad4c8af5a9.r2.dev/unleaf/unleaf_e8586dfc.png" />
 **Light Color**
-<img width="560" height="446" alt="2026-12-09-123759-light" src="https://github.com/user-attachments/assets/17cf1e7f-a837-4f99-8bdd-7686c1462327" />
+<img width="560" height="446" alt="UnLeaf Manager (light)" src="https://pub-b819119e85ec4307b813cdad4c8af5a9.r2.dev/unleaf/unleaf_1e6a3433.png" />
