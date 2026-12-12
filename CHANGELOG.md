@@ -48,6 +48,7 @@ Measured on the same PC, alternating with v1.1.9:
 - **Live log in plain sentences** in the selected language (Japanese or English), with an ON/OFF switch and a line with the number of removals each minute. Copy and Export still give the original log lines, and `UnLeaf.log` is unchanged. With `LogLevel=DEBUG` the lines are shown as written
 - Lines written by the Manager itself are no longer shown twice
 - **Help menu**: links to the illustrated how-to, the official download page and GitHub (opened in your browser without administrator rights), and an About dialog showing the Manager and Service versions (with a warning when they differ), the license and the official download sources
+- **Status wording**: the status band and its messages say what UnLeaf does ("Lifting Efficiency mode", "Efficiency mode is not lifted") instead of "Protected" / "Not protected"; Efficiency mode is the name Task Manager uses for EcoQoS
 - Starts faster (window visible in about 77 ms) and uses less CPU while idle (about 0.1%)
 - The color theme is saved in `UnLeaf.ini` (`[Manager]`), and the target order as the order of the lines in `[Targets]`
 - Registration and unregistration are based on the folder of the registered Service, and unregistration keeps the registration when the registry could not be fully restored
