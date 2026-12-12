@@ -175,7 +175,7 @@ ETW Kernel Event ──► ProcessMonitor ──► OnProcessStart() / OnThreadS
                                         EnqueueRequest()
                                               │
                                               ▼
-                               enforcementQueue_ + SetEvent()
+                               criticalQueue_ / nonCriticalQueue_ + SetEvent()
                                               │
                                               ▼
                                    EngineControlLoop (WFMO)
@@ -500,7 +500,7 @@ EngineCore は 2 つのスレッドセーフキューを持つ。
 |------|------|
 | 型 | `std::queue<DWORD>` |
 | 保護 | `pendingRemovalCs_` (CriticalSection) |
-| 生産者 | OS Thread Pool (`OnProcessExit`)、eviction パス (`TrackProcess`) |
+| 生産者 | OS Thread Pool (`OnProcessExit`)、eviction パス (`ApplyOptimizationWithHandle`) |
 | 消費者 | EngineControlThread (`ProcessPendingRemovals`、最大 256 件/tick) |
 | 通知 | `hWakeupEvent_` (Auto-Reset Event) |
 | 上限 | `MAX_PENDING_REMOVALS` = 4,096 |
@@ -964,15 +964,7 @@ ETW コールバックは C API であり、`this` ポインタを受け取れ�
 
 #### Zombie Session Cleanup
 
-`Start()` の `StartTraceW` 呼び出し前に、同名セッションが残留していないかを確認し、存在する場合は `ControlTrace(EVENT_TRACE_CONTROL_STOP)` で停止してから開始する。
-
-```cpp
-// セッション開始前のゾンビセッション除去
-TRACEHANDLE hExisting = 0;
-if (QueryTrace(&hExisting, sessionName) == ERROR_SUCCESS) {
-    ControlTrace(hExisting, sessionName, props, EVENT_TRACE_CONTROL_STOP);
-}
-```
+`Start()` は `StartTraceW` の前に `CleanupOrphanedSessions(sessionName_, sessionPrefix_)` を呼び、前のインスタンスが残した孤児セッション (自分と同じ接頭辞で、自分以外のもの) を `QueryAllTracesW` で見つけ、`ControlTraceW(0, name, props, EVENT_TRACE_CONTROL_STOP)` で止める。手順と安全性は §12.11。
 
 **目的**: 前回の異常終了やクラッシュで同名セッションが残存した場合、`StartTraceW` が `ERROR_ALREADY_EXISTS` を返して ETW が起動できなくなる問題を防止する。
 
@@ -1238,7 +1230,7 @@ configChangePending_ = HandleConfigChange()
   │     │
   │     ▼
   │   before = CopyTargetMatchSets() (照合の集合の写し。targetCs_)
-  │   RefreshTargetSet() (targetSet_ 更新)
+  │   RefreshTargetSet() (照合の集合 targetNameSet_・targetPathSet_ などを更新)
   │     │
   │     ▼
   │   ApplyProactivePolicies() (レジストリの設定と同期、policyPaths_ の作り直し。§10.5)
@@ -1681,9 +1673,9 @@ ApplyProactivePolicies() [Start (InitialScan の前) / HandleConfigChange 時]
 
 Move 失敗時は `CREATE_ALWAYS` を使用しない。`fileHandle_` を `INVALID_HANDLE_VALUE` のまま残し、次の `WriteMessage()` 呼び出しで `OPEN_ALWAYS` 再オープンすることでデータを保全する。
 
-#### RotationGuard (RAII)
+#### RotationMutexGuard (RAII)
 
-`rotating_` フラグを RAII で管理する内部クラス。コンストラクタで `true` にセット、デストラクタで `false` にリセットするため、いかなる return / 失敗経路でもフラグが確実に戻る。`Log()` 呼び出しはすべて mutex + RotationGuard スコープの外で実行されるため、`rotating_` への依存なしに再入安全性を保証する。
+ローテーションのプロセス間 mutex (`Global\UnLeafLogRotation`) を RAII で管理する内部クラス (`logger.cpp`)。コンストラクターで mutex を待って取得し (無期限の待ち。放棄された mutex も取得として扱う)、取得していればデストラクターで `ReleaseMutex` する。`Acquired()` と `Error()` で結果を読めるため、`CheckRotation()` のどの return / 失敗経路でも、手で `ReleaseMutex` を書かずに mutex が確実に戻る。
 
 #### Manager のログ収束 (CheckStaleHandle)
 
@@ -2446,7 +2438,7 @@ InitialScan()
 
 UnLeaf は単一インスタンスサービスで、ETW セッション名は `sessionName_ = "UnLeafProcessMonitor_" + GetCurrentProcessId()` (§プロセス監視、`process_monitor.h` の `kSessionNamePrefix`)。プロセスがクラッシュ・強制終了等で `Stop()` を経由せず終了すると、そのセッションは OS 上に残り続ける (高速スタートアップ有効時は「シャットダウン」でも消えず、完全な再起動でのみクリアされる)。残存セッションはリアルタイムコンシューマーが付かないまま内部バッファを使い切り、以後配信が止まる (`Kernel-EventTracing/Admin` イベント ID 1)。次に起動した新しいインスタンスのセッションはこれと無関係のはずだが、実機で「新セッション作成 → 数分後 `Cold-dead detected (count=0)` → 縮退 (`DEGRADED_ETW`, §9.18)」を確認し、孤児セッションを手動停止すると同一起動のまま数百ミリ秒後に配信が回復した (2026-09-27、詳細は SESSION_CONTEXT §8)。
 
-`Start()` は `StartTraceW` の前に `CleanupOrphanedSessions(sessionName_)` を呼び、次を行う:
+`Start()` は `StartTraceW` の前に `CleanupOrphanedSessions(sessionName_, sessionPrefix_)` を呼び、次を行う:
 
 ```
 CleanupOrphanedSessions(selfSessionName)
@@ -2554,7 +2546,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 
 | 関数 | シグネチャ概要 | 用途 |
 |------|--------------|------|
-| `IsTargetProcess` | `bool(const wstring&, const set<wstring>&)` | targetSet_ 検索 |
+| `IsTargetProcess` | `bool(const wstring&, const set<wstring>&)` | 名前の集合 (`targetNameSet_`) の検索 |
 | `IsCacheValid` | `bool(bool, uint64_t, uint64_t, uint64_t)` | EcoQoS マイクロキャッシュ有効性判定 |
 | `ShouldExitPersistent` | `bool(uint64_t, uint64_t)` | PERSISTENT → STABLE 遷移判定 (60s clean) |
 | `NextPhaseOnViolation` | `ProcessPhase(uint32_t, const EnginePolicy&) noexcept` | 違反後フェーズ決定 |
@@ -2619,7 +2611,7 @@ std::map<DWORD, std::shared_ptr<TrackedProcess>> trackedProcesses_;
 | `targetCs_` | EngineCore | `targetNameSet_`, `targetPathSet_`, `pathTargetFileNames_`, `pathTargetAliasNames_`, `pathTargetCount_`, `policyPaths_` |
 | `handlerCs_` | IPCServer | `handlers_` |
 | `cs_` | UnLeafConfig | `targets_`, `configPath_`, `logLevel_` 等 |
-| `cs_` | LightweightLogger | `fileHandle_`, `initialized_`, `rotationEnabled_`, `rotating_` 等 |
+| `cs_` | LightweightLogger | `fileHandle_`, `initialized_`, `rotationEnabled_` 等 |
 | `policyCs_` | RegistryPolicyManager | `policyMap_`, `ifeoMap_` (ZERO I/O) |
 | `manifestCs_` | RegistryPolicyManager | マニフェストファイル I/O |
 
