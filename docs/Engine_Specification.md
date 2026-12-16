@@ -1,7 +1,7 @@
 # UnLeaf Engine 開発者仕様書
 
 > **対象バージョン**: v2.0.0 (C++ Native)
-> **最終更新**: 2026-12-12
+> **最終更新**: 2026-12-16
 > **対象読者**: 本プロジェクトの保守・拡張を行う開発者
 > **CI**: GitHub Actions による自動ビルド・ユニットテスト検証を push / pull_request 毎に実施。
 
@@ -129,6 +129,9 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **engine_logic** | `src/engine/engine_logic.h/cpp` | 純粋 C++ 決定ロジック (Win32 依存なし)。IsTargetProcess / IsCacheValid / ShouldExitPersistent / NextPhaseOnViolation / DeferredVerifyDelayMs |
 | **EnginePolicy** | `src/engine/engine_policy.h` | エンジン動作パラメータ構造体。EngineCore が `policy_` メンバとして保持し、engine_logic 関数へ参照渡しする |
 | **ProcessMonitor** | `process_monitor.h/cpp` | ETW セッション管理。プロセス起動・スレッド生成イベントの受信。起動時に孤児セッションを自動掃除 (§12.11) |
+| **ProcessLister** | `process_list.h/cpp` | スキャンのためのプロセスの一覧 (ID・親 ID・名前)。軽い一覧 (`SystemBasicProcessInformation`) を使い、使えなければ Toolhelp。§12.10 |
+| **thread_throttle** | `thread_throttle.h/cpp` | 1 つのプロセスのスレッドごとの EcoQoS の解除と優先度の引き上げ (`DisableThreadThrottlingForProcess`)、スレッドの確認と解除 (`ClearThreadThrottlingIfOn` など)。§6.2.2 |
+| **process_throttle** | `src/common/process_throttle.h` | プロセスの EcoQoS の解除 (`SetProcessThrottleOff`)。失敗のエラーコードを呼び出しの直後に取る (§15.1 の判定に使う) |
 | **IPCServer** | `ipc_server.h/cpp` | Named Pipe サーバー。Manager との通信、認可処理 |
 | **pipe_io** | `pipe_io.h/cpp` | IPCServer のパイプの作成と、期限・停止つきの接続・読み込み・書き込みの待ち (打ち切りでは取り消しの完了を待つ)。§8.3 |
 | **UnLeafConfig** | `config.h/cpp` | INI 設定ファイルの読み書き、変更検知 |
@@ -139,6 +142,9 @@ UnLeaf は、Windows 11 の **EcoQoS (Efficiency Mode)** がユーザー指定�
 | **ScopedHandle 群** | `scoped_handle.h` | RAII ハンドル管理 |
 | **Security** | `security.h` | Named Pipe DACL、トークン検証 |
 | **Types** | `types.h` | 共通型定義、定数、バリデーション関数 |
+| **win_string_utils** | `win_string_utils.h/cpp` | UTF-8 ↔ ワイド文字列の変換。§8.5 |
+| **Service のエントリーポイント** | `main.cpp`・`service_main.h/cpp` | `wmain`: 引数に `debug` (`-debug`・`--debug`・`/debug` も) があれば `RunAsConsole()`、なければ `RunAsService()` (SCM へのディスパッチ。失敗したら使い方を表示して終わる)。`ServiceMain` クラスが `ServiceMainFunc` (SCM から) とサービスの制御ハンドラーを持つ。登録・削除は Manager か `sc` で行う (Service 自身は登録しない) |
+| **perf_trace** | `perf_trace.h` | 測定用のトレース (`UNLEAF_PERF_TRACE`。既定 OFF で、通常のビルドには何も入らない)。§11.7 |
 
 ### 2.3 スレッドモデル
 
@@ -3106,6 +3112,7 @@ IsValidTargetEntry(entry)  ← パス
 | `ECOQOS_CACHE_DURATION` | 100 | EcoQoS マイクロキャッシュ TTL |
 | `LIVENESS_CHECK_INTERVAL` | 60,000 | ゾンビプロセス検出間隔 |
 | `DIAG_LOG_INTERVAL_MS` | 30,000 (Debug) / 120,000 (Release) | [DIAG] ダンプ間隔 |
+| `CALLBACK_LATENCY_WARN_US` | 1,000 | `OnProcessExit` のコールバックがこれ (µs) を超えたら警告のログ |
 | `SUPPRESSION_CLEANUP_INTERVAL` | 60,000 | errorLogSuppression_ TTL クリーンアップ間隔 |
 | `SUPPRESSION_TTL` | 300,000 | エラーログ抑制エントリの生存時間 (5 分) |
 | `MEM_LOG_INTERVAL_SHORT` | 10,000 | [MEM] ログ間隔 (起動後 30 分以内) |
@@ -3160,6 +3167,7 @@ IsValidTargetEntry(entry)  ← パス
 | `STARVATION_MS` | 60,000 | イベント枯渇と判定する無イベント経過時間 (ms) |
 | `LOST_EVENT_THRESHOLD` | 10 | チェック間の lost event デルタ閾値 (超過で unhealthy) |
 | `TRACE_CHECK_CACHE_MS` | 1,000 | IsTraceSessionAliveLocked() の結果キャッシュ期間 (ms) |
+| `PROPERTIES_BUFFER_SIZE` | `sizeof(EVENT_TRACE_PROPERTIES)` + 256 文字 × 2 | `StartTraceW` などに渡すセッションのプロパティの領域 (セッション名とログファイル名の分) |
 
 セッションの設定 (`kLowLatencySettings`・`kLegacySettings`) の値は §7.1。
 
@@ -3170,6 +3178,10 @@ IsValidTargetEntry(entry)  ← パス
 | `REG_POWER_THROTTLING_PATH` | `SYSTEM\CurrentControlSet\Control\Power\PowerThrottling` |
 | `REG_IFEO_PATH` | `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options` |
 | `IFEO_CPU_PRIORITY_HIGH` | 3 |
+| `POWER_THROTTLING_OFF_VALUE` | 1 (UnLeaf が PowerThrottling に書く値。§C.1) |
+| `IFEO_MAX_KEY_NAME_CHARS` | 255 (レジストリのキー名の上限) |
+| `MANIFEST_MAX_BYTES` | 4 MiB (マニフェストの読み書きの上限) |
+| `IFEO_CREATED_PERF_OPTIONS` / `IFEO_CREATED_PARENT` | 0x1 / 0x2 (UnLeaf が作った IFEO のキーの記録。`PerfOptions` / `<exe名>`。§C.2) |
 | `POLICY_MANIFEST_FILENAME` | `L"UnLeaf_policies.ini"` |
 
 ### A.10 enum 値
@@ -3414,6 +3426,11 @@ IsValidTargetEntry(entry)  ← パス
 - 5 層の解除の関数の名前の末尾にあった「V6」を外し、`PulseEnforce()` にした。この番号は製品の版ではなく、公開前の開発中の設計の世代の番号で、改修のたびに上げると書き換えばかりが増えるため、番号を外した (§6)
 - 同じ名前と引数だった旧 `PulseEnforce()` (呼び出し元 0 件のデッドコード、旧 §6.1.1) を削除した
 - `RegistryPolicyManager` の見出しとコードのコメントにあった同じ世代の番号も外した (§10)
+
+**設計書をコードと読み合わせた (2026-12-16。動作の変更なし。`/docs-sync-all`)**
+
+- §2.2 のコンポーネントの表に、`ProcessLister` (`process_list`)・`thread_throttle`・`process_throttle`・`win_string_utils`・Service のエントリーポイント (`main.cpp`・`service_main`)・`perf_trace` を足した
+- 付録 A に、表から漏れていた定数 `CALLBACK_LATENCY_WARN_US`・`PROPERTIES_BUFFER_SIZE`・`POWER_THROTTLING_OFF_VALUE`・`IFEO_MAX_KEY_NAME_CHARS`・`MANIFEST_MAX_BYTES`・`IFEO_CREATED_PERF_OPTIONS`・`IFEO_CREATED_PARENT` を足した
 
 **設計書をコードと読み合わせた (2026-12-12。動作の変更なし)**
 

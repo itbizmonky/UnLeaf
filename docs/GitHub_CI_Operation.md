@@ -1,7 +1,7 @@
 # UnLeaf GitHub CI 運用手順書
 
-Version: v1.1.0
-最終更新: 2026-11-26
+Version: v2.0.0
+最終更新: 2026-12-16
 
 ---
 
@@ -10,7 +10,7 @@ Version: v1.1.0
 GitHub Actions CI は以下を保証する。
 
 - **Automatic build verification**: push / pull_request のたびに Windows 環境でビルドを実行し、コンパイルエラーを即時検出する
-- **Automatic unit test execution**: ctest により 151 件のユニットテストをすべて自動実行する
+- **Automatic unit test execution**: ctest により `tests/` のユニットテスト (2026-12-16 時点で 547 件) をすべて自動実行する。CI は公開のソースだけでビルドするので (`src/manager` がない)、Manager のテスト (159 件、`src/manager/tests.cmake`) は含まない。開発 PC では両方で 706 件
 - **Prevention of broken commits**: ビルド失敗・テスト失敗のコミットが main ブランチに混入することを防ぐ
 
 ---
@@ -38,14 +38,23 @@ CI workflow
 処理フロー
 
 ```
-Checkout
+Checkout                     (actions/checkout@v4)
 ↓
-CMake Configure
+Setup CMake                  (lukka/get-cmake@latest)
 ↓
-Build
+Restore build cache          (actions/cache@v4。§2.1)
 ↓
-CTest
+Configure                    cmake -S . -B build
+↓
+Build                        cmake --build build --config Release
+↓
+Run tests                    ctest ... -E '^ProcessMonitorTest\.' -j 4   (ETW 以外を並列で)
+↓
+Run ETW tests one at a time  ctest ... -R '^ProcessMonitorTest\.' -j 1   (前の手順が失敗しても実行)
 ```
+
+- どちらの ctest も `-C Release --output-on-failure --no-tests=error` (テストが 0 件なら失敗)。
+- ETW のテスト (`ProcessMonitorTest.*`) は、同じプロバイダーの本物の ETW セッションを開始するので、1 つずつ実行する。GitHub Actions の Windows のランナーは管理者で動くので、ETW のテストも実行される (開発 PC の管理者でない ctest では、これらは Skipped になる)。
 
 実行環境
 
@@ -114,15 +123,19 @@ git checkout -b feature/xxx
 ### ローカルビルド
 
 ```
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build
 cmake --build build --config Release
 ```
+
+(Visual Studio のジェネレーターは複数の構成を持つので、構成はビルドとテストのときに `--config` / `-C` で選ぶ)
 
 ### ローカルテスト
 
 ```
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -C Release --output-on-failure -j 8
 ```
+
+ETW のテストと、フォルダーの権限のテスト (`InstallAclElevated.*`) は、管理者で実行したときだけ動く (管理者でなければ Skipped)。
 
 ### commit
 
@@ -169,7 +182,7 @@ Actions
 ↓
 build
 ↓
-Run tests
+Run tests / Run ETW tests one at a time
 ```
 
 失敗ログを確認して修正する。
